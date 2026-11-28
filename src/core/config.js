@@ -30,6 +30,22 @@ export const DEFAULTS = {
   // 什么情况往主人 QQ 上报：enabled 是总开关，approval = 工具要授权，question = 她要向人提问选选项。
   // workspaces 按工作区单独覆盖：{ "<工作区路径>": { approval?: bool, question?: bool } }，没写的项跟随总开关。
   notice: { enabled: true, approval: true, question: true, windowSec: 8, workspaces: {} },
+  // QQ 连接断开通知（默认关，保持原行为）：主开关 + 事件去重窗口 + 三种内置渠道。
+  // 渠道各自有开关、目标地址/凭证、模板、超时和重试；未知渠道保留给扩展注册。
+  qqDisconnectNotice: {
+    enabled: false,
+    heartbeatSec: 0, // 主动心跳检测周期（秒）；0 = 不主动探测，只按网关 close 事件判定
+    dedupeWindowSec: 60,
+    timeoutMs: 5000,
+    retries: 2,
+    retryDelayMs: 1000,
+    template: 'QQ 连接断开\n时间: {time}\n账号: {account}\n实例: {instance}\n原因: {reason}',
+    channels: {
+      telegram: { enabled: false, apiBase: 'https://api.telegram.org', botToken: '', chatId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
+      webhook: { enabled: false, url: '', token: '', headers: {}, template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
+      qqbot: { enabled: false, apiBase: '', accessToken: '', targetType: 'private', targetId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
+    },
+  },
   qqApi: { enabled: true }, // 她能用 qq_api_call 调 QQ 接口：别人只能查当前群，写操作只听主人
   approvalViaQQ: true, // 主人私聊会话要授权时，在 QQ 回复「确认」直接批准这一次
   approvalTimeoutSec: 300, // 等主人回复「确认」多久（秒）：默认 300，范围 30 ~ 1800
@@ -543,6 +559,42 @@ export function normalize(raw) {
   c.approvalTimeoutSec = Number.isFinite(approvalSec) ? Math.min(1800, Math.max(30, Math.round(approvalSec))) : 300
   c.qqApi.enabled = bool(c.qqApi.enabled, true)
   c.gateway = c.gateway === 'onebot' ? 'onebot' : 'snowluma'
+  // QQ 断开通知：所有值做类型/边界归一化，避免手改 config.json 的脏值让通知流程抛错。
+  if (!isObj(c.qqDisconnectNotice)) c.qqDisconnectNotice = structuredClone(DEFAULTS.qqDisconnectNotice)
+  const dn = c.qqDisconnectNotice
+  dn.enabled = bool(dn.enabled, false)
+  dn.heartbeatSec = num(dn.heartbeatSec, 0, 0, 3600)
+  dn.dedupeWindowSec = num(dn.dedupeWindowSec, 60, 1, 86400)
+  dn.timeoutMs = num(dn.timeoutMs, 5000, 500, 60000)
+  dn.retries = Math.round(num(dn.retries, 2, 0, 10))
+  dn.retryDelayMs = num(dn.retryDelayMs, 1000, 0, 60000)
+  dn.template = String(dn.template || '').slice(0, 4000)
+  if (!isObj(dn.channels)) dn.channels = {}
+  const dnc = dn.channels
+  for (const name of ['telegram', 'webhook', 'qqbot']) {
+    if (!isObj(dnc[name])) dnc[name] = structuredClone(DEFAULTS.qqDisconnectNotice.channels[name])
+  }
+  for (const ch of Object.values(dnc)) {
+    if (!isObj(ch)) continue
+    ch.enabled = bool(ch.enabled, false)
+    ch.template = String(ch.template || '').slice(0, 4000)
+    ch.timeoutMs = num(ch.timeoutMs, dn.timeoutMs, 500, 60000)
+    ch.retries = Math.round(num(ch.retries, dn.retries, 0, 10))
+    ch.retryDelayMs = num(ch.retryDelayMs, dn.retryDelayMs, 0, 60000)
+  }
+  const tg = dnc.telegram
+  tg.apiBase = String(tg.apiBase || 'https://api.telegram.org').trim().replace(/\/+$/, '')
+  tg.botToken = String(tg.botToken || '').trim()
+  tg.chatId = String(tg.chatId || '').trim()
+  const wh = dnc.webhook
+  wh.url = String(wh.url || '').trim()
+  wh.token = String(wh.token || '').trim()
+  wh.headers = isObj(wh.headers) ? wh.headers : {}
+  const qb = dnc.qqbot
+  qb.apiBase = String(qb.apiBase || '').trim().replace(/\/+$/, '')
+  qb.accessToken = String(qb.accessToken || '').trim()
+  qb.targetType = qb.targetType === 'group' ? 'group' : 'private'
+  qb.targetId = String(qb.targetId || '').trim()
   // 只认绝对路径（Windows 的 D:\\… 或 Linux 的 /…），别的当没填
   c.workspaceDir = String(c.workspaceDir || '').trim()
   if (c.workspaceDir && !/^([a-zA-Z]:[\\/]|\/)/.test(c.workspaceDir)) c.workspaceDir = ''
@@ -1152,7 +1204,7 @@ export function normalize(raw) {
 }
 
 // 面板里不回传原文的字段：路径（几层都行）
-const SECRETS = [['voice', 'fishApiKey'], ['snowluma', 'webuiPassword'], ['snowluma', 'httpToken'], ['snowluma', 'wsToken'], ['imageGen', 'apiKey'], ['imageGen', 'minimax', 'apiKey'], ['voice', 'asrApi', 'apiKey'], ['memory', 'vector', 'apiKey'], ['memory', 'rerank', 'apiKey'], ['song', 'neteaseCookie'], ['bili', 'cookie'], ['bili', 'sessdata'], ['bili', 'biliJct'], ['heybox', 'cookie'], ['bridge', 'token'], ['video', 'minimax', 'apiKey'], ['video', 'custom', 'headers'], ['voice', 'volcano', 'apiKey'], ['voice', 'breeze', 'key'], ['voice', 'breeze', 'password'], ['voice', 'minimax', 'apiKey'], ['backup', 'remote', 'token'], ['backup', 'remote', 'webdav', 'password']]
+const SECRETS = [['voice', 'fishApiKey'], ['snowluma', 'webuiPassword'], ['snowluma', 'httpToken'], ['snowluma', 'wsToken'], ['imageGen', 'apiKey'], ['imageGen', 'minimax', 'apiKey'], ['voice', 'asrApi', 'apiKey'], ['memory', 'vector', 'apiKey'], ['memory', 'rerank', 'apiKey'], ['song', 'neteaseCookie'], ['bili', 'cookie'], ['bili', 'sessdata'], ['bili', 'biliJct'], ['heybox', 'cookie'], ['bridge', 'token'], ['video', 'minimax', 'apiKey'], ['video', 'custom', 'headers'], ['voice', 'volcano', 'apiKey'], ['voice', 'breeze', 'key'], ['voice', 'breeze', 'password'], ['voice', 'minimax', 'apiKey'], ['backup', 'remote', 'token'], ['backup', 'remote', 'webdav', 'password'], ['qqDisconnectNotice', 'channels', 'telegram', 'botToken'], ['qqDisconnectNotice', 'channels', 'webhook', 'token'], ['qqDisconnectNotice', 'channels', 'qqbot', 'accessToken']]
 // 扩展模块设置里的密码类字段（模块加载时登记）：['ext', 模块id, 字段]
 const extraSecrets = new Map()
 export function registerSecretField(path) { extraSecrets.set(path.join('\u0000'), path) }

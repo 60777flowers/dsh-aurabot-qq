@@ -1,0 +1,159 @@
+// QQ 断开通知：配置归一化、事件分类、渠道发送、重试和去重回归（2026-11-28）
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { normalize, publicConfig } from '../src/core/config.js'
+import { classifyDisconnect, createQQDisconnectNotifier } from '../src/onebot/disconnect-notifier.js'
+
+const silent = { info () {}, warn () {}, debug () {}, error () {} }
+const fixedNow = Date.UTC(2026, 10, 28, 13, 0, 0)
+const response = (status = 200, body = {}) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  async json () { return body },
+  async text () { return typeof body === 'string' ? body : JSON.stringify(body) },
+})
+
+const noticeConfig = (channels = {}, extra = {}) => ({
+  qqDisconnectNotice: {
+    enabled: true,
+    dedupeWindowSec: 60,
+    timeoutMs: 1000,
+    retries: 1,
+    retryDelayMs: 1,
+    template: '断开 {account} / {reason} / {instance}',
+    channels,
+    ...extra,
+  },
+})
+const event = { state: 'disconnected', detail: 'code 1006', account: '10001', instance: 'ws://127.0.0.1:3001' }
+
+function notifier (config, fetchImpl, extra = {}) {
+  return createQQDisconnectNotifier({
+    getConfig: () => config,
+    log: silent,
+    fetchImpl,
+    now: () => fixedNow,
+    sleep: async () => {},
+    ...extra,
+  })
+}
+
+test('配置：默认关闭，三个内置渠道都有独立配置', () => {
+  const n = normalize({}).qqDisconnectNotice
+  assert.equal(n.enabled, false)
+  assert.equal(n.dedupeWindowSec, 60)
+  assert.equal(n.channels.telegram.enabled, false)
+  assert.equal(n.channels.webhook.enabled, false)
+  assert.equal(n.channels.qqbot.enabled, false)
+  assert.equal(n.channels.qqbot.targetType, 'private')
+})
+
+test('配置：渠道凭证在面板公开配置里脱敏', () => {
+  const c = normalize(noticeConfig({
+    telegram: { enabled: true, botToken: 'bot-secret' },
+    webhook: { enabled: true, token: 'webhook-secret' },
+    qqbot: { enabled: true, accessToken: 'qq-secret' },
+  }))
+  const p = publicConfig(c).qqDisconnectNotice.channels
+  assert.equal(p.telegram.botToken, '')
+  assert.equal(p.telegram.botTokenSet, true)
+  assert.equal(p.webhook.token, '')
+  assert.equal(p.webhook.tokenSet, true)
+  assert.equal(p.qqbot.accessToken, '')
+  assert.equal(p.qqbot.accessTokenSet, true)
+})
+
+test('classifyDisconnect：主动停止、异常关闭、正常关闭、心跳超时能被区分', () => {
+  assert.equal(classifyDisconnect('stopped'), 'active_disconnect')
+  assert.equal(classifyDisconnect('disconnected', 'code 1006'), 'abnormal_disconnect')
+  assert.equal(classifyDisconnect('disconnected', 'code 1000'), 'normal_close')
+  assert.equal(classifyDisconnect('disconnected', 'heartbeat timeout'), 'heartbeat_timeout')
+})
+
+test('总开关关闭时不发任何渠道请求', async () => {
+  let calls = 0
+  const n = notifier({ qqDisconnectNotice: { enabled: false } }, async () => { calls++; return response() })
+  const r = await n.notify(event)
+  assert.equal(calls, 0)
+  assert.equal(r.skipped, 'disabled')
+})
+
+test('心跳超时按中文原因渲染模板，并与紧随的 close 事件去重', async () => {
+  const bodies = []
+  const n = notifier(noticeConfig({ webhook: { enabled: true, url: 'https://example.test/hook' } }), async (url, init) => {
+    bodies.push(JSON.parse(init.body)); return response()
+  })
+  const first = await n.notify({ ...event, detail: 'heartbeat timeout', reason: 'heartbeat_timeout' })
+  assert.equal(first.ok, true)
+  assert.match(bodies[0].text, /心跳超时/)
+  const second = await n.notify({ state: 'stopped', detail: '', account: '10001', instance: 'ws://127.0.0.1:3001' })
+  assert.equal(second.skipped, 'deduped', '心跳超时后紧随的主动停止不应再发一条')
+  assert.equal(bodies.length, 1)
+})
+
+test('webhook 渠道按模板发送；失败按配置重试；同一事件窗口内去重', async () => {
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init })
+    return calls.length === 1 ? response(500) : response(200, { ok: true })
+  }
+  const n = notifier(noticeConfig({ webhook: { enabled: true, url: 'https://example.test/hook', token: 'h' } }), fetchImpl)
+  const first = await n.notify(event)
+  assert.equal(first.ok, true)
+  assert.equal(calls.length, 2, '第一次 500 后应重试一次')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer h')
+  const body = JSON.parse(calls[1].init.body)
+  assert.equal(body.text, '断开 10001 / 异常掉线 / ws://127.0.0.1:3001')
+  assert.equal(body.event.reason, 'abnormal_disconnect')
+  assert.equal(body.event.account, '10001')
+
+  const second = await n.notify(event)
+  assert.equal(second.skipped, 'deduped')
+  assert.equal(calls.length, 2, '同一事件短时间重复触发不应再发')
+})
+
+test('telegram 渠道调用 Bot API，带 chat_id 和模板文本', async () => {
+  const calls = []
+  const n = notifier(noticeConfig({
+    telegram: { enabled: true, botToken: 'T', chatId: 'C' },
+  }), async (url, init) => { calls.push({ url, init }); return response(200, { ok: true }) })
+  const r = await n.notify(event)
+  assert.equal(r.ok, true)
+  assert.equal(calls[0].url, 'https://api.telegram.org/botT/sendMessage')
+  const body = JSON.parse(calls[0].init.body)
+  assert.equal(body.chat_id, 'C')
+  assert.equal(body.text, '断开 10001 / 异常掉线 / ws://127.0.0.1:3001')
+})
+
+test('qqbot 渠道通过 OneBot HTTP API 发到指定私聊/群', async () => {
+  const calls = []
+  const n = notifier(noticeConfig({
+    qqbot: { enabled: true, apiBase: 'http://127.0.0.1:3000', accessToken: 'A', targetType: 'private', targetId: '42' },
+  }), async (url, init) => { calls.push({ url, init }); return response(200, { status: 'ok' }) })
+  const r = await n.notify(event)
+  assert.equal(r.ok, true)
+  assert.equal(calls[0].url, 'http://127.0.0.1:3000/send_private_msg')
+  assert.equal(calls[0].init.headers.authorization, 'Bearer A')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { user_id: 42, message: '断开 10001 / 异常掉线 / ws://127.0.0.1:3001' })
+})
+
+test('可注册自定义渠道，内置渠道之外也能扩展', async () => {
+  const got = []
+  const n = notifier(noticeConfig({ custom: { enabled: true } }), async () => response(), {
+    channels: { custom: async ({ message, event: ev }) => { got.push({ message, ev }) } },
+  })
+  const r = await n.notify(event)
+  assert.equal(r.ok, true)
+  assert.equal(got.length, 1)
+  assert.equal(got[0].message, '断开 10001 / 异常掉线 / ws://127.0.0.1:3001')
+  assert.equal(got[0].ev.state, 'disconnected')
+})
+
+test('宿主接线：onState 的 disconnected/stopped 会调用通知服务', () => {
+  const host = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8')
+  assert.match(host, /createQQDisconnectNotifier\s*\(/, '宿主应创建断开通知服务')
+  assert.match(host, /if \(s === 'disconnected' \|\| s === 'stopped'\)/, '应监听两类断开状态')
+  assert.match(host, /disconnectNotifier\.notify\s*\(/, '断开状态应触发通知')
+  assert.match(host, /heartbeatSec/, '应提供可选心跳探测')
+})

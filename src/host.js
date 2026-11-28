@@ -25,6 +25,7 @@ import { createReplyStatus } from './core/reply-status.js'
 import { registerSecret, redact } from './core/redact.js'
 import { createOneBotClient } from './onebot/client.js'
 import { createOutbox } from './onebot/outbox.js'
+import { createQQDisconnectNotifier } from './onebot/disconnect-notifier.js'
 import { createSnowLumaManager, DOWNLOAD_PAGE } from './snowluma/manager.js'
 import { createHub, workspaceDirOf } from './chat/hub.js'
 import { createPersonaMemoryRuntime } from './core/persona-memory-bridge.js'
@@ -253,6 +254,11 @@ export function apply(ctx) {
     }
   }
   let onebotState = 'stopped'
+  // QQ 断开通知服务：默认配置关闭；由下面的 onState 触发，不阻塞重连 / 消息主流程。
+  const disconnectNotifier = createQQDisconnectNotifier({
+    getConfig,
+    log: logger.child('disconnect-notice'),
+  })
   // 连上后先核对登录的是不是机器人号，核对通过前不处理任何消息；不是就断开，不再自动重连
   let loginOk = false
   let wrongAccount = ''
@@ -360,6 +366,16 @@ export function apply(ctx) {
         logger.child('onebot').debug(line)
       }
       mods?.emit('onebot/state', s)
+      if (s === 'disconnected' || s === 'stopped') {
+        const ep = endpoint()
+        void disconnectNotifier.notify({
+          state: s,
+          detail: d,
+          account: cfg.botQQ,
+          instance: ep.wsUrl || ep.httpUrl || cfg.gateway,
+          gateway: cfg.gateway,
+        }).catch((error) => logger.child('disconnect-notice').warn('发送断开通知出错：', error.message))
+      }
     },
     onEvent: (ev) => {
       // 还没核对是机器人号：核对期间先攒着，核对通过后补处理
@@ -436,6 +452,31 @@ export function apply(ctx) {
     }
   }
   ctx.effect(() => ctx.interval(() => { probeWarmup().catch(() => {}) }, 2000), 'aurabot: 网关预热探测')
+
+  // 可选主动心跳：qqDisconnectNotice.heartbeatSec > 0 时定期用 get_login_info 探活；
+  // 探测超时视为心跳超时，发通知后重连。默认 0，不改动原有连接行为。
+  let lastHeartbeatAt = 0
+  ctx.effect(() => ctx.interval(() => {
+    const ncfg = cfg.qqDisconnectNotice || {}
+    const sec = Number(ncfg.heartbeatSec) || 0
+    if (sec <= 0 || onebotState !== 'connected') return
+    const at = Date.now()
+    if (at - lastHeartbeatAt < sec * 1000) return
+    lastHeartbeatAt = at
+    void onebot.call('get_login_info', {}, { timeoutMs: 5000, retries: 0 }).catch((error) => {
+      logger.child('disconnect-notice').warn('心跳探测失败，按心跳超时处理：', error.message)
+      const ep = endpoint()
+      void disconnectNotifier.notify({
+        state: 'disconnected',
+        detail: 'heartbeat timeout',
+        reason: 'heartbeat_timeout',
+        account: cfg.botQQ,
+        instance: ep.wsUrl || ep.httpUrl || cfg.gateway,
+        gateway: cfg.gateway,
+      }).catch(() => {})
+      onebot.restart()
+    })
+  }, 1000), 'aurabot: QQ 断开通知心跳探测')
   const groupRoles = createGroupRoles({ onebot, getConfig, log: logger.child('chat') })
   const local = createLocal({ getConfig, log: logger })
   const mutes = createMutes()

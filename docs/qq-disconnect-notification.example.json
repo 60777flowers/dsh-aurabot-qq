@@ -1,0 +1,42 @@
+{
+  "enabled": true,
+  "heartbeatSec": 0,
+  "dedupeWindowSec": 60,
+  "timeoutMs": 5000,
+  "retries": 2,
+  "retryDelayMs": 1000,
+  "template": "QQ 连接断开\n时间: {time}\n账号: {account}\n实例: {instance}\n原因: {reason}",
+  "channels": {
+    "telegram": {
+      "enabled": false,
+      "apiBase": "https://api.telegram.org",
+      "botToken": "",
+      "chatId": "",
+      "template": "",
+      "timeoutMs": 5000,
+      "retries": 2,
+      "retryDelayMs": 1000
+    },
+    "webhook": {
+      "enabled": false,
+      "url": "",
+      "token": "",
+      "headers": {},
+      "template": "",
+      "timeoutMs": 5000,
+      "retries": 2,
+      "retryDelayMs": 1000
+    },
+    "qqbot": {
+      "enabled": false,
+      "apiBase": "http://127.0.0.1:3000",
+      "accessToken": "",
+      "targetType": "private",
+      "targetId": "",
+      "template": "",
+      "timeoutMs": 5000,
+      "retries": 2,
+      "retryDelayMs": 1000
+    }
+  }
+}
