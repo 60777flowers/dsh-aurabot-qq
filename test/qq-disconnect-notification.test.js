@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { normalize, publicConfig } from '../src/core/config.js'
+import { normalize, publicConfig, mergeFromPanel } from '../src/core/config.js'
 import { classifyDisconnect, createQQDisconnectNotifier } from '../src/onebot/disconnect-notifier.js'
 
 const silent = { info () {}, warn () {}, debug () {}, error () {} }
@@ -62,6 +62,18 @@ test('配置：渠道凭证在面板公开配置里脱敏', () => {
   assert.equal(p.webhook.tokenSet, true)
   assert.equal(p.qqbot.accessToken, '')
   assert.equal(p.qqbot.accessTokenSet, true)
+})
+
+test('配置：渠道凭证传 null 能清空，空串保持旧值（面板清空按钮走 null）', () => {
+  const c = normalize(noticeConfig({
+    telegram: { enabled: true, botToken: 'bot-secret' },
+    webhook: { enabled: true, token: 'webhook-secret' },
+    qqbot: { enabled: true, accessToken: 'qq-secret' },
+  }))
+  const cleared = mergeFromPanel(c, { qqDisconnectNotice: { channels: { telegram: { botToken: null } } } })
+  assert.equal(cleared.qqDisconnectNotice.channels.telegram.botToken, '')
+  const unchanged = mergeFromPanel(c, { qqDisconnectNotice: { channels: { telegram: { botToken: '' } } } })
+  assert.equal(unchanged.qqDisconnectNotice.channels.telegram.botToken, 'bot-secret')
 })
 
 test('classifyDisconnect：主动停止、异常关闭、正常关闭、心跳超时能被区分', () => {

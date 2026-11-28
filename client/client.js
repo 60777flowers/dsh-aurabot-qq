@@ -970,6 +970,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       return {
         sw: (path, extra) => h(Switch, { on: !!getPath(draft, path), onChange: (v) => setDraft(setPath(draft, path, v)), ...(extra || {}) }),
         text: (path, props) => h('input', { className: cx('ab-input', props && props.size), value: getPath(draft, path) ?? '', placeholder: props && props.placeholder, type: (props && props.type) || 'text', onChange: (e) => setDraft(setPath(draft, path, e.target.value)) }),
+        // 密钥字段：publicConfig 只回传空串 + xxxSet，删空输入框会被 mergeFromPanel 当成「没改」；
+        // 已配置时给一个明确的「清空」按钮，写入 null 才是后端的清除信号。
+        secret: (path, props) => {
+          const value = getPath(draft, path)
+          const isSet = Boolean(getPath(draft, `${path}Set`))
+          const input = h('input', { className: cx('ab-input', props && props.size), value: value ?? '', placeholder: value === null ? '保存后清空' : (props && props.placeholder), type: 'password', onChange: (e) => setDraft(setPath(draft, path, e.target.value)) })
+          if (!isSet) return input
+          return h('div', { className: 'ab-flex' }, input,
+            h(Btn, { small: true, kind: 'ghost', onClick: () => setDraft(setPath(draft, path, value === null ? '' : null)) }, value === null ? '撤销' : '清空'))
+        },
         area: (path, props) => h('textarea', { className: cx('ab-input', props && props.size), rows: (props && props.rows) || 3, spellCheck: false, style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 12, lineHeight: 1.5, resize: 'vertical' }, value: getPath(draft, path) ?? '', placeholder: props && props.placeholder, onChange: (e) => setDraft(setPath(draft, path, e.target.value)) }),
         num: (path, props) => h('input', { className: 'ab-input sm', type: 'number', min: props && props.min, max: props && props.max, step: (props && props.step) || 1, value: getPath(draft, path) ?? '', onChange: (e) => setDraft(setPath(draft, path, e.target.value === '' ? '' : Number(e.target.value))) }),
         percent: (path) => h(Range, { min: 0, max: 100, value: pct(getPath(draft, path)), onChange: (v) => setDraft(setPath(draft, path, v / 100)), fmt: (v) => v + '%' }),
@@ -1609,7 +1619,45 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h(Row, { label: 'HTTP 令牌' }, f.text('snowluma.httpToken', { type: 'password', placeholder: draft.snowluma.httpTokenSet ? '已保存' : '没有就留空' })))
     }
 
-    function Connect({ st, draft, setDraft, toast, reload, openWizard }) {
+    /** 断联通知渠道配置页：三个内置渠道，凭证由 publicConfig 脱敏，空串 = 沿用已保存。 */
+    function DisconnectNotice({ draft, setDraft }) {
+      const f = useField(draft, setDraft)
+      const base = 'qqDisconnectNotice'
+      const notice = draft.qqDisconnectNotice || {}
+      const channels = notice.channels || {}
+      const ch = (name) => channels[name] || {}
+      const p = (name, key) => `${base}.channels.${name}.${key}`
+      const common = (name) => h(Fragment, null,
+        h(Row, { label: '超时（毫秒）', hint: '500–60000；单个请求的最长等待时间' }, f.num(p(name, 'timeoutMs'), { min: 500, max: 60000, step: 500 })),
+        h(Row, { label: '重试次数', hint: '首次失败后最多再试几次（0 = 只发一次）' }, f.num(p(name, 'retries'), { min: 0, max: 10, step: 1 })),
+        h(Row, { label: '重试间隔（毫秒）', hint: '每次重试前的等待时间' }, f.num(p(name, 'retryDelayMs'), { min: 0, max: 60000, step: 500 })))
+      return h('div', { className: 'ab-grid' },
+        h(Card, { title: '断联通知', desc: 'QQ 连接断开时通知外部渠道。默认关闭；不配置时不影响原有连接、重连和消息流程。' },
+          h(Row, { label: '启用断联通知' }, f.sw(`${base}.enabled`)),
+          h(Row, { label: '去重窗口（秒）', hint: '同一账号 / 实例的重复断开在窗口内只通知一次' }, f.num(`${base}.dedupeWindowSec`, { min: 1, max: 86400, step: 1 })),
+          h(Row, { label: '心跳探测（秒）', hint: '0 = 不主动探测；大于 0 时按周期用 get_login_info 探活，超时按心跳超时通知并重连' }, f.num(`${base}.heartbeatSec`, { min: 0, max: 3600, step: 1 })),
+          h(Row, { label: '全局消息模板', hint: '占位符：{time} {account} {instance} {gateway} {state} {reason} {reasonCode} {detail} {eventId}' }, f.area(`${base}.template`, { rows: 4 }))),
+        h(Card, { title: 'Telegram Bot', desc: '通过 Telegram Bot API 的 sendMessage 发送。', right: f.sw(p('telegram', 'enabled')) },
+          h(Row, { label: 'API 地址', hint: '默认 https://api.telegram.org' }, f.text(p('telegram', 'apiBase'), { size: 'wide', placeholder: 'https://api.telegram.org' })),
+          h(Row, { label: 'Bot Token', hint: 'BotFather 给的 token；已保存的不会回显' }, f.secret(p('telegram', 'botToken'), { placeholder: ch('telegram').botTokenSet ? '已保存，不改就留空' : 'BotFather token' })),
+          h(Row, { label: 'Chat ID', hint: '接收通知的私聊或群 chat id' }, f.text(p('telegram', 'chatId'))),
+          h(Row, { label: '专用模板', hint: '留空使用全局模板' }, f.area(p('telegram', 'template'), { rows: 3 })),
+          common('telegram')),
+        h(Card, { title: 'Webhook', desc: '向指定 URL POST JSON：{ text, event }；可带 Bearer token。', right: f.sw(p('webhook', 'enabled')) },
+          h(Row, { label: 'Webhook URL', hint: '接收 POST 的完整地址' }, f.text(p('webhook', 'url'), { size: 'wide', placeholder: 'https://example.com/hooks/aurabot' })),
+          h(Row, { label: 'Bearer Token', hint: '可留空；会放进 Authorization 请求头，已保存的不会回显' }, f.secret(p('webhook', 'token'), { placeholder: ch('webhook').tokenSet ? '已保存，不改就留空' : '可留空' })),
+          h(Row, { label: '专用模板', hint: '留空使用全局模板；Webhook 的 text 字段用它' }, f.area(p('webhook', 'template'), { rows: 3 })),
+          common('webhook')),
+        h(Card, { title: 'QQ Bot（OneBot HTTP）', desc: '通过另一个可用的 OneBot v11 HTTP 服务发送私聊/群消息。', right: f.sw(p('qqbot', 'enabled')) },
+          h(Row, { label: 'API 地址', hint: '例如 http://127.0.0.1:3000' }, f.text(p('qqbot', 'apiBase'), { size: 'wide', placeholder: 'http://127.0.0.1:3000' })),
+          h(Row, { label: 'Access Token', hint: 'OneBot HTTP token，可留空；已保存的不会回显' }, f.secret(p('qqbot', 'accessToken'), { placeholder: ch('qqbot').accessTokenSet ? '已保存，不改就留空' : '可留空' })),
+          h(Row, { label: '目标类型' }, f.select(p('qqbot', 'targetType'), [{ value: 'private', label: '私聊' }, { value: 'group', label: '群聊' }])),
+          h(Row, { label: '目标 QQ / 群号', hint: '私聊填 QQ 号，群聊填群号' }, f.text(p('qqbot', 'targetId'))),
+          h(Row, { label: '专用模板', hint: '留空使用全局模板' }, f.area(p('qqbot', 'template'), { rows: 3 })),
+          common('qqbot')))
+    }
+
+    function Connect({ st, draft, setDraft, toast, reload, openWizard, save }) {
       const f = useField(draft, setDraft)
       const sl = st.snowluma
       const [procs, setProcs] = useState(null)
@@ -1617,6 +1665,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [moveTo, setMoveTo] = useState('')
       // 远端桌宠直连：对外地址的本地编辑态（null = 跟着服务端当前值显示）
       const [pubBase, setPubBase] = useState(null)
+      const [noticeOpen, setNoticeOpen] = useState(false)
       const conn = st.onebot.state === 'connected'
       const loadProcs = async () => { const r = await get('/snowluma/processes'); setProcs(r.list || []); setOtherProcs(r.others || []); if (!r.ok) toast(r.message) }
       const act = (p) => async () => { const r = await post(p); toast(r.message || (r.ok ? '好了' : '没成功')); reload() }
@@ -1625,7 +1674,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const testBtns = h('div', { className: 'ab-flex', style: { marginTop: 8 } },
         h(Btn, { small: true, onClick: async () => { const r = await get('/onebot/test'); toast(r.message) } }, '测试连接'),
         h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接'))
-      return h('div', { className: 'ab-grid' },
+      const noticeModal = noticeOpen ? h('div', { style: { position: 'fixed', inset: 0, background: 'rgba(12,28,38,.45)', zIndex: 80, overflowY: 'auto', padding: '24px' }, onClick: () => setNoticeOpen(false) },
+        h('div', { className: 'ab-card', style: { maxWidth: 980, margin: '0 auto', padding: 20 }, onClick: (e) => e.stopPropagation() },
+          h('div', { className: 'ab-flex', style: { alignItems: 'center', marginBottom: 12 } },
+            h('h3', { style: { margin: 0 } }, '断联通知渠道'),
+            h('div', { className: 'ab-spacer' }),
+            h(Btn, { small: true, kind: 'ghost', onClick: () => setNoticeOpen(false) }, '关闭')),
+          h(DisconnectNotice, { draft, setDraft }),
+          h('div', { className: 'ab-flex', style: { justifyContent: 'flex-end', marginTop: 12 } },
+            h(Btn, { kind: 'primary', onClick: async () => { if (typeof save !== 'function') return; const ok = await save(); if (ok) { setNoticeOpen(false); reload() } } }, '保存设置')))) : null
+      return h(Fragment, null, h('div', { className: 'ab-grid' },
         h(Card, { title: '用什么接 QQ', right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导') : null }, h(GatewayChoice, { draft, setDraft })),
         external ? h(Card, { title: '接上 QQ（已有的 OneBot 机器人）', desc: '让你的 OneBot 服务登录机器人号 ' + (draft.botQQ || '') + '，把它的正向 WebSocket 地址填在这里，保存后插件就会去连。插件只连接，不会启动或注入任何东西；连上后会先核对登录的是不是机器人号，不是就断开。' },
           h(OneBotFields, { draft, f }),
@@ -1690,7 +1748,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h('span', null, 'WebSocket'), h('span', null, st.onebot.endpoint.wsUrl || '—'),
           ),
           !conn && st.onebot.problem ? h('div', { className: 'ab-note warn', style: { marginTop: 10 } }, st.onebot.problem) : null,
-          h('div', { className: 'ab-flex', style: { marginTop: 10 } }, h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接')),
+          h('div', { className: 'ab-flex', style: { marginTop: 10, flexWrap: 'wrap' } },
+            h(Btn, { small: true, kind: 'primary', onClick: () => setNoticeOpen(true) }, '断联通知渠道'),
+            h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接')),
         ),
         // 远端桌宠直连（2026-11-02）：插件跑在服务器（无桌面）时，桌宠在你自己电脑上运行、直连这里。
         (() => {
@@ -1732,7 +1792,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '手动 HTTP 令牌' }, f.text('snowluma.httpToken', { type: 'password', placeholder: draft.snowluma.httpTokenSet ? '已保存' : '留空 = 自动' })),
           h(Row, { label: '手动 WS 令牌' }, f.text('snowluma.wsToken', { type: 'password', placeholder: draft.snowluma.wsTokenSet ? '已保存' : '留空 = 自动' })),
         ),
-      )
+      ), noticeModal)
     }
 
     /** 选一张图片当头像（最多 5MB）。 */
@@ -10452,7 +10512,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const conn = st.onebot.state === 'connected'
       const status = !cfg.enabled ? { cls: '', text: '休息中（总开关关着）' } : !conn ? { cls: 'err', text: 'QQ 没连上' } : cfg.debug ? { cls: 'warn', text: '在线 · 调试' } : cfg.dryRun ? { cls: 'warn', text: '在线 · 试运行' } : { cls: 'ok', text: '在线' }
       const persona = st.personas.find((p) => p.id === cfg.persona.current)
-      const props = { st, boot, draft, setDraft: setD, toast, reload, go, openWizard: () => setWizardOpen(true), voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
+      const props = { st, boot, draft, setDraft: setD, toast, reload, save, go, openWizard: () => setWizardOpen(true), voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
       const showWizard = !cfg.setupDone || wizardOpen
       // 标签页：内置的按模块在不在跑决定显示；自己写的模块有设置或面板的各占一页
       const mods = st.modules || []

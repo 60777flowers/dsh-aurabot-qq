@@ -4,7 +4,9 @@ Aurabot 可以监听 OneBot 网关状态，在 QQ 连接断开时通过一个或
 
 ## 启用方式
 
-配置文件和 `AURABOT_QQ_DISCONNECT_NOTIFY` 环境变量都可以作为总开关：
+日常使用推荐在面板「连接 → 连接状态」卡片下方的「断联通知渠道」按钮打开配置页：总开关、去重窗口、心跳探测、全局模板，以及 Telegram / Webhook / QQ Bot 三个渠道的开关、地址、凭证、模板、超时和重试。
+
+也可以直接编辑 `config.json`，或用 `AURABOT_QQ_DISCONNECT_NOTIFY` 环境变量控制总开关：
 
 ```bash
 AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭

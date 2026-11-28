@@ -45,7 +45,7 @@ function loadPanel() {
   const source = CLIENT()
   const marker = '    exports.apply = apply'
   assert.ok(source.includes(marker), 'client.js 的导出锚点变了，测试要跟着改')
-  const inject = '    exports.panelTest = { AurabotPage, TABS }\n' + marker
+  const inject = '    exports.panelTest = { AurabotPage, TABS, DisconnectNotice }\n' + marker
   const script = new Script(source.replace(marker, inject), { filename: 'client/client.js' })
   const store = new Map()
   const calls = []
@@ -190,6 +190,21 @@ test('AurabotPage 关键页签逐个渲染：概览/连接/人格/聊天/模型/
     assert.ok(tree && typeof tree === 'object' && tree.type, `页签 ${tab} 渲染要返回元素树`)
     assert.ok(text(tree).length > 0, `页签 ${tab} 渲染结果为空，疑似页面级挂载回归`)
   }
+})
+
+test('断联通知页：连接状态卡片有入口，页面渲染三个渠道和断联字段', () => {
+  const p = loadPanel()
+  assert.match(CLIENT(), /断联通知渠道/, '连接状态卡片应有打开断联通知页的按钮')
+  const { tree } = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { enabled: true, template: '', channels: {} } },
+    setDraft: () => {},
+  })
+  const t = text(tree)
+  assert.match(t, /断联通知/)
+  assert.match(t, /Telegram Bot/)
+  assert.match(t, /Webhook/)
+  assert.match(t, /QQ Bot/)
+  assert.match(t, /心跳探测/)
 })
 
 test('TABS 每个 id 都在 body 映射里有落点（防「映射到不存在组件」回归）', () => {
