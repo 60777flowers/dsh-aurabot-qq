@@ -44,6 +44,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
         "url": "https://example.com/hooks/aurabot",
         "token": "",
         "headers": {},
+        "body": "",
         "template": "",
         "timeoutMs": 5000,
         "retries": 2,
@@ -96,11 +97,22 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 
 ### `webhook`
 
-向 `url` 发送 `POST` JSON：
+向 `url` 发送 `POST` JSON。`body` 留空时发送默认结构：
 
 ```json
 { "text": "渲染后的通知文本", "event": { "id": "...", "at": 1790000000000, "state": "disconnected", "reason": "abnormal_disconnect", "account": "...", "instance": "..." } }
 ```
+
+`body` 非空时作为自定义 JSON 模板，例如：
+
+```json
+{
+  "title": "QQ 连接断开",
+  "content": "时间: ${time}\n账号: ${account}\n实例: ${instance}\n原因: ${reason}\n详情: ${detail}"
+}
+```
+
+用 `${变量}` 占位，可用变量：`${time}`、`${account}`、`${instance}`、`${gateway}`、`${state}`、`${reason}`（中文原因）、`${reasonCode}`（内部原因码）、`${detail}`、`${eventId}`、`${message}`（渲染后的通知文本）、`${event}`（完整事件对象，可作为整个字段值）。`${event}` 嵌入字符串时会转成 JSON 文本；未知变量会让本次发送报错并写日志。
 
 - `token` 非空时自动加 `Authorization: Bearer <token>`；
 - `headers` 可追加自定义请求头（不要在这里放密钥，优先用 `token` 字段）。

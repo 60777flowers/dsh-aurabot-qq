@@ -21,7 +21,7 @@ export const REASON_TEXT = Object.freeze({
 
 const DEFAULT_CHANNELS = {
   telegram: { enabled: false, apiBase: 'https://api.telegram.org', botToken: '', chatId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
-  webhook: { enabled: false, url: '', token: '', headers: {}, template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
+  webhook: { enabled: false, url: '', token: '', headers: {}, body: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
   qqbot: { enabled: false, apiBase: 'https://api.sgroup.qq.com', tokenUrl: 'https://bots.qq.com/app/getAppAccessToken', appId: '', clientSecret: '', openId: '', groupOpenId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
 }
 
@@ -96,6 +96,7 @@ function normalizeNoticeConfig(raw = {}) {
       ch.url = asString(ch.url, 2000).trim()
       ch.token = asString(ch.token, 4000).trim()
       ch.headers = isObject(ch.headers) ? ch.headers : {}
+      ch.body = asString(ch.body, 20000).trim()
     } else if (name === 'qqbot') {
       // QQ 开放平台官方 Bot：AppID + AppSecret 换 access_token，再按 C2C OpenID / 群 OpenID 发送。
       ch.apiBase = asString(ch.apiBase || 'https://api.sgroup.qq.com', 2000).trim().replace(/\/+$/, '')
@@ -144,14 +145,44 @@ async function sendTelegram({ channel, message, timeoutMs, fetchImpl }) {
   if (data && data.ok === false) throw new Error(data.description || 'telegram 返回失败')
 }
 
+function renderJsonBody(template, vars) {
+  let parsed
+  try {
+    parsed = JSON.parse(String(template))
+  } catch (error) {
+    throw new Error('webhook body 不是合法 JSON：' + (error?.message || error))
+  }
+  const names = Object.keys(vars).sort().join(' ')
+  const render = (value) => {
+    if (typeof value === 'string') {
+      const exact = value.match(/^\$\{([a-zA-Z0-9_]+)\}$/)
+      if (exact) {
+        const key = exact[1]
+        if (!Object.hasOwn(vars, key)) throw new Error(`webhook body 变量 \${${key}} 不存在；可用变量：${names}`)
+        return key === 'event' ? vars.event : String(vars[key] ?? '')
+      }
+      return value.replace(/\$\{([a-zA-Z0-9_]+)\}/g, (whole, key) => {
+        if (!Object.hasOwn(vars, key)) throw new Error(`webhook body 变量 ${whole} 不存在；可用变量：${names}`)
+        return key === 'event' ? JSON.stringify(vars.event) : String(vars[key] ?? '')
+      })
+    }
+    if (Array.isArray(value)) return value.map(render)
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, render(item)]))
+    return value
+  }
+  return render(parsed)
+}
+
 async function sendWebhook({ channel, message, event, timeoutMs, fetchImpl }) {
   if (!channel.url) throw new Error('webhook 缺少 url')
   const headers = { 'content-type': 'application/json', ...(channel.headers || {}) }
   if (channel.token) headers.authorization = `Bearer ${channel.token}`
+  const vars = { ...event, event, message, reasonCode: event.reason, reason: event.reasonText || event.reason }
+  const payload = channel.body && channel.body.trim() ? renderJsonBody(channel.body, vars) : { text: message, event }
   const res = await request(channel.url, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ text: message, event }),
+    body: JSON.stringify(payload),
   }, timeoutMs, fetchImpl)
   assertOk(res)
 }

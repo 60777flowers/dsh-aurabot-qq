@@ -42,7 +42,7 @@ export const DEFAULTS = {
     template: 'QQ 连接断开\n时间: {time}\n账号: {account}\n实例: {instance}\n原因: {reason}',
     channels: {
       telegram: { enabled: false, apiBase: 'https://api.telegram.org', botToken: '', chatId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
-      webhook: { enabled: false, url: '', token: '', headers: {}, template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
+      webhook: { enabled: false, url: '', token: '', headers: {}, body: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
       qqbot: { enabled: false, apiBase: 'https://api.sgroup.qq.com', tokenUrl: 'https://bots.qq.com/app/getAppAccessToken', appId: '', clientSecret: '', openId: '', groupOpenId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
     },
   },
@@ -590,6 +590,7 @@ export function normalize(raw) {
   wh.url = String(wh.url || '').trim()
   wh.token = String(wh.token || '').trim()
   wh.headers = isObj(wh.headers) ? wh.headers : {}
+  wh.body = String(wh.body || '').trim().slice(0, 20000)
   const qb = dnc.qqbot
   // QQ 开放平台官方 Bot：AppID + AppSecret（clientSecret）换 access_token；
   // 目标使用 C2C 用户 OpenID / 群 OpenID，不使用 QQ 号等个人号标识。

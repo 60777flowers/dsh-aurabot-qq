@@ -22,6 +22,7 @@
       "url": "",
       "token": "",
       "headers": {},
+      "body": "",
       "template": "",
       "timeoutMs": 5000,
       "retries": 2,

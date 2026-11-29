@@ -45,6 +45,7 @@ test('配置：默认关闭，三个内置渠道都有独立配置', () => {
   assert.equal(n.dedupeWindowSec, 60)
   assert.equal(n.channels.telegram.enabled, false)
   assert.equal(n.channels.webhook.enabled, false)
+  assert.equal(n.channels.webhook.body, '')
   assert.equal(n.channels.qqbot.enabled, false)
   assert.equal(n.channels.qqbot.appId, '')
   assert.equal(n.channels.qqbot.apiBase, 'https://api.sgroup.qq.com')
@@ -126,6 +127,27 @@ test('webhook 渠道按模板发送；失败按配置重试；同一事件窗口
   const second = await n.notify(event)
   assert.equal(second.skipped, 'deduped')
   assert.equal(calls.length, 2, '同一事件短时间重复触发不应再发')
+})
+
+test('webhook 的自定义 JSON body 支持 Aurabot 变量占位', async () => {
+  const calls = []
+  const body = `{
+  "title": "QQ 断开：\${account}",
+  "content": "时间: \${time}\\n原因: \${reason}\\n详情: \${detail}",
+  "event": "\${event}",
+  "message": "\${message}"
+}`
+  const n = notifier(noticeConfig({
+    webhook: { enabled: true, url: 'https://example.test/hook', body },
+  }), async (url, init) => { calls.push({ url, init }); return response(200) })
+  const r = await n.notify(event)
+  assert.equal(r.ok, true)
+  const payload = JSON.parse(calls[0].init.body)
+  assert.equal(payload.title, 'QQ 断开：10001')
+  assert.match(payload.content, /原因: 异常掉线/)
+  assert.match(payload.content, /详情: code 1006/)
+  assert.equal(payload.event.account, '10001')
+  assert.match(payload.message, /异常掉线/)
 })
 
 test('telegram 渠道调用 Bot API，带 chat_id 和模板文本', async () => {
