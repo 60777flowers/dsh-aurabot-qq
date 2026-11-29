@@ -141,9 +141,9 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 - 两者至少填一个；都填时分别向私聊和群发送；
 - 发送接口为 `POST /v2/users/{openid}/messages` / `POST /v2/groups/{group_openid}/messages`，请求头 `Authorization: QQBot <access_token>`，正文 `{"msg_type":0,"content":"..."}`。
 
-## 参考与许可
+## 致谢
 
-QQ 官方 Bot 的 OpenID 绑定流程参考了 [BetterGenshinImpact](https://github.com/babalae/better-genshin-impact/tree/refactor/20260930/BetterGenshinImpact/Service/Notification) 的 `QqWebSocketHelper` / Notification 模块。BetterGenshinImpact 使用 **GPL-3.0** 许可证（[许可证文本](https://www.gnu.org/licenses/gpl-3.0.html)）；本功能按其协议步骤和交互流程用 JavaScript 独立实现，相关参考内容的版权归 BetterGenshinImpact 贡献者所有。
+QQ 官方 Bot 的 OpenID 绑定流程参考了 [BetterGenshinImpact](https://github.com/babalae/better-genshin-impact/tree/refactor/20260930/BetterGenshinImpact/Service/Notification) 的 `QqWebSocketHelper` / Notification 模块（GPL-3.0）。本项目未直接使用其源码，仅参考流程并独立实现，特此感谢 BetterGenshinImpact 及其贡献者。
 
 ## 触发与原因
 
