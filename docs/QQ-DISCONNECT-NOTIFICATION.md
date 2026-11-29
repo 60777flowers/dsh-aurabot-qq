@@ -83,7 +83,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 | `channels.<name>.template` | 消息模板，留空使用全局模板；Webhook 的自定义 body 优先使用 `body` |
 | `channels.<name>.timeoutMs` / `retries` / `retryDelayMs` | 渠道级覆盖值 |
 
-模板占位符：`{time}`、`{account}`、`{instance}`、`{gateway}`、`{state}`、`{reason}`（中文原因）、`{reasonCode}`（内部原因码）、`{detail}`、`{eventId}`。
+模板占位符：`{time}`、`{account}`、`{instance}`、`{reason}`（中文原因）、`{detail}`。
 
 ## 内置渠道
 
@@ -112,7 +112,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 }
 ```
 
-用 `${变量}` 占位，Aurabot 实际可用变量：`${time}`、`${account}`、`${instance}`、`${gateway}`、`${state}`、`${reason}`（中文原因）、`${reasonCode}`（内部原因码）、`${detail}`、`${eventId}`、`${message}`（渲染后的通知文本）、`${event}`（完整事件对象，可作为整个字段值）。`${event}` 嵌入字符串时会转成 JSON 文本；未知变量会让本次发送报错并写日志。
+用 `${变量}` 占位。常用变量：`${time}`（时间）、`${account}`（账号）、`${instance}`（实例）、`${reason}`（中文原因）、`${detail}`（详情）。需要默认通知文本时用 `${message}`；需要完整事件对象时用 `${event}`（只能作为整个字段值，嵌入字符串会转成 JSON 文本）。未知变量会让本次发送报错并写日志。
 
 - `token` 非空时自动加 `Authorization: Bearer <token>`；
 - `headers` 可追加自定义请求头（不要在这里放密钥，优先用 `token` 字段）。
