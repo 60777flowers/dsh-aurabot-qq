@@ -26,6 +26,7 @@ import { registerSecret, redact } from './core/redact.js'
 import { createOneBotClient } from './onebot/client.js'
 import { createOutbox } from './onebot/outbox.js'
 import { createQQDisconnectNotifier } from './onebot/disconnect-notifier.js'
+import { createQqBindingManager } from './onebot/qq-binding.js'
 import { createSnowLumaManager, DOWNLOAD_PAGE } from './snowluma/manager.js'
 import { createHub, workspaceDirOf } from './chat/hub.js'
 import { createPersonaMemoryRuntime } from './core/persona-memory-bridge.js'
@@ -258,6 +259,9 @@ export function apply(ctx) {
   const disconnectNotifier = createQQDisconnectNotifier({
     getConfig,
     log: logger.child('disconnect-notice'),
+  })
+  const qqBindingManager = createQqBindingManager({
+    log: logger.child('qq-bind'),
   })
   // 连上后先核对登录的是不是机器人号，核对通过前不处理任何消息；不是就断开，不再自动重连
   let loginOk = false
@@ -1560,6 +1564,40 @@ export function apply(ctx) {
     } catch (error) {
       return { ok: false, message: '测试通知发送失败：' + (error && error.message ? error.message : error), result: null }
     }
+  })
+
+  // QQ 官方 Bot OpenID 绑定：C2C / 群 OpenID 只能从 QQ 网关事件中被动获取。
+  route('/panel/qq-bind/start', async (req) => {
+    const body = await readBody(req)
+    const type = body.type === 'group' ? 'group' : 'user'
+    try {
+      const cfg = getConfig()
+      const draftCfg = body.config
+        ? mergeFromPanel(cfg, { qqDisconnectNotice: { channels: { qqbot: body.config } } })
+        : cfg
+      const qq = draftCfg.qqDisconnectNotice?.channels?.qqbot || {}
+      const result = qqBindingManager.start({
+        type,
+        appId: qq.appId,
+        clientSecret: qq.clientSecret,
+        tokenUrl: qq.tokenUrl,
+        apiBase: qq.apiBase,
+      })
+      return result
+    } catch (error) {
+      return { ok: false, message: '启动绑定失败：' + (error && error.message ? error.message : error) }
+    }
+  })
+
+  route('/panel/qq-bind/status', async (req) => {
+    let id = ''
+    try { id = new URL(req.url, 'http://x').searchParams.get('id') || '' } catch (error) {}
+    return qqBindingManager.status(id)
+  })
+
+  route('/panel/qq-bind/cancel', async (req) => {
+    const body = await readBody(req)
+    return qqBindingManager.cancel(body.id)
   })
 
   route('/debug/session', async () => {

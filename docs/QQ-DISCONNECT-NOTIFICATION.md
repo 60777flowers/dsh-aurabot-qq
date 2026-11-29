@@ -134,10 +134,16 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 使用 QQ 开放平台官方 Bot API（不是个人 QQ 机器人，也不是 OneBot）：
 
 - `appId` / `clientSecret`：QQ 开放平台机器人 AppID 与 AppSecret；服务端用它们调用 `https://bots.qq.com/app/getAppAccessToken` 换 `access_token`；
+- **绑定用户 OpenID**：填好 AppID/AppSecret 后点击「绑定用户 OpenID」，60 秒内用手机 QQ 私聊机器人发送面板显示的验证码；收到 `C2C_MESSAGE_CREATE`（或 `FRIEND_ADD`）后自动填入 `openId` 并保存。
+- **绑定群 OpenID**：点击「绑定群 OpenID」，60 秒内把机器人拉进群，或在群里 @机器人 发送面板显示的验证码；收到 `GROUP_ADD_ROBOT` 或群 @消息后自动填入 `groupOpenId` 并保存。QQ 开放平台需开通对应的单聊/群聊事件权限。
 - `openId`：C2C 私聊目标的用户 OpenID；
 - `groupOpenId`：群聊目标的群 OpenID；
 - 两者至少填一个；都填时分别向私聊和群发送；
 - 发送接口为 `POST /v2/users/{openid}/messages` / `POST /v2/groups/{group_openid}/messages`，请求头 `Authorization: QQBot <access_token>`，正文 `{"msg_type":0,"content":"..."}`。
+
+## 参考与许可
+
+QQ 官方 Bot 的 OpenID 绑定流程参考了 [BetterGenshinImpact](https://github.com/babalae/better-genshin-impact/tree/refactor/20260930/BetterGenshinImpact/Service/Notification) 的 `QqWebSocketHelper` / Notification 模块。BetterGenshinImpact 使用 **GPL-3.0** 许可证（[许可证文本](https://www.gnu.org/licenses/gpl-3.0.html)）；本功能按其协议步骤和交互流程用 JavaScript 独立实现，相关参考内容的版权归 BetterGenshinImpact 贡献者所有。
 
 ## 触发与原因
 

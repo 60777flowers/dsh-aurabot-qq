@@ -274,6 +274,18 @@ test('断联通知配置页：发送测试按钮把当前渠道交给测试回�
   assert.deepEqual(tested, ['telegram'])
 })
 
+test('断联通知 QQ Bot 页：提供绑定用户和绑定群 OpenID 按钮', () => {
+  const p = loadPanel()
+  const page = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { channels: { qqbot: { enabled: true } } } },
+    setDraft: () => {},
+    saveChannel: () => {},
+  })
+  const t = text(page.tree)
+  assert.match(t, /绑定用户 OpenID/, 'QQ Bot 页应有绑定用户 OpenID 按钮')
+  assert.match(t, /绑定群 OpenID/, 'QQ Bot 页应有绑定群 OpenID 按钮')
+})
+
 test('断联通知配置页：保存按钮只保存当前渠道', async () => {
   const p = loadPanel()
   const saved = []

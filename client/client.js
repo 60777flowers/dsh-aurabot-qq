@@ -1638,6 +1638,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         return (firstEnabled || NOTICE_CHANNELS[0]).id
       })
       const [testState, setTestState] = useState({ channel: '', text: '', kind: '' })
+      const [qqBind, setQqBind] = useState({ type: '', id: '', status: '', message: '', code: '' })
+      const qqBindTimer = useRef(null)
+      const stopQqBindPolling = () => {
+        if (qqBindTimer.current) { clearInterval(qqBindTimer.current); qqBindTimer.current = null }
+      }
+      useEffect(() => () => stopQqBindPolling(), [])
       const current = NOTICE_CHANNELS.find((c) => c.id === activeChannel) || NOTICE_CHANNELS[0]
       const saveActive = async () => {
         if (typeof saveChannel === 'function') await saveChannel(current.id)
@@ -1655,6 +1661,50 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setTestState({ channel: name, text: '测试通知发送失败：' + (error?.message || error), kind: 'err' })
         }
       }
+      const cancelQqBind = async () => {
+        if (!qqBind.id) return
+        await post('/panel/qq-bind/cancel', { id: qqBind.id })
+        stopQqBindPolling()
+        setQqBind((v) => ({ ...v, status: 'cancelled', message: '已取消绑定' }))
+      }
+      const startQqBind = async (type) => {
+        if (qqBind.id && (qqBind.status === 'starting' || qqBind.status === 'waiting')) {
+          await cancelQqBind()
+          return
+        }
+        const channel = ch('qqbot')
+        const r = await post('/panel/qq-bind/start', { type, config: channel })
+        if (!r?.ok) {
+          setQqBind({ type, id: '', status: 'error', message: r?.message || '绑定失败' })
+          return
+        }
+        setQqBind({ type, id: r.id, status: 'starting', message: '正在连接 QQ 网关…', code: '' })
+        stopQqBindPolling()
+        qqBindTimer.current = setInterval(async () => {
+          const s = await get('/panel/qq-bind/status?id=' + encodeURIComponent(r.id))
+          const b = s?.binding
+          if (!b) {
+            stopQqBindPolling()
+            setQqBind({ type, id: r.id, status: 'error', message: s?.message || '绑定流程已失效', code: '' })
+            return
+          }
+          setQqBind({ type, id: r.id, status: b.status, message: b.message, code: b.code || '' })
+          if (b.status === 'success') {
+            stopQqBindPolling()
+            const field = type === 'group' ? 'groupOpenId' : 'openId'
+            setDraft(setPath(draft, p('qqbot', field), b.openId))
+            const saved = typeof saveChannel === 'function'
+              ? await saveChannel('qqbot', { [field]: b.openId })
+              : false
+            setQqBind({ type, id: r.id, status: 'success', message: saved === false ? '绑定成功，请点击「保存本渠道」' : '绑定成功，已保存', code: '' })
+          } else if (b.status === 'error' || b.status === 'cancelled') {
+            stopQqBindPolling()
+          }
+        }, 1000)
+      }
+      const qqBindStatus = (type) => qqBind.type === type && qqBind.message
+        ? h('div', { className: cx('ab-note', qqBind.status === 'error' ? 'err' : ''), style: { marginTop: 6 } }, qqBind.message)
+        : null
       const common = (name) => h(Fragment, null,
         h(Row, { label: '超时（毫秒）', hint: '500–60000；单个请求的最长等待时间' }, f.num(p(name, 'timeoutMs'), { min: 500, max: 60000, step: 500 })),
         h(Row, { label: '重试次数', hint: '首次失败后最多再试几次（0 = 只发一次）' }, f.num(p(name, 'retries'), { min: 0, max: 10, step: 1 })),
@@ -1694,8 +1744,18 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         current.id === 'qqbot' ? h(Card, { title: current.name, desc: current.desc, right: switchRow('qqbot') },
           h(Row, { label: 'AppID', hint: 'QQ 开放平台官方 Bot 的 AppID' }, f.text(p('qqbot', 'appId'), { size: 'wide', placeholder: '例如 102xxxxxx' })),
           h(Row, { label: 'AppSecret', hint: 'QQ 开放平台官方 Bot 的 AppSecret；已保存的不会回显' }, f.secret(p('qqbot', 'clientSecret'), { placeholder: ch('qqbot').clientSecretSet ? '已保存，不改就留空' : 'QQ 开放平台 AppSecret' })),
-          h(Row, { label: 'C2C 用户 OpenID', hint: '官方 Bot 的私聊 openid；与群 OpenID 至少填一个' }, f.text(p('qqbot', 'openId'), { size: 'wide', placeholder: '用户 openid' })),
-          h(Row, { label: '群 OpenID', hint: '官方 Bot 的群 group_openid；与用户 OpenID 至少填一个' }, f.text(p('qqbot', 'groupOpenId'), { size: 'wide', placeholder: '群 group_openid' })),
+          h(Row, { label: 'C2C 用户 OpenID', hint: '官方 Bot 的私聊 openid；可点右侧按钮自动绑定，与群 OpenID 至少填一个' },
+            h(Fragment, null,
+              h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center' } },
+                f.text(p('qqbot', 'openId'), { size: 'wide', placeholder: '用户 openid' }),
+                h(Btn, { small: true, kind: 'ghost', onClick: () => startQqBind('user') }, qqBind.type === 'user' && (qqBind.status === 'starting' || qqBind.status === 'waiting') ? '取消绑定' : '绑定用户 OpenID')),
+              qqBindStatus('user'))),
+          h(Row, { label: '群 OpenID', hint: '官方 Bot 的群 group_openid；可点右侧按钮自动绑定，与用户 OpenID 至少填一个' },
+            h(Fragment, null,
+              h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center' } },
+                f.text(p('qqbot', 'groupOpenId'), { size: 'wide', placeholder: '群 group_openid' }),
+                h(Btn, { small: true, kind: 'ghost', onClick: () => startQqBind('group') }, qqBind.type === 'group' && (qqBind.status === 'starting' || qqBind.status === 'waiting') ? '取消绑定' : '绑定群 OpenID')),
+              qqBindStatus('group'))),
           h(Row, { label: 'API 地址', hint: '默认 https://api.sgroup.qq.com' }, f.text(p('qqbot', 'apiBase'), { size: 'wide', placeholder: 'https://api.sgroup.qq.com' })),
           h(Row, { label: '消息模板', hint: '留空使用全局消息模板' }, f.area(p('qqbot', 'template'), { rows: 3 })),
           common('qqbot'), saveRow()) : null)
@@ -10506,10 +10566,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       saveRef.current = save
       // 断联通知页按渠道独立保存：只把选中的渠道放进提交对象，其它渠道完全不出现，
       // 由 mergeFromPanel 保留原值；preserveDraft 让未保存的其它 Tab 草稿不被回执冲掉。
-      const saveChannel = async (channelName) => {
+      const saveChannel = async (channelName, patch = null) => {
         const patched = clone(draft)
         const channels = clone((draft.qqDisconnectNotice || {}).channels || {})
-        patched.qqDisconnectNotice = { ...(patched.qqDisconnectNotice || {}), channels: { [channelName]: channels[channelName] || {} } }
+        const channel = channels[channelName] || {}
+        channels[channelName] = patch ? { ...channel, ...patch } : channel
+        patched.qqDisconnectNotice = { ...(patched.qqDisconnectNotice || {}), channels: { [channelName]: channels[channelName] } }
         if (savingRef.current) return false
         savingRef.current = true
         try { return await saveImpl(patched, { preserveDraft: true }) }
