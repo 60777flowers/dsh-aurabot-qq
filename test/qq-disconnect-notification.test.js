@@ -205,10 +205,29 @@ test('可注册自定义渠道，内置渠道之外也能扩展', async () => {
   assert.equal(got[0].ev.state, 'disconnected')
 })
 
+test('面板手工测试：绕过总开关和渠道 enabled，直接用草稿配置发送', async () => {
+  const calls = []
+  const cfg = noticeConfig({ telegram: { enabled: false, botToken: 'T', chatId: 'C' } }, { enabled: false }).qqDisconnectNotice
+  const n = notifier(noticeConfig({ telegram: { enabled: false, botToken: 'T', chatId: 'C' } }, { enabled: false }), async (url, init) => {
+    calls.push({ url, init })
+    return response(200, { ok: true })
+  })
+  const r = await n.testChannel('telegram', cfg, { account: '10001' })
+  assert.equal(r.ok, true)
+  assert.equal(r.channel, 'telegram')
+  assert.equal(calls.length, 1)
+  const body = JSON.parse(calls[0].init.body)
+  assert.equal(body.chat_id, 'C')
+  assert.match(body.text, /手工测试/)
+  assert.match(body.text, /10001/)
+})
+
 test('宿主接线：onState 的 disconnected/stopped 会调用通知服务', () => {
   const host = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8')
   assert.match(host, /createQQDisconnectNotifier\s*\(/, '宿主应创建断开通知服务')
   assert.match(host, /if \(s === 'disconnected' \|\| s === 'stopped'\)/, '应监听两类断开状态')
   assert.match(host, /disconnectNotifier\.notify\s*\(/, '断开状态应触发通知')
   assert.match(host, /heartbeatSec/, '应提供可选心跳探测')
+  assert.match(host, /route\('\/panel\/notice-test'/, '应提供面板手工测试接口')
+  assert.match(host, /disconnectNotifier\.testChannel\s*\(/, '手工测试应调用通知服务')
 })

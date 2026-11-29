@@ -324,6 +324,31 @@ export function createQQDisconnectNotifier({
     return { ok: entries.some(([, result]) => result.ok), eventId: event.id, results: Object.fromEntries(entries) }
   }
 
+  // 面板「发送测试」：绕过总开关和渠道 enabled，直接用当前草稿配置发一条测试消息。
+  async function testChannel(name, rawNotice = null, input = {}) {
+    const raw = rawNotice?.qqDisconnectNotice || rawNotice || (typeof getConfig === 'function' ? getConfig()?.qqDisconnectNotice : null)
+    const cfg = normalizeNoticeConfig(raw || {})
+    const channel = cfg.channels[name]
+    if (!channel) return { ok: false, channel: name, attempts: 0, error: `未知通知渠道：${name}` }
+    const at = Number(now())
+    const event = {
+      id: uuid(),
+      at,
+      time: formatTime(at),
+      state: 'test',
+      detail: asString(input.detail, 500) || 'manual test',
+      reason: 'manual_test',
+      reasonText: '手工测试',
+      account: asString(input.account, 80),
+      instance: asString(input.instance, 500) || '面板手动测试',
+      gateway: asString(input.gateway, 40),
+    }
+    const vars = { ...event, reasonCode: event.reason, reason: event.reasonText }
+    const message = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, vars)
+    const result = await sendWithRetry(name, channel, message, event, cfg)
+    return { ...result, channel: name }
+  }
+
   function registerChannel(name, sender) {
     const key = String(name || '').trim()
     if (!key || typeof sender !== 'function') throw new Error('registerChannel 需要 name 和发送函数')
@@ -331,5 +356,5 @@ export function createQQDisconnectNotifier({
     return () => senders.delete(key)
   }
 
-  return { notify, registerChannel, _senders: senders, _config: normalizeNoticeConfig }
+  return { notify, testChannel, registerChannel, _senders: senders, _config: normalizeNoticeConfig }
 }

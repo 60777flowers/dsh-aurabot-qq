@@ -1626,7 +1626,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     ]
 
     /** 断联通知渠道配置页：Tab 按渠道切换，每个渠道独立保存。 */
-    function DisconnectNotice({ draft, setDraft, saveChannel }) {
+    function DisconnectNotice({ draft, setDraft, saveChannel, testChannel }) {
       const f = useField(draft, setDraft)
       const base = 'qqDisconnectNotice'
       const notice = draft.qqDisconnectNotice || {}
@@ -1641,11 +1641,15 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const saveActive = async () => {
         if (typeof saveChannel === 'function') await saveChannel(current.id)
       }
+      const testActive = async () => {
+        if (typeof testChannel === 'function') await testChannel(current.id)
+      }
       const common = (name) => h(Fragment, null,
         h(Row, { label: '超时（毫秒）', hint: '500–60000；单个请求的最长等待时间' }, f.num(p(name, 'timeoutMs'), { min: 500, max: 60000, step: 500 })),
         h(Row, { label: '重试次数', hint: '首次失败后最多再试几次（0 = 只发一次）' }, f.num(p(name, 'retries'), { min: 0, max: 10, step: 1 })),
         h(Row, { label: '重试间隔（毫秒）', hint: '每次重试前的等待时间' }, f.num(p(name, 'retryDelayMs'), { min: 0, max: 60000, step: 500 })))
-      const saveRow = () => h('div', { className: 'ab-flex', style: { justifyContent: 'flex-end', marginTop: 12 } },
+      const saveRow = () => h('div', { className: 'ab-flex', style: { justifyContent: 'flex-end', gap: 8, marginTop: 12 } },
+        h(Btn, { small: true, kind: 'ghost', onClick: testActive }, '发送测试'),
         h(Btn, { kind: 'primary', onClick: saveActive }, '保存本渠道'))
       const switchRow = (name) => h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8 } },
         h('span', { className: 'ab-muted ab-small' }, ch(name).enabled ? '已启用' : '已停用'),
@@ -1683,7 +1687,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           common('qqbot'), saveRow()) : null)
     }
 
-    function Connect({ st, draft, setDraft, toast, reload, openWizard, saveChannel }) {
+    function Connect({ st, draft, setDraft, toast, reload, openWizard, saveChannel, testChannel }) {
       const f = useField(draft, setDraft)
       const sl = st.snowluma
       const [procs, setProcs] = useState(null)
@@ -1706,7 +1710,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h('h3', { style: { margin: 0 } }, '断联通知渠道'),
             h('div', { className: 'ab-spacer' }),
             h(Btn, { small: true, kind: 'ghost', onClick: () => setNoticeOpen(false) }, '关闭')),
-          h(DisconnectNotice, { draft, setDraft, saveChannel }))) : null
+          h(DisconnectNotice, { draft, setDraft, saveChannel, testChannel }))) : null
       return h(Fragment, null, h('div', { className: 'ab-grid' },
         h(Card, { title: '用什么接 QQ', right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导') : null }, h(GatewayChoice, { draft, setDraft })),
         external ? h(Card, { title: '接上 QQ（已有的 OneBot 机器人）', desc: '让你的 OneBot 服务登录机器人号 ' + (draft.botQQ || '') + '，把它的正向 WebSocket 地址填在这里，保存后插件就会去连。插件只连接，不会启动或注入任何东西；连上后会先核对登录的是不是机器人号，不是就断开。' },
@@ -10498,6 +10502,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         catch (error) { toast('保存失败：' + (error && error.message ? error.message : error), 'err'); return false }
         finally { savingRef.current = false }
       }
+      // 手工测试：直接拿当前草稿配置发给后端，不要求先保存；方便边填边试。
+      const testChannel = async (channelName) => {
+        const r = await post('/panel/notice-test', { channel: channelName, config: draft.qqDisconnectNotice })
+        toast(r.message || (r.ok ? '测试通知已发送' : '测试通知发送失败'), r.ok ? 'ok' : 'err')
+        return r
+      }
       // 右上角的开关立刻生效；有没保存的改动时连同改动一起保存，不会把它们冲掉
       const quickToggle = async (path, v) => {
         await save(setPath(dirtyRef.current ? draft : clone(draftBaseRef.current || st.config), path, v))
@@ -10569,7 +10579,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const conn = st.onebot.state === 'connected'
       const status = !cfg.enabled ? { cls: '', text: '休息中（总开关关着）' } : !conn ? { cls: 'err', text: 'QQ 没连上' } : cfg.debug ? { cls: 'warn', text: '在线 · 调试' } : cfg.dryRun ? { cls: 'warn', text: '在线 · 试运行' } : { cls: 'ok', text: '在线' }
       const persona = st.personas.find((p) => p.id === cfg.persona.current)
-      const props = { st, boot, draft, setDraft: setD, toast, reload, save, saveChannel, go, openWizard: () => setWizardOpen(true), voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
+      const props = { st, boot, draft, setDraft: setD, toast, reload, save, saveChannel, testChannel, go, openWizard: () => setWizardOpen(true), voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
       const showWizard = !cfg.setupDone || wizardOpen
       // 标签页：内置的按模块在不在跑决定显示；自己写的模块有设置或面板的各占一页
       const mods = st.modules || []

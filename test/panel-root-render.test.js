@@ -256,6 +256,21 @@ test('断联通知配置页：点 Tab 切换到目标渠道，且切换不丢草
   assert.equal(draft.qqDisconnectNotice.channels.webhook.url, 'https://keep.example/hook', '切换 Tab 不应丢掉目标渠道草稿')
 })
 
+test('断联通知配置页：发送测试按钮把当前渠道交给测试回调', async () => {
+  const p = loadPanel()
+  const tested = []
+  const page = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { channels: { telegram: { enabled: true }, webhook: { enabled: false }, qqbot: { enabled: false } } } },
+    setDraft: () => {},
+    saveChannel: () => {},
+    testChannel: async (name) => { tested.push(name); return { ok: true } },
+  })
+  const btn = findNode(page.tree, (n) => n.type === 'button' && text(n) === '发送测试')
+  assert.ok(btn, '找不到发送测试按钮')
+  await btn.props.onClick()
+  assert.deepEqual(tested, ['telegram'])
+})
+
 test('断联通知配置页：保存按钮只保存当前渠道', async () => {
   const p = loadPanel()
   const saved = []

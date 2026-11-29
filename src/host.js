@@ -1538,6 +1538,30 @@ export function apply(ctx) {
     return { ...(await overview()), ...saveReceipt(), message: '保存好了' + (pw ? '，' + pw.message : '') + debugNote }
   })
 
+  // 面板「发送测试」：使用当前草稿配置直接发一条测试通知，不要求先保存；绕过总开关和渠道 enabled。
+  route('/panel/notice-test', async (req) => {
+    const body = await readBody(req)
+    const channel = String(body.channel || '').trim()
+    if (!channel) return { ok: false, message: '没有指定通知渠道' }
+    try {
+      const cfg = getConfig()
+      // 草稿里的空 secret 是「未修改」，测试前先和已保存配置合并，避免测试因空 token 失败。
+      const draftCfg = body.config ? mergeFromPanel(cfg, { qqDisconnectNotice: body.config }) : cfg
+      const result = await disconnectNotifier.testChannel(channel, draftCfg.qqDisconnectNotice, {
+        account: cfg.botQQ,
+        instance: '面板手动测试',
+        gateway: cfg.gateway,
+      })
+      return {
+        ok: Boolean(result.ok),
+        message: result.ok ? `测试通知已发送（${channel}）` : `测试通知发送失败：${result.error || '未知错误'}`,
+        result,
+      }
+    } catch (error) {
+      return { ok: false, message: '测试通知发送失败：' + (error && error.message ? error.message : error), result: null }
+    }
+  })
+
   route('/debug/session', async () => {
     try {
       return await hub.ensureDebugSession()
