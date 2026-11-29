@@ -83,7 +83,19 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 | `channels.<name>.template` | 消息模板，留空使用全局模板；Webhook 的自定义 body 优先使用 `body` |
 | `channels.<name>.timeoutMs` / `retries` / `retryDelayMs` | 渠道级覆盖值 |
 
-模板占位符：`{time}`、`{account}`、`{instance}`、`{reason}`（中文原因）、`{detail}`。
+### 占位符说明
+
+消息模板使用 `{变量}`，Webhook 自定义 body 使用 `${变量}`。常用占位符：
+
+| 占位符 | 内容 |
+|---|---|
+| `{time}` / `${time}` | 通知时间，北京时间，例如 `2026-11-29 15:17:44 +08:00` |
+| `{account}` / `${account}` | 机器人 QQ 号 |
+| `{instance}` / `${instance}` | 当前连接入口，通常是 WebSocket/HTTP 地址；未配置时是网关名。手动测试固定为「面板手动测试」 |
+| `{reason}` / `${reason}` | 中文断开原因，例如「异常掉线」「心跳超时」 |
+| `{detail}` / `${detail}` | 底层断开细节，例如 `code 1006`、`heartbeat timeout`；主动停止时可能为空 |
+| `${message}` | 仅 Webhook body：按消息模板渲染后的完整通知文本 |
+| `${event}` | 仅 Webhook body：完整事件对象，只能作为整个字段值使用 |
 
 ## 内置渠道
 
@@ -112,7 +124,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 }
 ```
 
-用 `${变量}` 占位。常用变量：`${time}`（时间）、`${account}`（账号）、`${instance}`（实例）、`${reason}`（中文原因）、`${detail}`（详情）。需要默认通知文本时用 `${message}`；需要完整事件对象时用 `${event}`（只能作为整个字段值，嵌入字符串会转成 JSON 文本）。未知变量会让本次发送报错并写日志。
+用 `${变量}` 占位，常用变量见上方「占位符说明」。未知变量会让本次发送报错并写日志。
 
 - `token` 非空时自动加 `Authorization: Bearer <token>`；
 - `headers` 可追加自定义请求头（不要在这里放密钥，优先用 `token` 字段）。
