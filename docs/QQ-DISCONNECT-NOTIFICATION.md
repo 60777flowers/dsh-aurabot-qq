@@ -107,12 +107,12 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 
 ```json
 {
-  "title": "${subject}",
-  "content": "From: ${from}\nTo: ${to}\n\n aiExtractResult:${aiExtractResult}\n\n parsedText:${parsedText}"
+  "title": "QQ 连接断开",
+  "content": "时间: ${time}\n账号: ${account}\n实例: ${instance}\n原因: ${reason}\n详情: ${detail}"
 }
 ```
 
-用 `${变量}` 占位。示例变量是兼容别名：`${subject}`（标题）、`${from}`（账号）、`${to}`（实例）、`${aiExtractResult}`（原因）、`${parsedText}`（详情）。Aurabot 原生变量：`${time}`、`${account}`、`${instance}`、`${gateway}`、`${state}`、`${reason}`（中文原因）、`${reasonCode}`（内部原因码）、`${detail}`、`${eventId}`、`${message}`（渲染后的通知文本）、`${event}`（完整事件对象，可作为整个字段值）。`${event}` 嵌入字符串时会转成 JSON 文本；未知变量会让本次发送报错并写日志。
+用 `${变量}` 占位，Aurabot 实际可用变量：`${time}`、`${account}`、`${instance}`、`${gateway}`、`${state}`、`${reason}`（中文原因）、`${reasonCode}`（内部原因码）、`${detail}`、`${eventId}`、`${message}`（渲染后的通知文本）、`${event}`（完整事件对象，可作为整个字段值）。`${event}` 嵌入字符串时会转成 JSON 文本；未知变量会让本次发送报错并写日志。
 
 - `token` 非空时自动加 `Authorization: Bearer <token>`；
 - `headers` 可追加自定义请求头（不要在这里放密钥，优先用 `token` 字段）。
