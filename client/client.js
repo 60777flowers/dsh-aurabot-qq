@@ -566,7 +566,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-deep:#9cc4f5;--ab-sea:#6
 .ab-mood > i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--ab-sky),var(--ab-sea))}
 .ab-savebar{position:sticky;bottom:12px;margin-top:16px;display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:12px;background:var(--ab-card);border:1px solid var(--ab-sea);box-shadow:0 6px 24px rgba(0,0,0,.12);z-index:6}
 .ab-savebar .msg{flex:1;color:var(--ab-deep);font-weight:560}
-.ab-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);padding:9px 16px;border-radius:10px;background:var(--dsw-alias-toast-bg,#1f2328);color:var(--dsw-alias-toast-label,#fff);font-size:13px;z-index:50;box-shadow:0 6px 24px rgba(0,0,0,.2);max-width:80vw}
+.ab-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);padding:9px 16px;border-radius:10px;background:var(--dsw-alias-toast-bg,#1f2328);color:var(--dsw-alias-toast-label,#fff);font-size:13px;z-index:100;box-shadow:0 6px 24px rgba(0,0,0,.2);max-width:80vw}
 .ab-empty{padding:28px 12px;text-align:center;color:var(--ab-dim)}
 .ab-empty .big{font-size:28px;margin-bottom:4px}
 .ab-table{width:100%;border-collapse:collapse;font-size:12.5px}
@@ -1637,20 +1637,35 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         const firstEnabled = NOTICE_CHANNELS.find((c) => Boolean(ch(c.id).enabled))
         return (firstEnabled || NOTICE_CHANNELS[0]).id
       })
+      const [testState, setTestState] = useState({ channel: '', text: '', kind: '' })
       const current = NOTICE_CHANNELS.find((c) => c.id === activeChannel) || NOTICE_CHANNELS[0]
       const saveActive = async () => {
         if (typeof saveChannel === 'function') await saveChannel(current.id)
       }
       const testActive = async () => {
-        if (typeof testChannel === 'function') await testChannel(current.id)
+        const name = current.id
+        setTestState({ channel: name, text: '发送中…', kind: '' })
+        try {
+          // testChannel 由页面包一层 toast；直接 post 的兜底保证组件单独复用时按钮也真的能发。
+          const r = typeof testChannel === 'function'
+            ? await testChannel(name)
+            : await post('/panel/notice-test', { channel: name, config: draft.qqDisconnectNotice })
+          setTestState({ channel: name, text: r?.message || (r?.ok ? '测试通知已发送' : '测试通知发送失败'), kind: r?.ok ? 'ok' : 'err' })
+        } catch (error) {
+          setTestState({ channel: name, text: '测试通知发送失败：' + (error?.message || error), kind: 'err' })
+        }
       }
       const common = (name) => h(Fragment, null,
         h(Row, { label: '超时（毫秒）', hint: '500–60000；单个请求的最长等待时间' }, f.num(p(name, 'timeoutMs'), { min: 500, max: 60000, step: 500 })),
         h(Row, { label: '重试次数', hint: '首次失败后最多再试几次（0 = 只发一次）' }, f.num(p(name, 'retries'), { min: 0, max: 10, step: 1 })),
         h(Row, { label: '重试间隔（毫秒）', hint: '每次重试前的等待时间' }, f.num(p(name, 'retryDelayMs'), { min: 0, max: 60000, step: 500 })))
-      const saveRow = () => h('div', { className: 'ab-flex', style: { justifyContent: 'flex-end', gap: 8, marginTop: 12 } },
-        h(Btn, { small: true, kind: 'ghost', onClick: testActive }, '发送测试'),
-        h(Btn, { kind: 'primary', onClick: saveActive }, '保存本渠道'))
+      const saveRow = () => h(Fragment, null,
+        h('div', { className: 'ab-flex', style: { justifyContent: 'flex-end', gap: 8, marginTop: 12 } },
+          h(Btn, { small: true, kind: 'ghost', onClick: testActive }, '发送测试'),
+          h(Btn, { kind: 'primary', onClick: saveActive }, '保存本渠道')),
+        testState.channel === current.id && testState.text
+          ? h('div', { className: cx('ab-note', testState.kind), style: { marginTop: 8, textAlign: 'right' } }, testState.text)
+          : null)
       const switchRow = (name) => h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8 } },
         h('span', { className: 'ab-muted ab-small' }, ch(name).enabled ? '已启用' : '已停用'),
         f.sw(p(name, 'enabled')))
