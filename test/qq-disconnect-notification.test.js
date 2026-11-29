@@ -132,10 +132,8 @@ test('webhook 渠道按模板发送；失败按配置重试；同一事件窗口
 test('webhook 的自定义 JSON body 支持 Aurabot 变量占位', async () => {
   const calls = []
   const body = `{
-  "title": "QQ 断开：\${account}",
-  "content": "时间: \${time}\\n原因: \${reason}\\n详情: \${detail}",
-  "event": "\${event}",
-  "message": "\${message}"
+  "title": "\${subject}",
+  "content": "From: \${from}\\nTo: \${to}\\n\\n aiExtractResult:\${aiExtractResult}\\n\\n parsedText:\${parsedText}"
 }`
   const n = notifier(noticeConfig({
     webhook: { enabled: true, url: 'https://example.test/hook', body },
@@ -143,11 +141,11 @@ test('webhook 的自定义 JSON body 支持 Aurabot 变量占位', async () => {
   const r = await n.notify(event)
   assert.equal(r.ok, true)
   const payload = JSON.parse(calls[0].init.body)
-  assert.equal(payload.title, 'QQ 断开：10001')
-  assert.match(payload.content, /原因: 异常掉线/)
-  assert.match(payload.content, /详情: code 1006/)
-  assert.equal(payload.event.account, '10001')
-  assert.match(payload.message, /异常掉线/)
+  assert.equal(payload.title, 'QQ 连接断开')
+  assert.match(payload.content, /From: 10001/)
+  assert.match(payload.content, /To: ws:\/\/127\.0\.0\.1:3001/)
+  assert.match(payload.content, /aiExtractResult:异常掉线/)
+  assert.match(payload.content, /parsedText:code 1006/)
 })
 
 test('telegram 渠道调用 Bot API，带 chat_id 和模板文本', async () => {

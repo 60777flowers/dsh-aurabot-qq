@@ -177,7 +177,19 @@ async function sendWebhook({ channel, message, event, timeoutMs, fetchImpl }) {
   if (!channel.url) throw new Error('webhook 缺少 url')
   const headers = { 'content-type': 'application/json', ...(channel.headers || {}) }
   if (channel.token) headers.authorization = `Bearer ${channel.token}`
-  const vars = { ...event, event, message, reasonCode: event.reason, reason: event.reasonText || event.reason }
+  const reasonText = event.reasonText || event.reason
+  const vars = {
+    ...event,
+    event,
+    message,
+    subject: 'QQ 连接断开',
+    from: event.account,
+    to: event.instance,
+    aiExtractResult: reasonText,
+    parsedText: event.detail,
+    reasonCode: event.reason,
+    reason: reasonText,
+  }
   const payload = channel.body && channel.body.trim() ? renderJsonBody(channel.body, vars) : { text: message, event }
   const res = await request(channel.url, {
     method: 'POST',
