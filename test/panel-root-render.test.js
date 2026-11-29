@@ -98,6 +98,12 @@ function loadPanel() {
 }
 
 const text = (node) => (node == null || node === false || node === true ? '' : typeof node !== 'object' ? String(node) : Array.isArray(node) ? node.map(text).join('') : text(node.children))
+const findNode = (node, pred) => {
+  if (node == null || typeof node !== 'object') return null
+  if (Array.isArray(node)) { for (const n of node) { const hit = findNode(n, pred); if (hit) return hit } return null }
+  if (pred(node)) return node
+  return findNode(node.children, pred)
+}
 
 // ---- ready 分支要用的最小状态 ----
 const PERSONAS = [{ id: 'dafeiyu', name: '大肥鱼', tags: [] }]
@@ -192,7 +198,7 @@ test('AurabotPage 关键页签逐个渲染：概览/连接/人格/聊天/模型/
   }
 })
 
-test('断联通知页：连接状态卡片有入口，页面渲染三个渠道和断联字段', () => {
+test('断联通知页：连接状态卡片有入口，页面渲染渠道 Tab 和断联字段', () => {
   const p = loadPanel()
   assert.match(CLIENT(), /断联通知渠道/, '连接状态卡片应有打开断联通知页的按钮')
   const { tree } = p.render('DisconnectNotice', {
@@ -203,8 +209,63 @@ test('断联通知页：连接状态卡片有入口，页面渲染三个渠道�
   assert.match(t, /断联通知/)
   assert.match(t, /Telegram Bot/)
   assert.match(t, /Webhook/)
-  assert.match(t, /QQ Bot/)
+  assert.match(t, /QQ 官方 Bot（QQ 开放平台）/)
   assert.match(t, /心跳探测/)
+})
+
+test('断联通知配置页：按渠道 Tab 只渲染当前渠道，默认首个已启用', () => {
+  const p = loadPanel()
+  const makeDraft = (channels) => ({ ...minimalDraft, qqDisconnectNotice: { channels } })
+  let page = p.render('DisconnectNotice', {
+    draft: makeDraft({ telegram: { enabled: false }, webhook: { enabled: true }, qqbot: { enabled: false } }),
+    setDraft: () => {},
+    saveChannel: () => {},
+  })
+  let t = text(page.tree)
+  assert.match(t, /Webhook URL/, '默认应选中首个已启用渠道 Webhook')
+  assert.doesNotMatch(t, /Bot Token/, '未选中 Telegram 时不应平铺 Telegram 字段')
+  assert.doesNotMatch(t, /AppID/, '未选中 QQ 官方 Bot 时不应平铺它的字段')
+
+  const p2 = loadPanel()
+  page = p2.render('DisconnectNotice', {
+    draft: makeDraft({ telegram: { enabled: false }, webhook: { enabled: false }, qqbot: { enabled: false } }),
+    setDraft: () => {},
+    saveChannel: () => {},
+  })
+  t = text(page.tree)
+  assert.match(t, /Bot Token/, '没有已启用渠道时应默认选首个 Telegram')
+  assert.doesNotMatch(t, /Webhook URL/, '未选中 Webhook 时不应平铺 Webhook 字段')
+})
+
+test('断联通知配置页：点 Tab 切换到目标渠道，且切换不丢草稿', () => {
+  const p = loadPanel()
+  const draft = { ...minimalDraft, qqDisconnectNotice: { channels: { telegram: { enabled: false, botToken: 'keep-telegram' }, webhook: { enabled: false, url: 'https://keep.example/hook' }, qqbot: { enabled: false } } } }
+  const props = { draft, setDraft: () => {}, saveChannel: () => {} }
+  let page = p.render('DisconnectNotice', props)
+  assert.match(text(page.tree), /Bot Token/, '初始默认 Telegram')
+  const tab = findNode(page.tree, (n) => n.type === 'button' && text(n) === 'Webhook')
+  assert.ok(tab, '找不到 Webhook Tab')
+  tab.props.onClick()
+  page = p.render('DisconnectNotice', props)
+  const switched = text(page.tree)
+  assert.match(switched, /Webhook URL/, '切换后应显示 Webhook 字段')
+  assert.doesNotMatch(switched, /Bot Token/, '切换后不应显示 Telegram 字段')
+  assert.equal(draft.qqDisconnectNotice.channels.telegram.botToken, 'keep-telegram', '切换 Tab 不应改动草稿')
+  assert.equal(draft.qqDisconnectNotice.channels.webhook.url, 'https://keep.example/hook', '切换 Tab 不应丢掉目标渠道草稿')
+})
+
+test('断联通知配置页：保存按钮只保存当前渠道', async () => {
+  const p = loadPanel()
+  const saved = []
+  const page = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { channels: { telegram: { enabled: true }, webhook: { enabled: false }, qqbot: { enabled: false } } } },
+    setDraft: () => {},
+    saveChannel: async (name) => { saved.push(name); return true },
+  })
+  const btn = findNode(page.tree, (n) => n.type === 'button' && text(n) === '保存本渠道')
+  assert.ok(btn, '找不到保存本渠道按钮')
+  await btn.props.onClick()
+  assert.deepEqual(saved, ['telegram'])
 })
 
 test('TABS 每个 id 都在 body 映射里有落点（防「映射到不存在组件」回归）', () => {

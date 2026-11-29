@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 const src = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
-const start = src.indexOf('const saveImpl = async (override) => {')
+const start = src.indexOf('const saveImpl = async (override, options = {}) => {')
 const end = src.indexOf('      saveRef.current = save', start)
 assert.ok(start > 0 && end > start, '找不到面板 save 实现')
 const block = src.slice(start, end)

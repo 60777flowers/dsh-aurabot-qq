@@ -4,7 +4,7 @@ Aurabot 可以监听 OneBot 网关状态，在 QQ 连接断开时通过一个或
 
 ## 启用方式
 
-日常使用推荐在面板「连接 → 连接状态」卡片下方的「断联通知渠道」按钮打开配置页：总开关、去重窗口、心跳探测、全局模板，以及 Telegram / Webhook / QQ Bot 三个渠道的开关、地址、凭证、模板、超时和重试。
+日常使用推荐在面板「连接 → 连接状态」卡片下方的「断联通知渠道」按钮打开配置页：上方是总开关、去重窗口、心跳探测和全局模板；下方按渠道 Tab 切换，每个 Tab 只显示当前渠道的配置项、启停状态和「保存本渠道」，切换 Tab 会保留各渠道尚未保存的内容。
 
 也可以直接编辑 `config.json`，或用 `AURABOT_QQ_DISCONNECT_NOTIFY` 环境变量控制总开关：
 
@@ -51,10 +51,12 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
       },
       "qqbot": {
         "enabled": false,
-        "apiBase": "http://127.0.0.1:3000",
-        "accessToken": "",
-        "targetType": "private",
-        "targetId": "",
+        "apiBase": "https://api.sgroup.qq.com",
+        "tokenUrl": "https://bots.qq.com/app/getAppAccessToken",
+        "appId": "",
+        "clientSecret": "",
+        "openId": "",
+        "groupOpenId": "",
         "template": "",
         "timeoutMs": 5000,
         "retries": 2,
@@ -103,14 +105,15 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 - `token` 非空时自动加 `Authorization: Bearer <token>`；
 - `headers` 可追加自定义请求头（不要在这里放密钥，优先用 `token` 字段）。
 
-### `qqbot`
+### `qqbot`（QQ 官方 Bot / QQ 开放平台）
 
-通过 OneBot v11 HTTP API 发消息（适合另有一个可用的 OneBot HTTP 服务/NapCat）：
+使用 QQ 开放平台官方 Bot API（不是个人 QQ 机器人，也不是 OneBot）：
 
-- `apiBase`：例如 `http://127.0.0.1:3000`；
-- `accessToken`：OneBot HTTP token，可留空；
-- `targetType`：`private` 或 `group`；
-- `targetId`：QQ 号或群号。
+- `appId` / `clientSecret`：QQ 开放平台机器人 AppID 与 AppSecret；服务端用它们调用 `https://bots.qq.com/app/getAppAccessToken` 换 `access_token`；
+- `openId`：C2C 私聊目标的用户 OpenID；
+- `groupOpenId`：群聊目标的群 OpenID；
+- 两者至少填一个；都填时分别向私聊和群发送；
+- 发送接口为 `POST /v2/users/{openid}/messages` / `POST /v2/groups/{group_openid}/messages`，请求头 `Authorization: QQBot <access_token>`，正文 `{"msg_type":0,"content":"..."}`。
 
 ## 触发与原因
 
@@ -133,7 +136,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
     // 发送 message，失败时 throw；重试由 notifier 统一处理
   })
   ```
-- 通知发送器不会获取或记录 token 原文；Telegram `botToken`、Webhook `token`、QQBot `accessToken` 都在面板公开配置里脱敏。
+- 通知发送器不会获取或记录 token 原文；Telegram `botToken`、Webhook `token`、QQ 官方 Bot 的 `clientSecret` 都在面板公开配置里脱敏。
 
 ## 验证
 

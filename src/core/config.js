@@ -43,7 +43,7 @@ export const DEFAULTS = {
     channels: {
       telegram: { enabled: false, apiBase: 'https://api.telegram.org', botToken: '', chatId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
       webhook: { enabled: false, url: '', token: '', headers: {}, template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
-      qqbot: { enabled: false, apiBase: '', accessToken: '', targetType: 'private', targetId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
+      qqbot: { enabled: false, apiBase: 'https://api.sgroup.qq.com', tokenUrl: 'https://bots.qq.com/app/getAppAccessToken', appId: '', clientSecret: '', openId: '', groupOpenId: '', template: '', timeoutMs: 5000, retries: 2, retryDelayMs: 1000 },
     },
   },
   qqApi: { enabled: true }, // 她能用 qq_api_call 调 QQ 接口：别人只能查当前群，写操作只听主人
@@ -591,10 +591,17 @@ export function normalize(raw) {
   wh.token = String(wh.token || '').trim()
   wh.headers = isObj(wh.headers) ? wh.headers : {}
   const qb = dnc.qqbot
-  qb.apiBase = String(qb.apiBase || '').trim().replace(/\/+$/, '')
-  qb.accessToken = String(qb.accessToken || '').trim()
-  qb.targetType = qb.targetType === 'group' ? 'group' : 'private'
-  qb.targetId = String(qb.targetId || '').trim()
+  // QQ 开放平台官方 Bot：AppID + AppSecret（clientSecret）换 access_token；
+  // 目标使用 C2C 用户 OpenID / 群 OpenID，不使用 QQ 号等个人号标识。
+  qb.apiBase = String(qb.apiBase || 'https://api.sgroup.qq.com').trim().replace(/\/+$/, '')
+  qb.tokenUrl = String(qb.tokenUrl || 'https://bots.qq.com/app/getAppAccessToken').trim()
+  qb.appId = String(qb.appId || '').trim().slice(0, 200)
+  qb.clientSecret = String(qb.clientSecret || '').trim().slice(0, 4000)
+  qb.openId = String(qb.openId || '').trim().slice(0, 300)
+  qb.groupOpenId = String(qb.groupOpenId || '').trim().slice(0, 300)
+  delete qb.accessToken
+  delete qb.targetType
+  delete qb.targetId
   // 只认绝对路径（Windows 的 D:\\… 或 Linux 的 /…），别的当没填
   c.workspaceDir = String(c.workspaceDir || '').trim()
   if (c.workspaceDir && !/^([a-zA-Z]:[\\/]|\/)/.test(c.workspaceDir)) c.workspaceDir = ''
@@ -1204,7 +1211,7 @@ export function normalize(raw) {
 }
 
 // 面板里不回传原文的字段：路径（几层都行）
-const SECRETS = [['voice', 'fishApiKey'], ['snowluma', 'webuiPassword'], ['snowluma', 'httpToken'], ['snowluma', 'wsToken'], ['imageGen', 'apiKey'], ['imageGen', 'minimax', 'apiKey'], ['voice', 'asrApi', 'apiKey'], ['memory', 'vector', 'apiKey'], ['memory', 'rerank', 'apiKey'], ['song', 'neteaseCookie'], ['bili', 'cookie'], ['bili', 'sessdata'], ['bili', 'biliJct'], ['heybox', 'cookie'], ['bridge', 'token'], ['video', 'minimax', 'apiKey'], ['video', 'custom', 'headers'], ['voice', 'volcano', 'apiKey'], ['voice', 'breeze', 'key'], ['voice', 'breeze', 'password'], ['voice', 'minimax', 'apiKey'], ['backup', 'remote', 'token'], ['backup', 'remote', 'webdav', 'password'], ['qqDisconnectNotice', 'channels', 'telegram', 'botToken'], ['qqDisconnectNotice', 'channels', 'webhook', 'token'], ['qqDisconnectNotice', 'channels', 'qqbot', 'accessToken']]
+const SECRETS = [['voice', 'fishApiKey'], ['snowluma', 'webuiPassword'], ['snowluma', 'httpToken'], ['snowluma', 'wsToken'], ['imageGen', 'apiKey'], ['imageGen', 'minimax', 'apiKey'], ['voice', 'asrApi', 'apiKey'], ['memory', 'vector', 'apiKey'], ['memory', 'rerank', 'apiKey'], ['song', 'neteaseCookie'], ['bili', 'cookie'], ['bili', 'sessdata'], ['bili', 'biliJct'], ['heybox', 'cookie'], ['bridge', 'token'], ['video', 'minimax', 'apiKey'], ['video', 'custom', 'headers'], ['voice', 'volcano', 'apiKey'], ['voice', 'breeze', 'key'], ['voice', 'breeze', 'password'], ['voice', 'minimax', 'apiKey'], ['backup', 'remote', 'token'], ['backup', 'remote', 'webdav', 'password'], ['qqDisconnectNotice', 'channels', 'telegram', 'botToken'], ['qqDisconnectNotice', 'channels', 'webhook', 'token'], ['qqDisconnectNotice', 'channels', 'qqbot', 'clientSecret']]
 // 扩展模块设置里的密码类字段（模块加载时登记）：['ext', 模块id, 字段]
 const extraSecrets = new Map()
 export function registerSecretField(path) { extraSecrets.set(path.join('\u0000'), path) }

@@ -46,29 +46,32 @@ test('配置：默认关闭，三个内置渠道都有独立配置', () => {
   assert.equal(n.channels.telegram.enabled, false)
   assert.equal(n.channels.webhook.enabled, false)
   assert.equal(n.channels.qqbot.enabled, false)
-  assert.equal(n.channels.qqbot.targetType, 'private')
+  assert.equal(n.channels.qqbot.appId, '')
+  assert.equal(n.channels.qqbot.apiBase, 'https://api.sgroup.qq.com')
+  assert.equal(n.channels.qqbot.accessToken, undefined, '旧 OneBot accessToken 字段已移除')
+  assert.equal(n.channels.qqbot.targetType, undefined, '旧 targetType 字段已移除')
 })
 
 test('配置：渠道凭证在面板公开配置里脱敏', () => {
   const c = normalize(noticeConfig({
     telegram: { enabled: true, botToken: 'bot-secret' },
     webhook: { enabled: true, token: 'webhook-secret' },
-    qqbot: { enabled: true, accessToken: 'qq-secret' },
+    qqbot: { enabled: true, clientSecret: 'qq-secret' },
   }))
   const p = publicConfig(c).qqDisconnectNotice.channels
   assert.equal(p.telegram.botToken, '')
   assert.equal(p.telegram.botTokenSet, true)
   assert.equal(p.webhook.token, '')
   assert.equal(p.webhook.tokenSet, true)
-  assert.equal(p.qqbot.accessToken, '')
-  assert.equal(p.qqbot.accessTokenSet, true)
+  assert.equal(p.qqbot.clientSecret, '')
+  assert.equal(p.qqbot.clientSecretSet, true)
 })
 
 test('配置：渠道凭证传 null 能清空，空串保持旧值（面板清空按钮走 null）', () => {
   const c = normalize(noticeConfig({
     telegram: { enabled: true, botToken: 'bot-secret' },
     webhook: { enabled: true, token: 'webhook-secret' },
-    qqbot: { enabled: true, accessToken: 'qq-secret' },
+    qqbot: { enabled: true, clientSecret: 'qq-secret' },
   }))
   const cleared = mergeFromPanel(c, { qqDisconnectNotice: { channels: { telegram: { botToken: null } } } })
   assert.equal(cleared.qqDisconnectNotice.channels.telegram.botToken, '')
@@ -138,16 +141,36 @@ test('telegram 渠道调用 Bot API，带 chat_id 和模板文本', async () => 
   assert.equal(body.text, '断开 10001 / 异常掉线 / ws://127.0.0.1:3001')
 })
 
-test('qqbot 渠道通过 OneBot HTTP API 发到指定私聊/群', async () => {
+test('qqbot 渠道使用 QQ 开放平台官方 Bot API（AppID/AppSecret -> token，C2C/群 OpenID）', async () => {
   const calls = []
+  let tokenCalls = 0
   const n = notifier(noticeConfig({
-    qqbot: { enabled: true, apiBase: 'http://127.0.0.1:3000', accessToken: 'A', targetType: 'private', targetId: '42' },
-  }), async (url, init) => { calls.push({ url, init }); return response(200, { status: 'ok' }) })
+    qqbot: { enabled: true, appId: 'app-1', clientSecret: 'secret-1', openId: 'user-openid', groupOpenId: 'group-openid' },
+  }), async (url, init) => {
+    calls.push({ url, init })
+    if (url === 'https://bots.qq.com/app/getAppAccessToken') {
+      tokenCalls++
+      return response(200, { access_token: 'access-1', expires_in: '7200' })
+    }
+    return response(200, { id: 'msg-1' })
+  })
   const r = await n.notify(event)
   assert.equal(r.ok, true)
-  assert.equal(calls[0].url, 'http://127.0.0.1:3000/send_private_msg')
-  assert.equal(calls[0].init.headers.authorization, 'Bearer A')
-  assert.deepEqual(JSON.parse(calls[0].init.body), { user_id: 42, message: '断开 10001 / 异常掉线 / ws://127.0.0.1:3001' })
+  assert.equal(tokenCalls, 1)
+  const tokenCall = calls.find((c) => c.url === 'https://bots.qq.com/app/getAppAccessToken')
+  assert.deepEqual(JSON.parse(tokenCall.init.body), { appId: 'app-1', clientSecret: 'secret-1' })
+  const messages = calls.filter((c) => c.url.includes('/messages'))
+  assert.deepEqual(messages.map((c) => c.url), [
+    'https://api.sgroup.qq.com/v2/users/user-openid/messages',
+    'https://api.sgroup.qq.com/v2/groups/group-openid/messages',
+  ])
+  for (const c of messages) {
+    assert.equal(c.init.headers.authorization, 'QQBot access-1')
+    assert.deepEqual(JSON.parse(c.init.body), { msg_type: 0, content: '断开 10001 / 异常掉线 / ws://127.0.0.1:3001' })
+  }
+  // 同一 notifier 的后续通知复用 access_token，不重复换 token。
+  await n.notify({ ...event, account: '10002' })
+  assert.equal(tokenCalls, 1)
 })
 
 test('可注册自定义渠道，内置渠道之外也能扩展', async () => {
