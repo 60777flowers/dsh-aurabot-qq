@@ -1621,7 +1621,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
 
     const NOTICE_CHANNELS = [
       { id: 'telegram', name: 'Telegram', desc: '通过 Telegram Bot API 的 sendMessage 发送。' },
-      { id: 'webhook', name: 'Webhook', desc: '向指定 URL POST JSON：{ text, event }；可带 Bearer token。' },
+      { id: 'webhook', name: 'Webhook', desc: '向指定 URL POST JSON；默认 { text, event }，也可用自定义 JSON body；可带 Bearer token。' },
       { id: 'qqbot', name: 'QQ 官方 Bot（QQ 开放平台）', desc: 'QQ 开放平台官方 Bot（非个人 QQ / 第三方 OneBot）：用 AppID + AppSecret 换 access_token，按 C2C OpenID 或群 OpenID 发送。' },
     ]
 
