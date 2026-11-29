@@ -251,6 +251,8 @@ test('断联通知配置页：点 Tab 切换到目标渠道，且切换不丢草
   assert.match(switched, /Webhook URL/, '切换后应显示 Webhook 字段')
   assert.match(switched, /Body 自定义配置（JSON）/, 'Webhook 应提供 JSON body 配置')
   assert.match(switched, /\$\{time\}/, '应提示 Aurabot 可用变量')
+  assert.match(switched, /事件对象/, '默认 body 提示应说明 event 是对象')
+  assert.match(switched, /不会自动填入/, '示例应说明灰色占位不会自动填入')
   assert.doesNotMatch(switched, /Bot Token/, '切换后不应显示 Telegram 字段')
   assert.equal(draft.qqDisconnectNotice.channels.telegram.botToken, 'keep-telegram', '切换 Tab 不应改动草稿')
   assert.equal(draft.qqDisconnectNotice.channels.webhook.url, 'https://keep.example/hook', '切换 Tab 不应丢掉目标渠道草稿')
