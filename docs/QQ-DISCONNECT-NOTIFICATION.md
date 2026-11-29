@@ -80,7 +80,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 | `retryDelayMs` | 重试基础间隔；第 N 次重试等待 `retryDelayMs * N` 毫秒 |
 | `template` | 全局消息模板，渠道自己的 `template` 非空时优先 |
 | `channels.<name>.enabled` | 单独启用/禁用某个渠道 |
-| `channels.<name>.template` | 渠道专用模板，留空使用全局模板 |
+| `channels.<name>.template` | 消息模板，留空使用全局模板；Webhook 的自定义 body 优先使用 `body` |
 | `channels.<name>.timeoutMs` / `retries` / `retryDelayMs` | 渠道级覆盖值 |
 
 模板占位符：`{time}`、`{account}`、`{instance}`、`{gateway}`、`{state}`、`{reason}`（中文原因）、`{reasonCode}`（内部原因码）、`{detail}`、`{eventId}`。
