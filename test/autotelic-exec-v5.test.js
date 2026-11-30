@@ -345,5 +345,5 @@ test('频控跨重启持久（lead 裁决 2026-11-17）：注入 feedback 后，
   assert.ok(fb2.lastSpokeOf('curious') > 0, '发言时刻写在 feedback.json')
   const out = await mkExec(fb2).run(ticket({ id: 'again', ownerSide: true, steps: [{ desc: '又想分享', level: 'touch-owner' }] }))
   assert.equal(out.results[0].skipped, 'rate-limited', '重启后 24h 频控不重置')
-  rm(dir, { recursive: true, force: true })
+  try { rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
 })

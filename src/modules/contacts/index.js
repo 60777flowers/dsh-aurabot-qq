@@ -7,7 +7,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { defineTool, str, bool, int } from '../../tools/tools.js'
-import { profileToolVisible, profilePermits } from '../../chat/access.js'
+import { isOwner, isOwnerPrivateChat, profileToolVisible, profilePermits } from '../../chat/access.js'
 import { groupSettingsTool } from './group-settings.js'
 
 const PENDING_MAX = 50
@@ -31,7 +31,7 @@ export function requestLabel(userId) {
 }
 
 /** 白名单增删的纯逻辑：返回 { ok, message, next? }。next = 改完后的这张表（没变化时不给）。 */
-export function planWhitelist(cfg, { action, kind, id }) {
+export function planWhitelist(cfg, { action, kind, id }, identity = null) {
   const act = String(action || '').trim().toLowerCase()
   if (!['add', 'remove'].includes(act)) return { ok: false, message: 'action 只能是 add 或 remove' }
   const k = String(kind || '').trim().toLowerCase()
@@ -40,7 +40,7 @@ export function planWhitelist(cfg, { action, kind, id }) {
   if (!n) return { ok: false, message: '号码不对：要 5~12 位数字的 QQ 号 / 群号' }
   const label = k === 'private' ? 'QQ' : '群'
   const listName = k === 'private' ? '私聊白名单' : '群白名单'
-  if (k === 'private' && n === String(cfg.ownerQQ || '')) {
+  if (k === 'private' && isOwner(identity, n, 'qq')) {
     return act === 'remove'
       ? { ok: false, message: '主人不能被移出私聊白名单' }
       : { ok: true, message: '主人本来就能私聊，不用加白名单' }
@@ -61,9 +61,20 @@ export default {
   id: 'contacts',
   name: '好友申请与白名单',
   version: '1.0.0',
+  api: 2,
+  platforms: ['qq'],
   description: '处理好友申请、加群申请和邀请，改私聊 / 群白名单；主人私聊可管理群接话与旁听；权限在「权限」页',
   setup(api) {
-    const { hub, onebot } = api.core
+    const { hub, onebot, identity, routeOwner, resolveOwnerRoute } = api.core
+    const ownerTarget = () => {
+      if (typeof api.ownerChat === 'function') return api.ownerChat()
+      if (typeof resolveOwnerRoute === 'function') {
+        const r = resolveOwnerRoute({ purpose: 'proactive' })
+        return r && !r.blocked ? String(r.chatId || '') : ''
+      }
+      return String(routeOwner?.() || '')
+    }
+    const qqCall = (action, params, opts) => (typeof api.native === 'function' ? api.native('qq', action, params, opts) : onebot.call(action, params, opts))
     const pendingFile = () => api.dataDir('friend-requests.json')
     const groupPendingFile = () => api.dataDir('group-requests.json')
 
@@ -99,20 +110,125 @@ export default {
       return `${user} 邀请${invited}加入${group}`
     }
     const groupInFlight = new Set()
+    const ownerAcceptedFile = () => (typeof api.dataDir === 'function' ? api.dataDir('owner-invite-accepted.json') : '')
+
+    const loadOwnerAccepted = () => {
+      const f = ownerAcceptedFile()
+      if (!f || !existsSync(f)) return new Set()
+      try {
+        const j = JSON.parse(readFileSync(f, 'utf8'))
+        const list = Array.isArray(j) ? j.map((x) => String(x || '')).filter(Boolean) : []
+        return new Set(list.slice(-PENDING_MAX))
+      } catch {
+        return new Set()
+      }
+    }
+
+    const saveOwnerAccepted = () => {
+      const f = ownerAcceptedFile()
+      if (!f) return
+      try {
+        writeFileSync(f, JSON.stringify([...ownerInviteAccepted].slice(-PENDING_MAX)))
+      } catch (error) {
+        api.log.warn('存主人拉群去重记录出错：', error.message)
+      }
+    }
+
+    const autoWhitelistGroup = (groupId) => {
+      const n = cleanId(groupId)
+      if (!n || typeof api.setConfig !== 'function') return false
+      let added = false
+      api.setConfig((cur) => {
+        const list = (cur.allow?.groups || []).map(String)
+        if (list.includes(n) || list.includes(`qq:group:${n}`)) return cur
+        const nextPlan = planWhitelist(cur, { action: 'add', kind: 'group', id: n }, identity)
+        if (!nextPlan.ok || !nextPlan.changed) return cur
+        added = true
+        return { ...cur, allow: { ...cur.allow, groups: nextPlan.next } }
+      })
+      return added
+    }
+
+    const ownerInviteAccepted = loadOwnerAccepted()
+    const ownerInviteInFlight = new Set()
+    const isMissingGroupRequest = (error) => /matching group request(?: sequence)? not found|group request sequence .* not found/i.test(String(error?.message || ''))
+
+    const markOwnerInviteAccepted = (flag, groupId) => {
+      ownerInviteInFlight.delete(flag)
+      ownerInviteAccepted.add(flag)
+      while (ownerInviteAccepted.size > PENDING_MAX) {
+        const oldest = ownerInviteAccepted.values().next().value
+        if (oldest === undefined) break
+        ownerInviteAccepted.delete(oldest)
+      }
+      saveOwnerAccepted()
+      const pending = loadGroupPending()
+      if (pending.some((x) => x.flag === flag)) {
+        saveGroupPending(pending.filter((x) => x.flag !== flag))
+      }
+      autoWhitelistGroup(groupId)
+    }
 
     const onGroupRequest = (ev) => {
       if (!ev.flag || !['add', 'invite'].includes(ev.sub_type)) return
       const userId = String(ev.user_id || '')
       const groupId = String(ev.group_id || '')
+      const invitedId = String(ev.invited_id || '')
+      const cfg = api.config()
+      const botQQ = String(cfg.botQQ || '')
+
+      // 群邀请只处理「邀请机器人」或未带 invited_id 的事件；明确邀请其他人时不打扰主人。
+      if (ev.sub_type === 'invite' && invitedId && invitedId !== botQQ) return
+
+      // 主人自己拉机器人进群：这是主人已经做过的主动操作，直接接受并加入群白名单，
+      // 不要再把「是否通过邀请」弹回给主人。失败时记日志、入待处理列表并通知主人。
+      if (ev.sub_type === 'invite' && (!invitedId || invitedId === botQQ) && isOwner(identity, userId, 'qq')) {
+        const flag = String(ev.flag)
+        if (ownerInviteAccepted.has(flag) || ownerInviteInFlight.has(flag)) return
+        if (cfg.dryRun) return
+        ownerInviteInFlight.add(flag)
+        let reqPromise
+        try {
+          reqPromise = Promise.resolve(qqCall('set_group_add_request', { flag, sub_type: 'invite', approve: true }, { timeoutMs: 15000 }))
+        } catch (error) {
+          reqPromise = Promise.reject(error)
+        }
+        reqPromise.then(() => {
+          markOwnerInviteAccepted(flag, groupId)
+        }).catch((error) => {
+          // 邀请已经不在待处理队列里（常见于 QQ 已自动处理 / 机器人已经在群里）：
+          // set_group_add_request 会返回 matching group request not found。
+          // 这不是失败，按已处理收口，别再给主人弹一条“自动接受失败”。
+          if (isMissingGroupRequest(error)) {
+            api.log.info?.(`主人拉群邀请已不在待处理队列（群 ${groupId}），按已处理收口`)
+            markOwnerInviteAccepted(flag, groupId)
+            return
+          }
+          ownerInviteInFlight.delete(flag)
+          api.log.warn(`自动接受主人拉群邀请失败（群 ${groupId}）：${error?.message || error}`)
+          const list = loadGroupPending()
+          if (!list.some((x) => x.flag === flag)) {
+            list.push({ flag, subType: 'invite', userId, groupId, invitedId, comment: String(ev.comment || '').slice(0, 80), at: Date.now() })
+            saveGroupPending(list)
+          }
+          const curCfg = api.config()
+          const to = ownerTarget()
+          if ((curCfg.profilePerms?.qqFriendRequest || 'owner') !== 'off' && to) {
+            api.sendText(to, `你拉我进群 ${groupId || '未知群'} 时自动接受失败（${error?.message || error}），已记入待处理列表，可以让我列出待处理的加群申请后重试。`).catch(() => {})
+          }
+        })
+        return
+      }
+
       const list = loadGroupPending()
       if (list.some((x) => x.flag === String(ev.flag))) return
-      const req = { flag: String(ev.flag), subType: ev.sub_type, userId, groupId, invitedId: String(ev.invited_id || ''), comment: String(ev.comment || '').slice(0, 80), at: Date.now() }
+      const req = { flag: String(ev.flag), subType: ev.sub_type, userId, groupId, invitedId, comment: String(ev.comment || '').slice(0, 80), at: Date.now() }
       list.push(req)
       saveGroupPending(list)
-      const cfg = api.config()
-      if (cfg.ownerQQ && (cfg.profilePerms?.qqFriendRequest || 'owner') !== 'off') {
+      const to = ownerTarget()
+      if ((cfg.profilePerms?.qqFriendRequest || 'owner') !== 'off' && to) {
         const note = req.comment ? `，验证消息：「${req.comment}」` : ''
-        api.sendText(`private:${cfg.ownerQQ}`, `${groupRequestText(req, cfg.botQQ)}${note}。可以让我列出待处理的加群申请并通过或拒绝。`).catch(() => {})
+        api.sendText(to, `${groupRequestText(req, cfg.botQQ)}${note}。可以让我列出待处理的加群申请并通过或拒绝。`).catch(() => {})
       }
     }
 
@@ -131,23 +247,24 @@ export default {
         savePending(list)
       }
       const cfg = api.config()
-      if (isNew && cfg.ownerQQ && (cfg.profilePerms?.qqFriendRequest || 'owner') !== 'off') {
+      const to = ownerTarget()
+      if (isNew && (cfg.profilePerms?.qqFriendRequest || 'owner') !== 'off' && to) {
         const note = ev.comment ? `，验证消息：「${String(ev.comment).slice(0, 80)}」` : ''
         const how = isUnknownUser(userId)
           ? `现在它是第 ${list.length} 个待处理申请，跟我说「通过第 ${list.length} 个」或「拒绝第 ${list.length} 个」就行。`
           : `要通过就跟我说「通过 ${userId}」，不想加说「拒绝 ${userId}」。`
-        api.sendText(`private:${cfg.ownerQQ}`, `有人想加我好友：${requestLabel(userId)}${note}。${how}`).catch(() => {})
+        api.sendText(to, `有人想加我好友：${requestLabel(userId)}${note}。${how}`).catch(() => {})
       }
     })
 
     const guarded = (key, chat, sessionId, run) => async (args) => {
       const cfg = api.config()
-      const p = profilePermits(cfg, key, chat, hub.turnSendersAllOwner(sessionId))
+      const p = profilePermits(cfg, key, chat, hub.turnSendersAllOwner(sessionId), identity)
       if (!p.ok) return p
       return run(args, cfg)
     }
 
-    const groupOwner = (chat) => chat.kind === 'private' && Boolean(api.config().ownerQQ) && String(chat.userId) === String(api.config().ownerQQ)
+    const groupOwner = (chat) => isOwnerPrivateChat(identity, chat)
     const guardedGroup = (chat, sessionId, run) => guarded('qqFriendRequest', chat, sessionId, async (args, cfg) => {
       if (!groupOwner(chat) || !hub.turnSendersAllOwner(sessionId)) return { ok: false, message: '只有主人私聊才能处理加群申请' }
       return run(args, cfg)
@@ -159,7 +276,7 @@ export default {
     /** QQ 过滤的「可能认识的人」：uid 就是 set_friend_add_request / set_doubt_friends_add_request 的 flag。 */
     async function loadDoubtCandidates(pending) {
       let doubt = []
-      try { doubt = (await onebot.call('get_doubt_friends_add_request', { count: 50 }, { timeoutMs: 15000 })) || [] } catch (error) { doubt = [] }
+      try { doubt = (await qqCall('get_doubt_friends_add_request', { count: 50 }, { timeoutMs: 15000 })) || [] } catch (error) { doubt = [] }
       if (!Array.isArray(doubt)) doubt = []
       const seen = new Set(pending.map((x) => x.flag))
       const out = []
@@ -206,7 +323,7 @@ export default {
       if (chat.kind !== 'private' && chat.kind !== 'group') return []
       const cfg = api.config()
       const tools = []
-      if (profileToolVisible(cfg, 'qqFriendRequest', chat)) {
+      if (profileToolVisible(cfg, 'qqFriendRequest', chat, identity)) {
         tools.push(defineTool({
           name: 'qq_list_friend_requests',
           description: '列出收到过、尚未处理的好友申请（包括 QQ 号未知、被 QQ 过滤的申请），处理时使用列表里的序号或 flag。',
@@ -255,7 +372,7 @@ export default {
           }),
         }))
       }
-      if (groupOwner(chat) && profileToolVisible(cfg, 'qqFriendRequest', chat)) {
+      if (groupOwner(chat) && profileToolVisible(cfg, 'qqFriendRequest', chat, identity)) {
         tools.push(defineTool({
           name: 'qq_list_group_requests',
           description: '列出收到过、尚未处理的加群申请和邀请，处理时使用列表中的 flag。',
@@ -282,29 +399,40 @@ export default {
             if (groupInFlight.has(req.flag)) return { ok: false, message: '这条申请正在处理' }
             groupInFlight.add(req.flag)
             try {
-              await onebot.call('set_group_add_request', { flag: req.flag, sub_type: req.subType, approve, ...(reason && !approve ? { reason: String(reason) } : {}) }, { timeoutMs: 15000 })
+              await qqCall('set_group_add_request', { flag: req.flag, sub_type: req.subType, approve, ...(reason && !approve ? { reason: String(reason) } : {}) }, { timeoutMs: 15000 })
               saveGroupPending(loadGroupPending().filter((x) => x.flag !== req.flag))
+              if (req.subType === 'invite' && approve && isOwner(identity, req.userId, 'qq')) {
+                ownerInviteAccepted.add(req.flag)
+                while (ownerInviteAccepted.size > PENDING_MAX) {
+                  const oldest = ownerInviteAccepted.values().next().value
+                  if (oldest === undefined) break
+                  ownerInviteAccepted.delete(oldest)
+                }
+                saveOwnerAccepted()
+                autoWhitelistGroup(req.groupId)
+              }
               return { ok: true, message: `已${verb}「${label}」` }
             } catch (error) {
+              if (error?.code === 'unsupported-action') return { ok: false, message: '当前 QQ 网关不支持处理加群申请' }
               return { ok: false, message: `${verb}「${label}」没成功：${error.message}` }
             } finally { groupInFlight.delete(req.flag) }
           }),
         }))
       }
-      if (profileToolVisible(cfg, 'whitelist', chat)) tools.push(defineTool({
+      if (profileToolVisible(cfg, 'whitelist', chat, identity)) tools.push(defineTool({
         name: 'qq_whitelist',
         description: '改白名单：action 填 add（加进）或 remove（移出），kind 填 private（某个 QQ 号可以私聊你）或 group（允许群消息交给模块；是否 AI 接话另看群响应模式），id 填 QQ 号或群号。主人不能被移出。群模式用 qq_group_settings 查询或修改；仅模块限制不因重新加白而解除。',
         properties: { action: str('add 加进 / remove 移出'), kind: str('private 私聊的人 / group 群'), id: str('QQ 号或群号（数字）') },
         required: ['action', 'kind', 'id'],
         execute: guarded('whitelist', chat, sessionId, async (args, c) => {
-          const plan = planWhitelist(c, args)
+          const plan = planWhitelist(c, args, identity)
           if (!plan.ok || !plan.changed) return plan
           if (c.dryRun) return { ok: true, message: `试运行：本来要${plan.message}` }
           const key = String(args.kind).trim().toLowerCase() === 'private' ? 'private' : 'groups'
           // 用保存那一刻最新的配置再算一遍，免得盖掉面板刚改的
           let result = plan
           api.setConfig((cur) => {
-            result = planWhitelist(cur, args)
+            result = planWhitelist(cur, args, identity)
             if (!result.ok || !result.changed) return cur
             return { ...cur, allow: { ...cur.allow, [key]: result.next } }
           })

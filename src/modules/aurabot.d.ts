@@ -3,11 +3,128 @@
 //   /** @type {import('../aurabot').AurabotModule} */
 // VS Code 等编辑器就会给 api.* 补全和参数说明。完整说明见同目录的 API.md。
 
-export type ChatId = `private:${string}` | `group:${string}` | `system:${string}`
+export type Platform = 'qq' | 'feishu' | 'qqbot' | 'wechat-clawbot' | 'bridge' | (string & {})
+
+export type ChatId =
+  | `private:${string}`
+  | `group:${string}`
+  | `system:${string}`
+  | `${string}:private:${string}`
+  | `${string}:group:${string}`
+
+export interface MediaRef {
+  url?: string
+  path?: string
+  bytes?: Uint8Array
+  id?: string
+  mime?: string
+  md5?: string
+  size?: number
+  width?: number
+  height?: number
+  name?: string
+}
+
+export type Part =
+  | { type: 'text'; text: string }
+  | { type: 'image'; media?: MediaRef; file?: string; url?: string; base64?: string; width?: number; height?: number }
+  | { type: 'sticker'; media?: MediaRef; label?: string; native?: unknown; id?: string; file?: string; url?: string; name?: string }
+  | { type: 'voice'; media?: MediaRef; file?: string; url?: string; base64?: string; durationMs?: number }
+  | { type: 'video'; media?: MediaRef; file?: string; url?: string; durationMs?: number }
+  | { type: 'file'; media?: MediaRef; file?: string; url?: string; name?: string; size?: number }
+  | { type: 'mention'; account?: string; userId?: string; name?: string; all?: boolean }
+  | { type: 'face'; name?: string; value?: string; id?: string }
+  | { type: 'reply'; messageId: string }
+  | { type: 'card'; text?: string; title?: string; summary?: string; url?: string; from?: string; image?: string }
+  | { type: 'forward'; id: string }
+  | { type: 'poke' }
+  | { type: 'other'; text: string; native?: unknown }
+  | { type: 'raw'; platform: string; data: unknown }
+
+export type Feature =
+  | 'message.quote.send'
+  | 'message.quote.read'
+  | 'message.history.read'
+  | 'message.forward.expand'
+  | 'message.recall'
+  | 'message.reaction'
+  | 'media.fetch'
+  | 'chat.member.list'
+  | 'chat.member.read'
+  | 'chat.typing'
+  | 'sticker.send.native'
+  | 'sticker.collect'
+  | 'sticker.sync.native'
+  | 'card.send'
+
+export type FeatureMap = Record<Feature, boolean>
+
+export interface FeatureRequirements {
+  required?: Feature[]
+  optional?: Feature[]
+}
+
+export type FeatureUnavailableReason = 'offline' | 'disabled-by-config' | 'unsupported'
+
+export declare class FeatureUnavailableError extends Error {
+  code: 'FEATURE_UNAVAILABLE'
+  reason: FeatureUnavailableReason
+  feature: Feature | string
+  chatId: string
+  instance: string
+}
+
+export interface Caps {
+  image: boolean
+  sticker: boolean
+  voice: 'native' | 'file' | false
+  video: boolean
+  file: boolean
+  maxFileBytes: number
+  quoteReply: boolean
+  mention: boolean
+  mentionAll: boolean
+  poke: boolean
+  typing: boolean
+  recall: boolean
+  card: boolean
+  listenAllInGroup: boolean
+  proactive: 'free' | 'limited' | 'none'
+  replyWindowMs: number
+  repliesPerMessage: number
+  history: boolean
+  memberList: boolean
+  forwardExpand: boolean
+  features?: Partial<Record<Feature, boolean>>
+}
+
+export interface InstanceStatus {
+  instance: string
+  platform: Platform
+  name: string
+  enabled: boolean
+  state: 'stopped' | 'connecting' | 'connected' | 'reconnecting' | 'error'
+  detail?: string
+  self?: { account: string; name?: string } | null
+  caps: Caps | null
+}
+
+export interface OutboundSendOpts {
+  note?: string
+  kind?: 'reply' | 'proactive' | 'diary'
+  replyTo?: string
+  inResponseTo?: string
+  force?: boolean
+  sensitive?: boolean
+  throwOnError?: boolean
+  timeoutMs?: number
+  [key: string]: any
+}
 
 export interface Chat {
   chatId: ChatId
   kind: 'private' | 'group' | 'system'
+  platform?: Platform
   userId?: string
   groupId?: string
   title?: string
@@ -17,6 +134,8 @@ export interface Chat {
 export interface Message {
   kind: 'private' | 'group'
   chatId: ChatId
+  platform: Platform
+  instance: string
   userId: string
   groupId: string
   nickname: string
@@ -24,6 +143,10 @@ export interface Message {
   role: string
   messageId: string
   text: string
+  /** 标准化消息段 */
+  parts: Part[]
+  /** 已核对的跨平台统一身份；未认领或未启用身份库时为 null */
+  person: string | null
   /** @ 了她 */
   mentioned: boolean
   /** 引用的那条消息 id */
@@ -32,7 +155,7 @@ export interface Message {
   stickers: any[]
   records: any[]
   forwards: any[]
-  /** 原始 OneBot 事件 */
+  /** 原始平台事件 */
   raw: any
 }
 
@@ -62,6 +185,30 @@ export interface Where {
   /** full 主人私聊 / social 群聊和别人 */
   level: 'full' | 'social' | 'chat'
   sessionId: string
+  /** 当前会话所属平台实例的 14 项 L2 能力布尔表 */
+  features: FeatureMap
+}
+
+export interface ContextArgs {
+  chat: Chat
+  sessionId: string
+  features: FeatureMap
+}
+
+export interface ContextSpec {
+  platforms?: (Platform | '*')[]
+  features?: Feature[]
+  fn?: (args: ContextArgs) => string | void
+  render?: (args: ContextArgs) => string | void
+}
+
+export type RuleFn = string | string[] | ((kind: 'private' | 'social', cfg: any) => string | string[] | void)
+
+export interface RuleSpec {
+  platforms?: (Platform | '*')[]
+  features?: Feature[]
+  fn?: RuleFn
+  rule?: RuleFn
 }
 
 export interface Tool {
@@ -69,6 +216,8 @@ export interface Tool {
   description: string
   parameters: any
   output: any
+  platforms?: (Platform | '*')[]
+  features?: Feature[]
   execute(args: any, exec?: any): Promise<any>
 }
 
@@ -78,6 +227,10 @@ export interface ToolSpec {
   /** 参数（JSON Schema 的 properties） */
   properties?: Record<string, any>
   required?: string[]
+  /** 可选：限制该工具仅在匹配平台挂载 */
+  platforms?: (Platform | '*')[]
+  /** 可选：限制该工具仅在目标聊天具备全部指定 L2 能力时挂载 */
+  features?: Feature[]
   /** 返回 { ok, message }：message 是给她看的结果 */
   execute(args: any, exec?: any): any | Promise<any>
 }
@@ -86,8 +239,13 @@ export interface Command {
   name: string
   aliases?: string[]
   desc?: string
+  delegatable?: boolean
   /** 日志只记录命令名，发送失败时结束本次回执。 */
   sensitive?: boolean
+  /** 可选：限制该命令仅在匹配平台可用 */
+  platforms?: (Platform | '*')[]
+  /** 可选：限制该命令仅在目标聊天具备全部指定 L2 能力时可用 */
+  features?: Feature[]
   /** 返回的文字直接回给主人 */
   run(arg: string, msg: Message): string | void | Promise<string | void>
 }
@@ -188,8 +346,11 @@ export interface Events {
   activity: (a: { kind: 'in' | 'out'; chatId: ChatId; userId?: string; nickname?: string; text?: string; reply?: string; direct?: boolean; owner?: boolean }) => void
   /** 每条成功落盘后的流水快照；只看不改，调试模式不产生此事件。 */
   'chat/log': (row: ChatLogRow) => void
-  /** 所有原始 OneBot 事件（只看，不管白名单） */
+  /** 平台实例状态变化（只对声明了对应平台或 ['*'] 的模块派发） */
+  'platform/state': (status: InstanceStatus) => void
+  /** 所有原始 OneBot 事件（仅限声明 'qq' 的模块且已启用 QQ；只看不改，不管白名单） */
   onebot: (event: any) => void
+  /** QQ 网关连接状态变化（仅限声明 'qq' 的模块且已启用 QQ） */
   'onebot/state': (state: string) => void
   config: (cfg: any, before: any) => void
   'module/start': (id: string) => void
@@ -246,14 +407,32 @@ export interface Api {
   sendText(chatId: ChatId | string, text: string): Promise<any>
   /** 回某一条消息：群里以「引用回复」发出（对方能看到在回他），私聊直接发 */
   reply(msg: Message, text: string): Promise<any>
-  /** 这个 QQ 号是不是主人 */
-  isOwner(userId: string | number): boolean
+  /** 这个账号（按当前平台上下文）或 PersonId 是不是主人 */
+  isOwner(userId: string | number | Record<string, any>, platform?: Platform): boolean
   sendImage(chatId: ChatId | string, src: string): Promise<any>
   /** 发文件：本机绝对路径，或网关能取到的网址 / base64://（网关看不到本机路径时，小文件会自动改用 base64） */
   sendFile(chatId: ChatId | string, file: string, name?: string): Promise<any>
   /** 把本机音频文件当语音条发出去 */
   sendVoiceFile(chatId: ChatId | string, file: string, note?: string): Promise<any>
+  /** 统一多平台发送（经出站清洗与策略门闸，底层走 gateway.send） */
+  sendParts(chatId: ChatId | string, parts: Part[], opts?: OutboundSendOpts): Promise<any>
+  /** 从 chatId 解析平台名（例如 'qq' / 'feishu' / 'qqbot'），无法识别返回 '' */
+  platformOf(chatId: ChatId | string): Platform | ''
+  /** 查询当前聊天所属平台实例的能力表，实例未启动或不支持返回 null */
+  caps(chatId: ChatId | string): Caps | null
+  /** 查询目标聊天的 14 项 L2 能力布尔表；省略 chatId 时优先取当前平台上下文，其次取模块唯一平台/唯一启用实例；若无上下文且存在多个启用实例或断线时全为 false */
+  features(chatId?: ChatId | string): FeatureMap
+  /** 便捷判断某项 L2 能力在目标聊天是否可用 */
+  can(feature: Feature, chatId?: ChatId | string): boolean
+  /** 若目标聊天不具备某项 L2 能力则抛出带 reason 的 FeatureUnavailableError */
+  require(feature: Feature, chatId?: ChatId | string): void
+  ownerRoute(opts?: { purpose?: string }): { chatId: string; blocked: boolean; reason: string; target: any; fallbackUsed: boolean }
+  ownerChat(): string
+  /** 调用指定平台专有原生动作（必须在模块 platforms 里显式声明该平台） */
+  native(platform: Platform, action: string, params?: any, opts?: { timeoutMs?: number; [key: string]: any }): Promise<any>
+  /** @deprecated 仅 QQ 兼容；请改用 api.sendParts */
   sendSegments(chatId: ChatId | string, segments: Segment[], note?: string): Promise<any>
+  /** @deprecated 仅 QQ 兼容；请改用 api.native('qq', ...) */
   onebot(action: string, params?: any, opts?: { timeoutMs?: number }): Promise<any>
 
   // ---- 模型 ----
@@ -265,8 +444,8 @@ export interface Api {
   emit(event: string, ...args: any[]): void
   tool(builder: Tool | Tool[] | ((where: Where) => Tool | Tool[] | null | undefined)): Off
   defineTool(spec: ToolSpec): Tool
-  context(fn: (args: { chat: Chat; sessionId: string }) => string | void): Off
-  rule(fn: string | ((kind: 'private' | 'social', cfg: any) => string | string[] | void)): Off
+  context(fn: ((args: ContextArgs) => string | void) | ContextSpec): Off
+  rule(fn: RuleFn | RuleSpec): Off
   command(c: Command): Off
   every(ms: number, fn: () => any, label?: string): Off
   later(ms: number, fn: () => any): Off
@@ -281,8 +460,11 @@ export interface Api {
   has(id: string): boolean
   core: {
     hub: ChatHub
+    gateway?: any
     media: MediaAccess
+    /** @deprecated 仅 QQ 兼容；请改用 api.native('qq', ...) 与 api.on('platform/state', ...) */
     onebot: { call(action: string, params?: any, opts?: any): Promise<any>; state: string }
+    /** @deprecated 仅 QQ 兼容 */
     snowluma: any
     local: any
     groupRoles: any
@@ -328,7 +510,13 @@ export interface AurabotModule {
   name?: string
   version?: string
   /** 按哪一版扩展接口写的 */
-  api?: number
+  api?: 1 | 2 | 3 | number
+  /** 声明支持的平台（例如 ['qq']、['qq', 'feishu'] 或 ['*'] 平台无关）；缺省为 ['qq'] */
+  platforms?: (Platform | '*')[]
+  /** 仅作元信息申报（方案 A：不阻断模块加载），模块内部通过 api.can / api.require 运行时降级 */
+  features?: FeatureRequirements
+  /** 旧工具名 → 本模块权威工具名兼容映射（仅用于 resolveTool / /modules/tool，不暴露给模型） */
+  toolAliases?: Record<string, string>
   description?: string
   defaults?: Record<string, any>
   settings?: Setting[]

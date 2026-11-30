@@ -11,7 +11,7 @@
 // 作用：
 //   给宿主出站策略服务（A 线 `src/chat/outbound-policy.js`）提供两个可注册的策略源：
 //     · purpose —— 目的引擎（src/purpose/module.js 的主动找人）；
-//   二者竞争**同一份**按 ownerQQ 的逻辑发言预算域（createSharedBudget），
+//   二者竞争**同一份**按 owner PersonId 的逻辑发言预算域（createSharedBudget），
 //   同一时刻最多一个逻辑发言获授权；一次逻辑发言的多条气泡不重复扣额度。
 //
 // 契约（CONTRACT §2，逐条对应）：
@@ -37,13 +37,14 @@
 // 落盘（只写 dataDir）：
 //   <dataDir>/purpose-policy.json   目的引擎逻辑发言 + 生成尝试账本
 //   <dataDir>/speakup-policy.json   主动搭话每日次数与 nextAt
-//   <dataDir>/shared-budget.json    两个策略源共享的按 ownerQQ 预算域
+//   <dataDir>/shared-budget.json    两个策略源共享的按 owner 预算域
 //   没给 dataDir（或给空）时全部退化为内存，不碰磁盘。
 // ---------------------------------------------------------------------------
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { inHourWindow, nextWindowStart } from '../core/time-window.js'
+import { BIG } from '../core/config.js'
 
 const MINUTE = 60_000
 const VERSION = 1
@@ -145,15 +146,72 @@ function unlimitedIfZero(value) {
   return Math.round(n)
 }
 
-// ---------------- 共享预算域（按 ownerQQ 唯一） ----------------
+// ---------------- 共享预算域（按 owner PersonId 唯一） ----------------
 
 const BUDGET_REGISTRY = new Map()
 
-function normalizeBudgetState(raw, at, ownerQQ) {
+/** 解析私聊目标字符串：支持 private:<acc> 与 <plat>[#inst]:private:<acc>；platform 保留完整实例名，basePlatform 剥离 #inst 供 identity 查询。 */
+function parsePrivateTarget(to) {
+  const s = String(to ?? '').trim()
+  if (!s) return null
+  const bare = /^private\s*:\s*(.+)$/i.exec(s)
+  if (bare) {
+    const id = bare[1].trim()
+    return id ? { platform: '', basePlatform: '', id, bare: true } : null
+  }
+  const segs = s.split(':')
+  if (segs.length === 3 && segs[1].trim().toLowerCase() === 'private') {
+    const plat = segs[0].trim()
+    const basePlatform = plat.split('#')[0].trim()
+    const id = segs[2].trim()
+    return plat && basePlatform && id ? { platform: plat, basePlatform, id, bare: false } : null
+  }
+  if (segs.length >= 4 && segs[2].trim().toLowerCase() === 'private') {
+    const rawPlat = segs[0].trim()
+    const inst = segs[1].trim()
+    const basePlatform = rawPlat.split('#')[0].trim()
+    const id = segs.slice(3).join(':').trim()
+    const plat = basePlatform && inst ? `${basePlatform}#${inst}` : rawPlat
+    return plat && basePlatform && id ? { platform: plat, basePlatform, id, bare: false } : null
+  }
+  return null
+}
+
+function ownerScopeOf(to, identity, { defaultPlatform = '', ownerChat } = {}) {
+  const target = String(to ?? '').trim()
+  if (!target) return { managed: true } // 没给目标：按主人处理（调用方缺省面向主人）
+  const parsed = parsePrivateTarget(target)
+  if (!parsed) return { managed: false, reason: 'out-of-scope' }
+  const extraRaw = typeof ownerChat === 'function' ? ownerChat() : ownerChat
+  const extras = [].concat(extraRaw || []).filter(Boolean).map(String)
+  if (extras.includes(target)) return { managed: true }
+  if (!identity) return { managed: false, reason: 'out-of-scope' }
+  const platform = parsed.basePlatform || parsed.platform || String(defaultPlatform || '').trim()
+  if (!platform) return { managed: false, reason: 'out-of-scope' }
+  if (typeof identity.lookup === 'function') {
+    const person = identity.lookup(platform, parsed.id)
+    if (person) return identity.isOwner?.(person) ? { managed: true } : { managed: false, reason: 'out-of-scope' }
+  }
+  const owner = typeof identity.owner === 'function' ? identity.owner() : null
+  if (owner) {
+    if (typeof identity.accountsOf === 'function') {
+      const accs = identity.accountsOf(owner) || []
+      if (accs.some((a) => a && a.platform === platform && String(a.account) === parsed.id)) {
+        return { managed: true }
+      }
+    }
+    if (typeof identity.accountOn === 'function' && identity.accountOn(owner, platform) === parsed.id) {
+      return { managed: true }
+    }
+  }
+  return { managed: false, reason: 'out-of-scope' }
+}
+
+function normalizeBudgetState(raw, at, owner) {
   const src = isPlainObject(raw) ? raw : {}
   const s = {
     version: VERSION,
-    ownerQQ: String(ownerQQ ?? ''),
+    owner: String(owner ?? ''),
     day: typeof src.day === 'string' ? src.day : localDateKey(at),
     used: clampInt(src.used, 0, 0, 99999),
     lastSettledAt: Number(src.lastSettledAt) || 0,
@@ -167,7 +225,7 @@ function normalizeBudgetState(raw, at, ownerQQ) {
   for (const [name, lim] of Object.entries(limits)) {
     if (!isPlainObject(lim)) continue
     s.sourceLimits[name] = {
-      dailyMax: clampInt(lim.dailyMax, 0, 0, 999),
+      dailyMax: clampInt(lim.dailyMax, 0, 0, BIG), // 与全模块「上限不封顶」统一口径（BIG 只防手滑）；纯展示字段
       minGapMs: clampInt(lim.minGapMs, 0, 0, 24 * 60 * MINUTE),
     }
   }
@@ -175,7 +233,7 @@ function normalizeBudgetState(raw, at, ownerQQ) {
 }
 
 /**
- * 共享预算域：两个策略源抢同一份「按 ownerQQ 的逻辑发言额度」。
+ * 共享预算域：两个策略源抢同一份「按 owner（PersonId）的逻辑发言额度」。
  *
  * 语义：
  *   · 占用口径 = `used`（已结算的逻辑发言数）+ `inFlight`（已预占未结算）；
@@ -186,12 +244,12 @@ function normalizeBudgetState(raw, at, ownerQQ) {
  *   · 结算：`settle(id, {refund:false})` 记一次占用；`settle(id, {refund:true})` 只退还预占；
  *   · 重启：`used` 保留（额度不被重复授予），`inFlight` 丢弃（在途结果未知，不额外扣也不补发）。
  *
- * 单例：同进程内 `${dataDir}|${ownerQQ}` 唯一，两个策略源各建一次拿到的仍是同一份域。
+ * 单例：同进程内 `${dataDir}|${owner}` 唯一，两个策略源各建一次拿到的仍是同一份域。
  */
-export function createSharedBudget({ ownerQQ, dataDir, now, log, dailyMax, minGapMs } = {}) {
+export function createSharedBudget({ owner: ownerIn, dataDir, now, log, dailyMax, minGapMs } = {}) {
   const clock = clockOf(now)
   const dir = resolveDir(dataDir)
-  const owner = String(ownerQQ ?? '')
+  const owner = String(ownerIn ?? '')
   const regKey = `${dir || '<memory>'}|${owner}`
   if (BUDGET_REGISTRY.has(regKey)) return BUDGET_REGISTRY.get(regKey)
 
@@ -227,7 +285,7 @@ export function createSharedBudget({ ownerQQ, dataDir, now, log, dailyMax, minGa
   function setLimits({ source, dailyMax: srcDailyMax, minGapMs: srcMinGap, sharedDailyMax } = {}) {
     const name = String(source ?? '').trim() || 'unknown'
     state.sourceLimits[name] = {
-      dailyMax: clampInt(srcDailyMax, 0, 0, 999),
+      dailyMax: clampInt(srcDailyMax, 0, 0, BIG), // 同上：不封顶口径，纯展示
       minGapMs: clampInt(srcMinGap, 0, 0, 24 * 60 * MINUTE),
     }
     if (sharedDailyMax !== undefined && sharedDailyMax !== null) {
@@ -283,7 +341,7 @@ export function createSharedBudget({ ownerQQ, dataDir, now, log, dailyMax, minGa
   function snapshot() {
     const lim = limits()
     return {
-      ownerQQ: owner,
+      owner,
       day: state.day,
       used: state.used,
       inFlight: state.inFlight.map((x) => ({ ...x })),
@@ -295,7 +353,7 @@ export function createSharedBudget({ ownerQQ, dataDir, now, log, dailyMax, minGa
   }
 
   const budget = {
-    ownerQQ: owner,
+    owner,
     kind: 'shared-budget',
     limits,
     setLimits,
@@ -353,7 +411,7 @@ function ensurePurposePolicyDay(s, at) {
  * commit('failed') → 退逻辑发言额度、不退生成尝试额度（契约 §2）。
  * commit('uncertain') → 不退款（到底发没发不知道，保守按已占处理）。
  */
-export function createPurposePolicy({ getConfig, engine, state, now, dataDir, log, budget: injectedBudget } = {}) {
+export function createPurposePolicy({ getConfig, engine, state, now, dataDir, log, identity, owner: ownerOpt, ownerChat, defaultPlatform = '', budget: injectedBudget } = {}) {
   const name = 'purpose'
   const clock = clockOf(now)
   const dir = resolveDir(dataDir)
@@ -409,18 +467,15 @@ export function createPurposePolicy({ getConfig, engine, state, now, dataDir, lo
   // 最近一次拒绝的 reason / detail（面板显示「为什么现在不发」，见 §8.1）
   let lastReason = null
   let lastDetail = null
-  const ownerQQ = (() => {
-    try {
-      return String(cfgOf().ownerQQ ?? '')
-    } catch {
-      return ''
-    }
-  })()
-  const budget = injectedBudget || createSharedBudget({ ownerQQ, dataDir, now: clock, log })
+  const readOwner = () => String((typeof identity?.owner === 'function' ? identity.owner() : '') || (typeof ownerOpt === 'function' ? ownerOpt() : ownerOpt) || '').trim()
+  const owner = readOwner()
+  const budget = injectedBudget || createSharedBudget({ owner, dataDir, now: clock, log })
 
   function enabled() {
     const cfg = cfgOf()
-    return cfg.enabled !== false && cfg.ext?.purpose?.enabled === true
+    // 缺省 = 开，兼容旧 speakUp.enabled 兜底（与 purpose/module.js 的 purposeConfig 同口径）：
+    // ext.purpose.enabled 优先，未设时回落到 speakUp.enabled，仅在显式 false 时关闭。
+    return cfg.enabled !== false && (cfg.ext?.purpose?.enabled ?? cfg.speakUp?.enabled ?? true) !== false
   }
 
   /** 配置 → 门闸参数（与 purpose/module.js 的 purposeConfig 同口径，这里自带一份）。 */
@@ -430,18 +485,21 @@ export function createPurposePolicy({ getConfig, engine, state, now, dataDir, lo
     const su = cfg.speakUp || {}
     const awakeFrom = clampInt(ext.awakeFrom ?? su.awakeFrom, 8, 0, 24)
     const awakeTo = clampInt(ext.awakeTo ?? su.awakeTo, 23, 0, 24)
-    const attemptMaxRaw = clampInt(ext.maxPerDay ?? su.maxPerDay, 4, 0, 24)
+    const attemptMaxRaw = clampInt(ext.maxPerDay ?? su.maxPerDay, 3, 0, BIG) // 默认与 purpose/module.js 统一为 3；上限不封顶（BIG 只防手滑）
     const attemptMax = unlimitedIfZero(attemptMaxRaw)
-    const speechMax = unlimitedIfZero(clampInt(ext.speechMaxPerDay ?? attemptMaxRaw, attemptMaxRaw, 0, 24))
+    const speechMax = unlimitedIfZero(clampInt(ext.speechMaxPerDay ?? attemptMaxRaw, attemptMaxRaw, 0, BIG))
+    // pacing 与 purpose/module.js purposeConfig 同系数（conservative 1.5×、active 0.6×），保证面板预览与实际闸门一致
+    const pace = { conservative: 1.5, default: 1, active: 0.6 }[ext.pacing] || 1
     const gapMinMin = clampInt(ext.minIntervalMinutes ?? su.minIntervalMinutes, 90, 5, 2880)
     const gapMaxMin = Math.max(gapMinMin, clampInt(ext.maxIntervalMinutes ?? su.maxIntervalMinutes, 240, 5, 2880))
+    const clampGap = (ms) => Math.min(24 * 60 * MINUTE, Math.max(5 * MINUTE, ms))
     return {
       awakeFrom,
       awakeTo,
       attemptMax,
       speechMax,
-      gapMinMs: gapMinMin * MINUTE,
-      gapMaxMs: gapMaxMin * MINUTE,
+      gapMinMs: clampGap(Math.round(gapMinMin * pace) * MINUTE),
+      gapMaxMs: clampGap(Math.round(gapMaxMin * pace) * MINUTE),
     }
   }
 
@@ -569,12 +627,7 @@ export function createPurposePolicy({ getConfig, engine, state, now, dataDir, lo
    * 详见 speakup 侧同名函数的注释。
    */
   function scopeOf(to) {
-    const target = String(to ?? '').trim()
-    if (!target) return { managed: true }
-    if (!target.startsWith('private:')) return { managed: false, reason: 'out-of-scope' }
-    const qq = target.slice('private:'.length)
-    if (ownerQQ && qq === ownerQQ) return { managed: true }
-    return { managed: false, reason: 'out-of-scope' }
+    return ownerScopeOf(to, identity, { defaultPlatform, ownerChat })
   }
 
   /** 原子预占：同步返回，内部状态同步变更。 */
@@ -692,7 +745,7 @@ export function createPurposePolicy({ getConfig, engine, state, now, dataDir, lo
     const conf = gateConf()
     return {
       name,
-      ownerQQ,
+      owner: readOwner() || owner,
       state: stateOf(),
       day: s.day,
       attemptCount: s.attemptCount,

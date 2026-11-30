@@ -8,7 +8,7 @@ import { createMemoryStore, extractionMask } from '../src/features/memory.js'
 
 const id = '30000001', group = 'group:' + id, owner = '10000001'
 const row = (i, extra = {}) => ({ chatId: group, who: '同学', uid: '10000002', text: '消息' + i, t: 1_000_000 + i, ...extra })
-const bits = (rows, modes) => Array.from(extractionMask(rows, { ownerQQ: owner, memory: { groupExtraction: modes } }))
+const bits = (rows, modes) => Array.from(extractionMask(rows, { memory: { groupExtraction: modes } }, () => owner))
 test('相关对话：只凭互动证据，加同群最近五行、两分钟上下文，不按昵称和文本猜测', () => {
   const rows = [row(0), ...Array.from({length:6}, (_,i)=>row(180000+i)), row(180006, {chatId:'group:9'}), row(180007,{interaction:['10000002']}), row(180008,{who:'bot', text:'@机器人'}), row(400000,{uid:owner}), row(700000,{direct:true}), row(1000000,{who:'bot',uid:''}), row(1300000,{forgottenAt:1,direct:true}), row(1400000,{chatId:'private:1'}), row(1500000,{chatId:'qzone'})]
   assert.deepEqual(bits(rows),[0,0,1,1,1,1,1,0,1,0,1,1,1,0,1,1]); assert.equal(bits(rows,{[id]:'all'})[0],1)

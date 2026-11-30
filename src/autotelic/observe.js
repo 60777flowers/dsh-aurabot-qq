@@ -19,6 +19,8 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_TAGS, isValidTag } from './tags.js'
+import { isOwnerPrivateChat } from '../chat/access.js'
+import { parseChatId } from '../gateway/address.js'
 
 /** 观察来源的封闭集合。 */
 export const OBSERVE_SOURCES = ['chat', 'emotion', 'activity', 'note']
@@ -277,8 +279,8 @@ export function createChatCollector({ hub, identity, observe, now = () => Date.n
         scanned += 1
         const key = `${e.chatId}|${e.t}|${e.who}`
         if (!markSeen(key)) continue
-        const isGroup = String(e.chatId).startsWith('group:')
-        const isOwnerPriv = String(e.chatId) === `private:${ownerId}`
+        const isGroup = parseChatId(e.chatId)?.kind === 'group'
+        const isOwnerPriv = isOwnerPrivateChat(identity, e.chatId)
         if (!isOwnerPriv && !isGroup) continue
         // 纠偏识别只看主人私聊的话
         if (isOwnerPriv && observe.observeCorrection(text)) { corrections += 1; written += 1; continue }

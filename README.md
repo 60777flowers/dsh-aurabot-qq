@@ -2,9 +2,10 @@
 
 <img src="assets/banner.svg" alt="Aurabot · 大肥鱼" width="100%" />
 
-**住在 QQ 里的 AI 伙伴「大肥鱼」· DeepSeek Harness 插件**
+**住在聊天软件里的 AI 伙伴「大肥鱼」· DeepSeek Harness 插件**
 
 有人格、有心情、有记忆；能聊天、看图、发语音、发表情、唱歌、写空间、刷 B 站，还会主动找你。
+支持 **QQ、QQ 官方机器人、飞书、微信 ClawBot、企业微信、钉钉**：同一个她，可以同时住在多个 IM 里。
 
 [English](README_EN.md) · **简体中文**
 
@@ -15,18 +16,63 @@
 [![stars](https://img.shields.io/github/stars/aureth-labs/dsh-aurabot-qq?color=f5b301)](https://github.com/aureth-labs/dsh-aurabot-qq/stargazers)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](#-参与贡献)
 
+<p>
+  <img src="https://img.shields.io/badge/QQ-1EBAFC?logo=qq&logoColor=white" alt="QQ">
+  <img src="https://img.shields.io/badge/QQ%E5%AE%98%E6%96%B9%E6%9C%BA%E5%99%A8%E4%BA%BA-1EBAFC?logo=qq&logoColor=white" alt="QQ 官方机器人">
+  <img src="https://img.shields.io/badge/%E9%A3%9E%E4%B9%A6-3370FF" alt="飞书">
+  <img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1-07C160?logo=wechat&logoColor=white" alt="微信">
+  <img src="https://img.shields.io/badge/%E4%BC%81%E4%B8%9A%E5%BE%AE%E4%BF%A1-3370FF?logo=wechat&logoColor=white" alt="企业微信">
+  <img src="https://img.shields.io/badge/%E9%92%89%E9%92%89-1677FF?logo=dingtalk&logoColor=white" alt="钉钉">
+</p>
+
 </div>
 
-> Aurabot 把 **DeepSeek Harness（DSH）** 里的 AI 变成一个有 QQ 号的「人」：独立人格、会生气会开心、记得住聊天里的细节、认识你的朋友，也能在群里接梗、发语音条、用自己的声音唱歌、给空间写日记、刷 B 站。
+> Aurabot 把 **DeepSeek Harness（DSH）** 里的 AI 变成一个有「人格」的聊天伙伴：独立人格、会生气会开心、记得住聊天里的细节、认识你的朋友，也能接梗、发语音条、用自己的声音唱歌、给空间写日记、刷 B 站。
+>
+> 她不再只属于 QQ：QQ 个人号、QQ 官方机器人、飞书、微信 ClawBot、企业微信、钉钉都能接入。**每个平台是一个适配器，共用同一套人格、记忆、工具和面板；同一个主人的多平台私聊还能开启「共享私聊」。**
 >
 > 不是又一个「关键词回复机器人」——她的每一次回复、要不要接话、用什么模型、发出去什么，都是可插拔的模块；默认一切都是关着的，**不手动打开，一句话都不会发出去。**
 
 ```
-QQ ⇄ SnowLuma（OneBot v11，你自己安装/已有机器人也行）⇄ Aurabot 插件 ⇄ DSH 会话
-                                                    ├─ 人格 + 心情 + 记忆
-                                                    ├─ 工具 / 模块（可热插拔）
-                                                    └─ 面板（DSH Web）
+QQ 个人号 ⇄ SnowLuma（OneBot v11）┐
+QQ 官方机器人 / 飞书 / 微信 / 企业微信 / 钉钉
+              ⇅ 官方长连接 / 回调 / iLink
+           Aurabot 插件 ⇄ DSH 会话
+                         ├─ 人格 + 心情 + 记忆
+                         ├─ 工具 / 模块（可热插拔）
+                         └─ 面板（DSH Web）
 ```
+
+## 🌐 多平台支持
+
+一个 DSH 人格，可以同时接入多个平台。平台之间的连接方式、消息能力和权限限制由各自的 adapter 与 `caps` 诚实声明，不会把平台限制伪装成完整能力。
+
+| 平台 | 接入方式 | 她的能力与边界 |
+|---|---|---|
+| **QQ 个人号** | SnowLuma（OneBot v11），或任何已有的 OneBot v11 网关 | 最完整的 QQ 形态：私聊/群聊、图片、原生语音、引用、表情、主动消息；文件/视频/撤回等能力按网关探测结果决定。 |
+| **QQ 官方机器人** | 开放平台 AppID + AppSecret，WebSocket 或 Webhook；扫码创建也已接入 | 官方托管、私聊/群聊 @；图片、视频、文件可用；语音按音频文件发送；不支持引用回复；主动消息受平台额度限制。 |
+| **飞书** | 扫码创建机器人，或 App ID + App Secret；长连接/回调 | 私聊/群 @，图片、原生语音、视频、文件、引用和卡片；群全量消息需要额外敏感权限。 |
+| **微信 ClawBot** | 微信扫码绑定，iLink 长轮询 | 默认 1:1 私聊文本，图片/视频/文件可用；语音默认按音频文件发送；群聊需实验性灰度开启；主动消息受上下文令牌与频率限制。 |
+| **企业微信** | 扫码绑定，或 Bot ID + Secret；官方 WebSocket 长连接 | 私聊/群 @，图片、原生语音、视频、文件；主动消息免费；入站引用可读，但没有原生出站引用。 |
+| **钉钉** | 扫码创建，或 Client ID + Client Secret；Stream 长连接 | 私聊/群 @，图片、原生语音、文件；主动消息免费；不支持视频和原生引用回复。 |
+
+> 表中的「群聊」默认指**被 @ 或进入白名单后响应**；「群内全量」表示平台允许接收未 @ 的群消息并能用于旁听。
+> QQ 个人号的文件、视频、撤回等能力由 OneBot 网关决定；不同网关的实现可能不同。
+> QQ 空间、B 站、翻唱等模块仍以对应平台/工作区为入口；多平台共享的是人格、记忆、工具和会话路由。
+
+### 平台功能支持
+
+| 平台 | 私聊 | 群聊 | 图片 | 语音 | 视频 | 文件 | 引用回复 | 主动消息 | 群内全量 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| QQ 个人号（SnowLuma / OneBot v11） | ✅ | ✅ | ✅ | ✅ 原生 | ⚠️ 网关决定 | ⚠️ 网关决定 | ✅ | ✅ 自由 | ✅ |
+| QQ 官方机器人 | ✅ | ✅ @ | ✅ | ⚠️ 音频文件 | ✅ | ✅ | ❌ | ⚠️ 受限 | ⚠️ 需群主开放 |
+| 飞书 | ✅ | ✅ @ | ✅ | ✅ 原生 | ✅ | ✅ | ✅ | ✅ 可用范围内 | ⚠️ 需敏感权限 |
+| 微信 ClawBot | ✅ | ⚠️ 默认关/灰度 | ✅ | ⚠️ 默认文件 | ✅ | ✅ | ❌ | ⚠️ 受限 | ❌ |
+| 企业微信 | ✅ | ✅ 仅 @ | ✅ | ✅ 原生 | ✅ | ✅ | ⚠️ 入站可读 | ✅ 自由 | ❌ |
+| 钉钉 | ✅ | ✅ 仅 @ | ✅ | ✅ 原生 | ❌ | ✅ | ⚠️ 入站可读 | ✅ 自由 | ❌ |
+
+**图例：** ✅ 原生支持；⚠️ 受平台权限、网关实现或配置限制；❌ 当前不声明支持。
+**注意：** 主动消息还受平台额度、用户/群设置和 Aurabot 自身总开关约束；QQ 个人号的「网关决定」能力会显示在面板的「当前网关不支持」提示里。
 
 ---
 
@@ -45,7 +91,7 @@ QQ ⇄ SnowLuma（OneBot v11，你自己安装/已有机器人也行）⇄ Aurab
 
 | | 能力 | 说明 |
 |---|---|---|
-| 💬 | **私聊 & 群聊** | 每个 QQ 私聊/群对应一个独立的 DSH 会话，能看她想了什么、调了什么工具，也能直接插话 |
+| 💬 | **私聊 & 群聊** | 每个平台的私聊/群通常对应一个独立的 DSH 会话；开启共享私聊后，主人的多平台私聊会合流。能看她想了什么、调了什么工具，也能直接插话 |
 | 🎨 | **人格 & 心情** | 人格卡可切换/按节编辑；被夸被凶会推动心情，心情影响语气、表情、语音和回复快慢 |
 | 🗣️ | **语音条 & 唱歌** | edge-tts / 豆包语音（火山，填个 API Key 就能挑音色）/ MiniMax 语音（填 Key + Voice ID，支持自定义音色和情绪）/ 本地 CosyVoice、GPT-SoVITS、任意 HTTP TTS；云端识别（硅基 SenseVoice / OpenAI Whisper）可选；翻唱可导入 RVC 音色，说话唱歌同一个声音 |
 | 😀 | **表情包** | 自动收表情、AI 起名打标签、按语境挑表情；商城表情原样发送 |
@@ -53,7 +99,7 @@ QQ ⇄ SnowLuma（OneBot v11，你自己安装/已有机器人也行）⇄ Aurab
 | 📺 | **刷 B 站** | 从兴趣和记忆里挑视频看、读简介/字幕/热评、写评论、私聊分享；定时看别人回她的评论接着回 |
 | 🖼️ | **画图 & 本地接口** | 接内置生图或你自己的生图/语音/翻唱/识别服务，面板生成脚本、改完即生效 |
 | 🧠 | **长期记忆** | 记忆库、人物档案、相处经验、说话方式、空间日记都进上下文；可选**语义检索**（硅基 bge-m3 / 方舟豆包 / OpenAI / 本地 Ollama），按意思找旧记忆。支持导入旧档案、面板搜/改/删，自动记忆容量可调整（默认 3000 条）；见 [docs/EMBEDDING.md](docs/EMBEDDING.md) |
-| 🐟 | **桌面宠物（可选）** | 桌宠模块让她住在桌面上：待机动作、碎碎念、干活状态联动，永不打扰 QQ |
+| 🐟 | **桌面宠物（可选）** | 桌宠模块让她住在桌面上：待机动作、碎碎念、干活状态联动，不会往聊天平台发消息 |
 | 🌙 | **主动找你** | 主动搭话/目的引擎/晚安心情；可设醒着时间、频率、白名单，主人私事不外带 |
 | 🧩 | **模块市场** | 面板一键安装社区模块（桌宠、抖音、小黑盒、群管、手机操作……），配置/登录状态保留 |
 | 🔐 | **权限页** | 每个敏感操作单独设“关 / 仅主人私聊 / 所有人”，执行前再查一遍；试运行只回话不真做 |
@@ -62,7 +108,7 @@ QQ ⇄ SnowLuma（OneBot v11，你自己安装/已有机器人也行）⇄ Aurab
 
 ## 🚀 快速开始
 
-**你需要：** 一台能跑 DeepSeek Harness 的电脑（Windows 最省事）、一个当机器人的 QQ 小号、一个让机器人号上线的 QQ 网关（Windows 用 SnowLuma 最方便，Linux/Docker 用任何 OneBot v11 实现）。
+**你需要：** 一台能跑 DeepSeek Harness 的电脑（Windows 最省事），以及至少一个想接入的平台账号。QQ 个人号需要一个 QQ 网关（Windows 用 SnowLuma 最方便，Linux/Docker 用任何 OneBot v11 实现）；QQ 官方机器人、飞书、微信 ClawBot、企业微信、钉钉可以直接在设置向导里扫码或填写凭据。
 
 ### 1. 安装插件
 
@@ -82,11 +128,12 @@ dsh plugin --profile <profile> add github:aureth-labs/dsh-aurabot-qq
 
 ### 2. 跟着设置向导走
 
-1. 填机器人 QQ 号（小号）和你的 QQ 号
-2. 选 QQ 网关：
+1. 在向导里选择要接入的平台；填写该平台的机器人凭据或扫码授权
+2. 如果选 **QQ 个人号**，再选 QQ 网关：
    - **用 SnowLuma（Windows）**：下载解压 [SnowLuma](https://github.com/SnowLuma/SnowLuma/releases) → 启动 → 面板里本人同意它的协议（控制台密码自动生成）→ 登录机器人号 → 点「接入机器人号」
    - **接已有的 OneBot 机器人**：NapCat、LLOneBot、Lagrange、Docker 版 SnowLuma 都行；把正向 WebSocket 地址（和 token）填进向导即可，插件只连接、不启动
-3. 先试运行（只回话不真发），或者直接上线
+3. 其他平台不用 QQ 网关：在向导里直接选 QQ 官方机器人、飞书、微信 ClawBot、企业微信或钉钉，按页面扫码或填写凭据即可
+4. 先试运行（只回话不真发），或者直接上线
 
 > **Linux / Docker 注意：** 语音要 `python3-venv` 或 [uv](https://docs.astral.sh/uv/)；翻唱（RVC）目前只支持 Windows；容器连宿主机/别的容器上的 OneBot，地址用容器能访问到的主机名和端口，别填 `127.0.0.1`。
 
@@ -96,7 +143,7 @@ dsh plugin --profile <profile> add github:aureth-labs/dsh-aurabot-qq
 
 ## 🧩 模块系统
 
-除了核心（配置、QQ 网关、聊天中枢、人格、权限、面板），**每一项本事都是模块**。
+除了核心（配置、平台网关、聊天中枢、人格、权限、面板），**每一项本事都是模块**。
 
 - 面板「模块市场」一键安装/更新/卸载社区模块，仓库在 [dsh-aurabot-qq-mods](https://github.com/aureth-labs/dsh-aurabot-qq-mods)
 - 你自己写的模块放在数据目录 `modules/`，升级不覆盖，保存即生效（多文件、npm 依赖都能热重载）
@@ -110,9 +157,9 @@ dsh plugin --profile <profile> add github:aureth-labs/dsh-aurabot-qq
 
 ## 🛡️ 安全与隐私
 
-- **默认全关**：总开关关 + 试运行开，不手动打开一句都不会发到 QQ
+- **默认全关**：总开关关 + 试运行开，不手动打开一句都不会发到任何平台
 - **分场景权限**：主人私聊用完整工具；群聊和别人的私聊**不挂任何本机工具**；敏感操作（改资料、发文件、点歌、生图等）要求「这一轮说话的人全是主人」
-- **执行层兜底**：危险终端命令默认要你在 QQ 里回「确认」；QQ 要授权时可以在私聊回「确认」批准（可关）；插件卸载/重载会清掉等待中的确认和定时器
+- **执行层兜底**：危险终端命令默认要你在聊天里回「确认」；平台要授权时可以在私聊回「确认」批准（可关）；插件卸载/重载会清掉等待中的确认和定时器
 - **管理接口只许本机**：面板的所有管理接口（改配置、装模块、取联动密钥、下载桌宠客户端包）默认只接受本机回环访问，并带跨站（CSRF）防护。远程管理要在面板「安全防护」页显式开 `security.panelRemoteAccess`，**并且**在反向代理层再加一道认证（Basic Auth / OAuth）
 - **放反代必须配两件事**（面板「安全防护」页）：① `security.trustedProxy` 填反代地址——插件判断请求来源只看 TCP 对端地址，反代部署时对端永远是反代自己，不填的话所有访问都被当成「本机」，管理接口对反代流量**形同虚设**（且要求反代追加 `X-Forwarded-For`）；② `security.publicHostname` 填面板对外域名（有多个入口时用逗号分隔，比如对外域名 + 内网直连地址）——跨站防护把它算作同源，否则远端打开面板一保存就会被 403。反代请**只放行面板需要的精确路径**，不要整段 `/aurabot/api/*` 放行——那会把没有独立鉴权的模块接口一起暴露出去
 - **隐私边界**：主人私聊里的内容不会被带进群聊/别人的私聊；记忆按聊天来源隔离；社交场景只回忆当前聊天的事
@@ -132,6 +179,7 @@ dsh plugin --profile <profile> add github:aureth-labs/dsh-aurabot-qq
 | 文档 | 内容 |
 |---|---|
 | [用户手册](docs/USER-MANUAL.md) | 安装后的每一项配置、QQ 命令、面板说明——**先看这个** |
+| [通讯平台接入指南与规范](docs/PLATFORM-INTEGRATION.md) | 新增平台/实例/适配器的分层、能力、共享会话、安全、测试和 AI 贡献规范（含 [飞书](docs/ADAPTER-FEISHU.md)、[QQ 官方](docs/ADAPTER-QQBOT.md)、[微信 ClawBot](docs/ADAPTER-WECHAT-CLAWBOT.md)、[钉钉](docs/ADAPTER-DINGTALK.md)、[企业微信智能机器人](docs/ADAPTER-WECOM.md)） |
 | [写模块教程](docs/MODULE-TUTORIAL.md) | 从零写一个模块；怎么热重载、怎么套用改写挂钩 |
 | [模块 API](src/modules/API.md) | 扩展接口、工具、上下文、命令行、定时任务完整说明 |
 | [语义检索（Embedding）](docs/EMBEDDING.md) | 支持的服务、配置、维度/批量/超时、隐私与排错 |
@@ -183,6 +231,12 @@ dsh plugin --profile <profile> add github:aureth-labs/dsh-aurabot-qq
 git clone https://github.com/aureth-labs/dsh-aurabot-qq.git
 cd dsh-aurabot-qq
 npm test        # 单元测试 + 假 DSH 宿主/模拟 OneBot 的端到端测试
+```
+
+发布前运行 `test:release`，依次执行全量测试、类型检查和 QR 独立解码校验。
+
+```bash
+npm run test:release
 ```
 
 ```

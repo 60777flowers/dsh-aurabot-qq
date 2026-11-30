@@ -57,7 +57,7 @@ function setup(t, patch = {}) {
     else process.env.AURABOT_DATA_DIR = old
     rmSync(dir, { recursive: true, force: true })
   })
-  return { cfg, logs, calls, make, state: () => readMemoryState(dir) }
+  return { cfg, logs, calls, hub, make, state: () => readMemoryState(dir) }
 }
 
 const row = (chatId, uid, text, t) => ({ chatId, uid, who: uid === BOT ? 'bot' : '小明', text, t })
@@ -128,4 +128,105 @@ test('空闲提炼只给选入的行占预算，其余原文不进模型、群�
   s.logs.set(day, rows); const m = s.make(); await m.tick(); assert.equal(extractCalls(s).length, 0)
   rows[2].t = at + 240000; await m.tick(); const calls = extractCalls(s); assert.equal(calls.length, 1); assert.match(calls[0].text, /直接互动/); assert.doesNotMatch(calls[0].text, /环境流水|现在仍在聊天/)
   assert.equal((await m.backlog()).pending, 0); assert.equal((await m.backlog()).outOfScope, 2); assert.equal(s.state().extractBatches.count, 1)
+})
+
+test('空闲提炼扫描分片期间收到的新消息应阻止该轮提炼', async (t) => {
+  const s = setup(t)
+  const day = dayKey()
+  const chat = `private:${A}`
+  const oldRows = lines(chat, A, '之前的私聊', 40, Date.now() - 3 * 3600_000)
+  s.logs.set(day, oldRows)
+  let revision = 0
+  s.hub.chatLogRevision = () => revision
+  const read = s.hub.chatLogOf
+  s.hub.chatLogOf = (date) => {
+    const rows = read(date)
+    if (!revision && date === day) setImmediate(() => {
+      s.logs.set(day, [...oldRows, row(chat, A, '刚刚恢复聊天', Date.now())])
+      revision++
+    })
+    return rows
+  }
+  const mem = s.make()
+  await mem.tick()
+  assert.equal(revision, 1)
+  assert.equal(extractCalls(s).length, 0)
+})
+
+test('定时整理按聊天和日期凑满批次，其他群的无关消息不再切碎同一批', async t => {
+  const s = setup(t)
+  const at = Date.now() - 3600000
+  const rows = []
+  for (let i = 0; i < 80; i++) {
+    rows.push(row(`private:${A}`, A, `有效-${i}-结束`, at + i))
+    for (let j = 0; j < 250; j++) rows.push(row('group:unrelated', '888', '无关流水', at + i))
+  }
+  s.logs.set(dayKey(), rows)
+  const m = s.make(), before = await m.backlog()
+  assert.equal(before.pending, 80); assert.equal(before.batches, 1)
+  await m.consolidate({ includeToday: true })
+  assert.equal(extractCalls(s).length, 1)
+  assert.equal([...extractCalls(s)[0].text.matchAll(/有效-\d+-结束/g)].length, 80)
+  assert.doesNotMatch(extractCalls(s)[0].text, /无关流水/)
+  assert.equal((await m.backlog()).pending, 0)
+})
+
+test('活跃群的往日积压先于今日私聊；不足最少行数的旧消息也能收尾', async t => {
+  const s = setup(t), yesterday = dayKey(new Date(Date.now() - 86400000))
+  s.cfg.memory.extractMinLines = 20
+  s.logs.set(dayKey(), [row('group:999', '888', '今天仍在聊天', Date.now()), ...lines(`private:${A}`, A, '今天私聊', 40, Date.now() - 3600000)])
+  s.logs.set(yesterday, [row('group:999', '888', '昨日只剩一行', Date.now() - 86400000)])
+  const m = s.make(); await m.tick()
+  const calls = extractCalls(s)
+  assert.equal(calls.length, 2)
+  assert.match(calls[0].text, /昨日只剩一行/)
+  assert.doesNotMatch(calls.map(c => c.text).join('\n'), /今天仍在聊天/)
+  assert.equal((await m.backlog()).pending, 1)
+})
+
+test('旧积压整理期间新增消息留到下次，今日安静后再处理且不漏尾批', async t => {
+  const s = setup(t), yesterday = dayKey(new Date(Date.now() - 86400000)), today = dayKey()
+  s.cfg.memory.extractMinLines = 20
+  s.logs.set(yesterday, lines('group:999', '888', '昨日', 81, Date.now() - 86400000))
+  s.logs.set(today, lines('group:999', '888', '今日', 85, Date.now() - 3600000))
+  // 真实模型回调期间模拟一条新消息进入流水。
+  const push = s.calls.push.bind(s.calls)
+  s.calls.push = (...args) => {
+    if (!s.calls.length) s.logs.get(today).push(row('group:999', '888', '刚刚新增', Date.now()))
+    return push(...args)
+  }
+  const m = s.make(); await m.tick()
+  assert.equal(extractCalls(s).length, 2)
+  assert.equal((await m.backlog()).pending, 86)
+  s.logs.get(today).at(-1).t = Date.now() - 3600000
+  await m.tick()
+  assert.equal(extractCalls(s).length, 4)
+  assert.equal((await m.backlog()).pending, 0)
+  assert.equal(extractCalls(s).filter(c => c.text.includes('刚刚新增')).length, 1)
+})
+
+test('旧积压和今日多批同时可整理时，今日尾批不因不足最少行数而丢下', async t => {
+  const s = setup(t), yesterday = dayKey(new Date(Date.now() - 86400000))
+  s.cfg.memory.extractMinLines = 20
+  s.logs.set(yesterday, lines('group:999', '888', '昨日', 1, Date.now() - 86400000))
+  s.logs.set(dayKey(), lines('group:999', '888', '今日', 85, Date.now() - 3600000))
+  const m = s.make(); await m.tick()
+  assert.equal(extractCalls(s).length, 3)
+  assert.equal((await m.backlog()).pending, 0)
+})
+
+
+test('定时整理遇到聊天回合让路时不标记本次已完成，空闲后从成功批次接续', async t => {
+  const s = setup(t); s.cfg.memory.consolidateTimes = ['00:00']
+  s.logs.set(dayKey(), lines(`private:${A}`, A, '任务消息', 170, Date.now() - 3600000))
+  let busy = false; s.hub.busy = () => busy
+  const push = s.calls.push.bind(s.calls)
+  s.calls.push = (...args) => { if (!s.calls.length) busy = true; return push(...args) }
+  const m = s.make(); await m.tick()
+  assert.equal(extractCalls(s).length, 1)
+  assert.notEqual(s.state().runs?.['00:00'], dayKey())
+  busy = false; await m.tick()
+  assert.equal(extractCalls(s).length, 3)
+  assert.equal((await m.backlog()).pending, 0)
+  assert.equal(s.state().runs['00:00'], dayKey())
 })

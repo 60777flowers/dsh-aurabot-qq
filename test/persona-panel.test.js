@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { Script } from 'node:vm'
 import { normalize } from '../src/core/config.js'
 import { createMemoryStore } from '../src/features/memory.js'
+import { makeTestIdentity } from './helpers/identity.js'
 import { readMemoryState } from './helpers/memory-state.js'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 import { createConversationArchive } from '../src/chat/conversation-context.js'
@@ -64,14 +65,15 @@ function setup(t) {
     ],
   }
   const cfg = normalize({ ownerQQ: OWNER, allow: { private: [ALICE, BOB, '424242'] }, memory: { dailyConsolidate: false } })
-  const make = () => createMemoryStore({ getConfig: () => cfg, hub, log })
+  const identity = makeTestIdentity(OWNER, 'qq', { legacyIds: [OWNER, ALICE, BOB, CHARLIE, '424242'] })
+  const make = (dsh) => createMemoryStore({ getConfig: () => cfg, hub, log, identity, dsh })
   const state = () => readMemoryState(dir)
   t.after(() => {
     if (previous === undefined) delete process.env.AURABOT_DATA_DIR
     else process.env.AURABOT_DATA_DIR = previous
     rmSync(dir, { recursive: true, force: true })
   })
-  return { cfg, hub, make, state, now }
+  return { cfg, hub, identity, make, state, now }
 }
 
 test('人物墙包含画像、事实及个人梗概，主人优先，详情按 QQ 精确关联', (t) => {
@@ -171,7 +173,7 @@ test('人物和记忆面板路由接到同一份 store', async (t) => {
   const routes = new Map()
   const api = {
     config: () => s.cfg,
-    core: { hub: s.hub, http: { query: (req) => req.query || {}, body: async (req) => req.body || {} } },
+    core: { hub: s.hub, identity: s.identity, routeOwner: s.identity.routeOwner, http: { query: (req) => req.query || {}, body: async (req) => req.body || {} } },
     log, context() {}, on() {}, every() {}, tool() {}, route: (path, handler) => routes.set(path, handler),
   }
   memoryModule.setup(api)
@@ -463,7 +465,7 @@ test('面板一键清理按 QQ 隔离，旧流水不再读入，下一条私聊�
     assert.match(fake.turns.at(-1).userText, /QQ 历史里的新消息/)
     assert.doesNotMatch(fake.turns.at(-1).userText, /旧消息|没有时间/)
     const tools = api.modules.buildTools({ chat: { chatId, kind: 'private', userId: ALICE }, level: 'social', sessionId: fake.turns.at(-1).sessionId })
-    const result = await tools.find((tool) => tool.name === 'qq_chat_history').execute({})
+    const result = await tools.find((tool) => tool.name === 'chat_history').execute({})
     assert.match(result.message, /QQ 历史里的新消息/)
     assert.doesNotMatch(result.message, /旧消息|没有时间/)
     assert.equal(api.hub.recentMessagesOf(chatId).at(-1).text, '你好')
@@ -511,4 +513,43 @@ test('手填字段记成 ownerFields，画像作废重建也不丢（#590）', a
   assert.equal(state.profiles[ALICE].style, '')
   assert.ok(!(state.profiles[ALICE].ownerFields || []).includes('style'))
   assert.ok((state.profiles[ALICE].ownerFields || []).includes('persona'))
+})
+
+test('最后一条事实过期时，自动整理保留手填档案', async (t) => {
+  const s = setup(t)
+  const mem = s.make()
+  const text = '主人写的小档案'
+  assert.equal(mem.savePersonaPerson(ALICE, { text }).ok, true)
+  assert.equal(mem.update('alice-fact', { validUntil: s.now - 100 }).ok, true)
+  assert.equal(s.state().dirtyProfiles[ALICE], true)
+
+  assert.equal(await mem.buildProfile(ALICE), false)
+  const state = s.state()
+  assert.equal(state.profiles[ALICE].text, text)
+  assert.deepEqual(state.profiles[ALICE].ownerFields, ['text'])
+  assert.equal(state.dirtyProfiles[ALICE], undefined)
+})
+
+test('自动整理在途时保存的手填档案不会被迟到的模型结果覆盖', async (t) => {
+  const s = setup(t)
+  const { promise: started, resolve: signalStarted } = Promise.withResolvers()
+  const { promise: pending, resolve: finish } = Promise.withResolvers()
+  const { ctx } = createFakeDsh({ brain: async () => '' })
+  ctx.llm.stream = async function* () {
+    signalStarted()
+    await pending
+    yield { type: 'text-delta', text: '自动整理的小档案' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const mem = s.make(ctx)
+  const building = mem.buildProfile(ALICE)
+  const text = '在面板刚保存的档案'
+  try {
+    assert.equal(await Promise.race([started.then(() => true), building.then(() => false)]), true)
+    assert.equal(mem.savePersonaPerson(ALICE, { text }).ok, true)
+  } finally {
+    finish()
+  }
+  assert.equal(await building, false)
+  assert.equal(s.state().profiles[ALICE].text, text)
 })

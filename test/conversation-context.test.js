@@ -1,26 +1,50 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createConversationArchive, queriesFor, retrieve, packEvidence, recentWithin } from '../src/chat/conversation-context.js'
 
-test('rejected input is excluded from recall across restarts without losing later or other chats', () => {
+test('拒收输入重启后仍不参与上下文或召回，保留同毫秒的下一条和其他聊天', () => {
   const directory = mkdtempSync(join(tmpdir(), 'aurabot-rejected-'))
   let archive = createConversationArchive({ directory })
-  for (const chat of ['group:a','group:b']) {
-    archive.append(chat, { role:'user', id:'old', text:'Coffee旧约定' })
-    archive.append(chat, { role:'user', id:'bad', contextId:'rejected', at:42, text:'Coffee失败输入' })
-    archive.append(chat, { role:'user', id:'new', contextId:'later', at:42, text:'Coffee新消息' })
+  for (const chat of ['group:a', 'group:b']) {
+    archive.append(chat, { role: 'user', id: 'old', at: 41, text: 'Coffee旧约定' })
+    archive.append(chat, { role: 'user', id: 'bad', contextId: 'rejected', at: 42, text: 'Coffee失败输入' })
+    archive.append(chat, { role: 'user', id: 'new', contextId: 'later', at: 42, text: 'Coffee新消息' })
   }
-  assert.match(archive.recall('group:a','Coffee',{recentMessages:[]}).text,/失败输入/)
-  archive.excludeContext('group:a','rejected')
-  archive.excludeContext('group:a','rejected')
-  assert.doesNotMatch(archive.recall('group:a','Coffee',{recentMessages:[]}).text,/失败输入/)
+  assert.match(archive.recall('group:a', 'Coffee', { recentMessages: [] }).text, /失败输入/)
+  archive.excludeContext('group:a', 'rejected')
+  archive.excludeContext('group:a', 'rejected')
+  const recall = archive.recall('group:a', 'Coffee', { recentMessages: [] }).text
+  assert.doesNotMatch(recall, /失败输入/)
+  assert.match(recall, /新消息/)
   archive = createConversationArchive({ directory })
-  assert.deepEqual(archive.recent('group:a').map(x => x.id), ['old','new'])
-  assert.deepEqual(archive.recent('group:b').map(x => x.id), ['old','bad','new'])
-  assert.doesNotMatch(archive.recall('group:a','Coffee',{recentMessages:[]}).text,/失败输入/)
+  assert.deepEqual(archive.recent('group:a').map(x => x.id), ['old', 'new'])
+  assert.deepEqual(archive.recent('group:b').map(x => x.id), ['old', 'bad', 'new'])
+  assert.doesNotMatch(archive.recall('group:a', 'Coffee', { recentMessages: [] }).text, /失败输入/)
+})
+
+test('别名拒收记号会失效主键已缓存的召回片段，读取别名不改写日志', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aurabot-rejected-alias-'))
+  const chat = 'private:10001', alias = 'qq:private:10001'
+  const opts = { directory, aliasesFor: id => id === chat ? [alias] : [] }
+  const archive = createConversationArchive(opts)
+  archive.append(alias, { role: 'user', id: 'good', at: 10, text: 'Coffee旧消息' })
+  archive.append(alias, { role: 'user', id: 'bad', contextId: 'rejected', at: 11, text: 'Coffee拒收消息' })
+  const aliasKey = createHash('sha256').update('default\0' + alias).digest('hex')
+  const aliasPath = join(directory, aliasKey + '.jsonl')
+  const before = readFileSync(aliasPath, 'utf8')
+  assert.match(archive.recall(chat, 'Coffee', { recentMessages: [] }).text, /拒收消息/)
+
+  archive.excludeContext(alias, 'rejected')
+  assert.deepEqual(archive.recent(chat).map(x => x.id), ['good'])
+  const recall = archive.recall(chat, 'Coffee', { recentMessages: [] }).text
+  assert.doesNotMatch(recall, /拒收消息/)
+  assert.match(recall, /旧消息/)
+  assert.equal(readFileSync(aliasPath, 'utf8'), before)
+  assert.deepEqual(createConversationArchive(opts).recent(chat).map(x => x.id), ['good'])
 })
 
 test('省略说法可以借助多轮用户线索，明确转题不会带入旧主题', () => {
@@ -92,6 +116,70 @@ test('大段粘贴不会让旁边的小事实一起超过检索预算，原始�
   assert.equal(archive.recent(chat, 100).find(m => m.id === 'paste').text, pasted)
 })
 
+test('规范多平台 ChatId 支持归档与隔离，系统会话和畸形标识仍拒绝', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aurabot-multiplatform-archive-'))
+  const archive = createConversationArchive({ directory, namespace: 'default' })
+  archive.append('feishu:private:ou_1', { id: 'f1', role: 'user', text: '飞书约定周三上线' })
+  archive.append('wecom:private:zhangsan', { id: 'w1', role: 'user', text: '企微讨论周五评审' })
+  archive.append('dingtalk:group:cid_1', { id: 'd1', role: 'user', text: '钉钉群同步部署进度' })
+  archive.append('qq#2:private:10001', { id: 'q2', role: 'user', text: '副号QQ确认收到' })
+
+  assert.equal(archive.recent('feishu:private:ou_1').length, 1)
+  assert.match(archive.recall('feishu:private:ou_1', '周三上线', { recentMessages: [] }).text, /周三上线/)
+  assert.equal(archive.recall('wecom:private:zhangsan', '周三上线', { recentMessages: [] }).text, '')
+  assert.match(archive.recall('dingtalk:group:cid_1', '部署进度', { recentMessages: [] }).text, /部署进度/)
+  assert.equal(archive.recent('qq#2:private:10001')[0].text, '副号QQ确认收到')
+
+  for (const bad of ['system:bg', '', 'private:bad id', 'private:a:b:c', 'invalid']) {
+    assert.throws(() => archive.recent(bad), /Invalid conversation identity/)
+  }
+})
+
+test('aliasesFor 只读合并旧键 qq:private 档案：去重、追加只写主键且别名损坏仍 fail-closed', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aurabot-archive-alias-'))
+  const writer = createConversationArchive({ directory, namespace: 'default' })
+  writer.append('qq:private:10001', { id: 'old-1', role: 'user', text: '旧前缀档案约定周三露营', at: 1000 })
+  writer.append('qq:private:10001', { id: 'dup-1', role: 'assistant', text: '收到露营安排', at: 2000 })
+  writer.append('private:10001', { id: 'dup-1', role: 'assistant', text: '收到露营安排', at: 2000 })
+
+  const aliasKey = createHash('sha256').update('default\0qq:private:10001').digest('hex')
+  const primaryKey = createHash('sha256').update('default\0private:10001').digest('hex')
+  const aliasJournal = join(directory, aliasKey + '.jsonl')
+  const primaryJournal = join(directory, primaryKey + '.jsonl')
+  const aliasBefore = readFileSync(aliasJournal, 'utf8')
+
+  const archive = createConversationArchive({
+    directory,
+    namespace: 'default',
+    aliasesFor: (chatId) => (/^(private|group):[^\s:]+$/.test(chatId) ? [`qq:${chatId}`] : []),
+  })
+  const initial = archive.recent('private:10001')
+  assert.deepEqual(initial.map((m) => m.id), ['old-1', 'dup-1'])
+  assert.match(archive.recall('private:10001', '周三露营', { recentMessages: [] }).text, /周三露营/)
+
+  archive.append('private:10001', { id: 'new-1', role: 'user', text: '新主键补充账篷型号', at: 3000 })
+  assert.equal(existsSync(aliasJournal), true)
+  assert.equal(readFileSync(aliasJournal, 'utf8'), aliasBefore, '只读回退不得修改或删除别名旧档')
+  assert.match(readFileSync(primaryJournal, 'utf8'), /new-1/)
+
+  const reopened = createConversationArchive({
+    directory,
+    namespace: 'default',
+    aliasesFor: (chatId) => (/^(private|group):[^\s:]+$/.test(chatId) ? [`qq:${chatId}`] : []),
+  })
+  assert.deepEqual(reopened.recent('private:10001').map((m) => m.id), ['old-1', 'dup-1', 'new-1'])
+
+  const corruptDir = mkdtempSync(join(tmpdir(), 'aurabot-archive-alias-corrupt-'))
+  const corruptAliasFile = join(corruptDir, createHash('sha256').update('default\0qq:private:10002').digest('hex') + '.jsonl')
+  writeFileSync(corruptAliasFile, '{"bad"\n{"id":"ok"}\n', 'utf8')
+  const corruptArchive = createConversationArchive({
+    directory: corruptDir,
+    namespace: 'default',
+    aliasesFor: (chatId) => (/^(private|group):[^\s:]+$/.test(chatId) ? [`qq:${chatId}`] : []),
+  })
+  assert.throws(() => corruptArchive.recent('private:10002'), /Conversation journal is corrupt/)
+})
+
 test('追加消息后切块做增量：结果与全新重建一致，且不重扫旧消息', () => {
   const directory = mkdtempSync(join(tmpdir(), 'aurabot-archive-'))
   const chat = 'group:fixture'
@@ -131,4 +219,22 @@ test('忘了某人之后切块缓存要整份重建', () => {
   rules.push({ qq: '111' })
   assert.equal(archive.recall(chat, '火锅').text.includes('火锅'), false, '忘了的人的原话不该再被召回')
   assert.equal(archive.recall(chat, '爬山').text.includes('爬山'), true, '别人的话还在')
+})
+
+test('历史尾部有界，退出缓存的事件依然按持久档案去重', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'aurabot-archive-retention-'))
+  const chat = 'private:fixture'
+  const key = createHash('sha256').update('default\0' + chat).digest('hex')
+  const file = join(directory, key + '.jsonl')
+  const text = '有界快照'.repeat(800)
+  const rows = Array.from({ length: 400 }, (_, i) => ({
+    id: 'row-' + i, role: 'user', text, at: 1700000000000 + i,
+  }))
+  writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const archive = createConversationArchive({ directory })
+  assert.equal(archive.recent(chat, 1)[0].id, 'row-399')
+  assert.equal(archive.append(chat, { id: 'row-0', role: 'user', text: '重复' }), false)
+  assert.equal(archive.append(chat, { id: 'new', role: 'user', text: '追加' }), true)
+  assert.equal(archive.recent(chat, 1)[0].id, 'new')
+  assert.equal(JSON.parse(readFileSync(join(directory, key + '.json'), 'utf8')).messages, 401)
 })

@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto'
 
+const ownsRecoverableSession = (hub, session) => !hub.isSharedSession?.(session.id)
+  && /^(?:private|group):/.test(hub.chatOfSession(session.id) || '')
+
 // Recover the NEXT turn after explicit input moderation rejection.
 // Never retry the rejected request or delete the original transcript/attachments.
 export function isImageRejection(event) {
@@ -98,7 +101,7 @@ export async function withdrawRejectedInput(api, session, events, failure) {
 function inputRecovery(api, query) {
   let stopped = false, withdrawn = 0
   const pending = new Map(), checked = new WeakSet()
-  const owned = session => /^(?:private|group):/.test(api.core.hub.chatOfSession(session.id) || '')
+  const owned = session => ownsRecoverableSession(api.core.hub, session)
   function schedule(session, failure) {
     if (stopped || !owned(session)) return Promise.resolve()
     if (!failure && checked.has(session)) return pending.get(session.id) || Promise.resolve()
@@ -164,7 +167,7 @@ export default {
     const inputs = inputRecovery(api, query)
     let stopped = false, recovered = 0, omitted = 0
     const pending = new Map()
-    const owned = session => /^(?:private|group):/.test(api.core.hub.chatOfSession(session.id) || '')
+    const owned = session => ownsRecoverableSession(api.core.hub, session)
     async function recover(session, job) {
       // observeSession yields beyond session/event's publication boundary;
       // appending directly from that callback would be rejected as reentrant.

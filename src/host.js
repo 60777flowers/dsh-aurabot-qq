@@ -10,14 +10,15 @@ import { validMemberFilter } from './chat/member-filter.js'
 //
 // ⚠ 安全默认：总开关关、试运行开。不手动打开，一句都不会真的发到 QQ。
 
-import { readFileSync, existsSync, writeFileSync, unlinkSync, statSync, mkdirSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, readdirSync, existsSync, writeFileSync, unlinkSync, statSync, mkdirSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
-import net from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { randomUUID } from 'node:crypto'
-import { loadConfig, saveConfig, commitConfig, configRevision, publicConfig, mergeFromPanel, ownerAuthorizationRevision } from './core/config.js'
+import net from 'node:net'
+import { loadConfig, saveConfig, commitConfig, configRevision, normalize, publicConfig, mergeFromPanel, authOwnerKey, ownerAuthorizationRevision, normalizeFallbackOrderList, PLATFORM_SECRET_KEYS, readRawConfig, writeRawConfigAtomic, qqOwnershipConfigSnapshot } from './core/config.js'
 import { quietWindowOf } from './core/time-window.js'
 import { createLogger } from './core/logger.js'
 import { encodeResponse } from './core/http-compress.js'
@@ -25,7 +26,8 @@ import { createReplyStatus } from './core/reply-status.js'
 import { registerSecret, redact } from './core/redact.js'
 import { createOneBotClient } from './onebot/client.js'
 import { createOutbox } from './onebot/outbox.js'
-import { createQQDisconnectNotifier } from './onebot/disconnect-notifier.js'
+import { createQQDisconnectNotifier, isDisconnectNoticeEnabled } from './onebot/disconnect-notifier.js'
+import { createDisconnectHeartbeat } from './onebot/disconnect-heartbeat.js'
 import { createQqBindingManager } from './onebot/qq-binding.js'
 import { createSnowLumaManager, DOWNLOAD_PAGE } from './snowluma/manager.js'
 import { createHub, workspaceDirOf } from './chat/hub.js'
@@ -33,6 +35,7 @@ import { createPersonaMemoryRuntime } from './core/persona-memory-bridge.js'
 import { normalizeSelection } from './chat/chat-model.js'
 import { grantOwner, moveWorkspace, realWorkspace } from './core/workspace-move.js'
 import { createLocal, fileOf, toImageBuffer } from './local/local.js'
+import { findFfmpegForConfig } from './core/img.js'
 import { createGroupRoles } from './chat/group-roles.js'
 import { defaultModel, askModel, modelReasoning, modelVision, clearReasoningCache, clearVisionCache } from './core/llm.js'
 import { mimeOf } from './chat/inbound.js'
@@ -41,20 +44,48 @@ import { buildFaceIndex } from './chat/faces.js'
 import { FACE_TABLE } from './chat/face-table.js'
 import { dataDir, ensureDir } from './core/store.js'
 import { createUsageFx } from './core/usage-fx.js'
-import { initUsage, usageReport, closeUsage } from './core/usage.js'
+import { initUsage, usageReportAsync, closeUsage } from './core/usage.js'
 import { createUpdateChecker, changelogSection, hostEnv, updatePlan, repoOf } from './core/update.js'
 import { parseCommand, runCommand, createMutes, commandList } from './chat/commands.js'
-import { isOwner, groupResponseMode } from './chat/access.js'
+import { ownerPrivateChatIds, groupResponseMode } from './chat/access.js'
 import { changePermissions, changePrivateWhitelist, privatePermissionCatalog } from './chat/permission-policy.js'
 import { canUseDelegatedCommand, delegatedCommandKey, runPersonalModelCommand } from './chat/delegated-commands.js'
-import { listPersonas, readPersona, savePersona, deletePersona, currentPersonaText, resolvePersonaId, rulesText, seedPersonas, safeId, dataOwner, claimPending, hasRootData, personaDataDir, personaNow } from './persona/personas.js'
+import { listPersonas, readPersona, savePersona, deletePersona, currentPersonaText, resolvePersonaId, rulesText, qqSessionRulesText, QQ_POKE_RULE, seedPersonas, safeId, dataOwner, claimPending, hasRootData, personaDataDir, personaNow } from './persona/personas.js'
 import { readLook, lookImage, lookImages, lookReferences, configureLookImage, lookMime, saveLookImage, deleteLookImage, saveAppearance, appearanceBlock, describeLook } from './persona/persona-look.js'
 import { createModules, API_VERSION } from './core/modules.js'
 import { createCommunity, REGISTRY_URL, GITEE_MIRROR } from './core/community.js'
 import { createApprovalRelay } from './security/approval.js'
 import { createNoticeRelay, normalizeWorkspace } from './features/notice.js'
 import { captureSystemPrompt } from './security/leak-guard.js'
-import { applyPendingRestore, cancelRestore, createBackup, listBackups, pendingModules, pendingRestore, setPendingModules, stageReceivedBackup, stageRestore } from './core/backup.js'
+import { applyPendingRestore, cancelRestore, createBackup, inspectBackupRestoreState, lastRestoreResult, listBackups, pendingModules, pendingRestore, quarantineCorruptBackupJournal, readBackupRestoreJournal, recoverBackupRestore, setPendingModules, stageReceivedBackup, stageRestore } from './core/backup.js'
+import {
+  applyRawQqSnapshot,
+  assertValidMigrationTxnId,
+  BACKUP_JOURNAL_FILE,
+  captureRawQqSnapshot,
+  checkMigrationPersistencePreflight,
+  cleanupMigrationTxn,
+  clearRecoveryGuard,
+  createHeldBufferStore,
+  createMigrationTxn,
+  dataEpochPath,
+  extractBufferPayloadText,
+  findActiveMigrationTxns,
+  isKnownGuardPhase,
+  isValidMigrationTxnId,
+  KNOWN_PAUSED_GUARD_PHASES,
+  listMigrationTxns,
+  MAX_HELD_BUFFER_BYTES,
+  MAX_HELD_BUFFER_ITEMS,
+  readDataEpoch,
+  readMigrationTxn,
+  readRecoveryGuard,
+  TERMINAL_TXN_PHASES,
+  updateMigrationTxn,
+  verifyRawQqSnapshot,
+  writeJsonAtomicFsync,
+  writeRecoveryGuard,
+} from './core/qq-gateway-migration.js'
 import { pushBackup, listWebdavBackups, downloadWebdavBackup } from './core/backup-push.js'
 import { cleanText } from './core/text.js'
 import { createBridge } from './core/bridge.js'
@@ -64,6 +95,26 @@ import { setSsrpMode, assertPublicUrl, fetchGuarded } from './core/net.js'
 import { BUILTINS } from './modules/index.js'
 import { createOutboundPolicy } from './chat/outbound-policy.js'
 import { createPurposePolicy, createSharedBudget } from './features/proactive-policy.js'
+import { parseChatId, normalizeChatId, formatChatId } from './gateway/address.js'
+import { fixedSharedPrimary } from './gateway/shared-private-route.js'
+import { createIdentity } from './gateway/identity.js'
+import { createGateway } from './gateway/index.js'
+import { createPlatformAuthManager, AuthError } from './gateway/auth.js'
+import { createQqAdapter } from './adapters/qq/index.js'
+import { createFeishuAdapter, createFeishuAuthDriver } from './adapters/feishu/index.js'
+import { createQqbotAdapter, createQqbotAuthDriver } from './adapters/qqbot/index.js'
+import { createWechatClawbotAdapter, createWechatClawbotAuthDriver } from './adapters/wechat-clawbot/index.js'
+import { createDingtalkAdapter, createDingtalkAuthDriver } from './adapters/dingtalk/index.js'
+import { createWecomAdapter, createWecomAuthDriver } from './adapters/wecom/index.js'
+import { createBridgeAdapter } from './adapters/bridge/index.js'
+import { ensureUpgradedStorage } from './features/import-qq.js'
+import { clearToolsCache, listTools, probeTool } from './core/tools.js'
+import { installDshCookieCleanup, findPython, isDshCookieCleanupManaged } from './core/dsh-cookies.js'
+import { runToolInstall, toolJobs } from './core/tools-managed.js'
+import { startQuickTunnel, stopQuickTunnel, tunnelState } from './core/quick-tunnel.js'
+import { createHandover } from './features/handover.js'
+import { mergePerson } from './features/merge-person.js'
+import { importFromQQ } from './features/import-qq.js'
 
 export const name = 'aurabot'
 export const inject = ['agents', 'sessions', 'webServer', 'timer', 'workspaceRegistry', 'attachments', 'systemPrompt', 'llm']
@@ -146,7 +197,7 @@ export function isChatSession(hub, session) {
   try { return Boolean(session?.id && hub?.chatOfSession?.(session.id)) } catch (error) { return false }
 }
 
-export function apply(ctx) {
+export function apply(ctx, opts = {}) {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
   // ---------- 面板首屏提速（方案 §二） ----------
@@ -156,15 +207,607 @@ export function apply(ctx) {
   let panelCoreReady = false
   // 模块目录尚未就绪时 bootstrap 里 modulesReady=false（面板先画已知入口，占位等确认）。
   let modsReady = false
-  // 恢复备份必须在读配置之前：读完配置后内存里的旧状态会写回去
+  const dataRoot = dataDir()
+
+  const enterMinimalBackupMovingRecovery = (journal) => {
+    const epochNow = readDataEpoch(dataRoot).epoch
+    const guard = writeRecoveryGuard(dataRoot, {
+      phase: 'backup-moving',
+      txnId: journal?.txnId || '',
+      dataEpoch: epochNow,
+      reason: '备份恢复在文件搬移途中中断，需完成或回滚后才能恢复正常启动',
+    })
+    log.error('检测到备份恢复在搬移共享存储途中中断，进入最小恢复管理模式（共享存储与通讯平台均已暂停）')
+    const PREFIX_MIN = '/aurabot/api'
+    const minReply = (res, status, obj) => {
+      try {
+        res.statusCode = status
+        res.setHeader?.('content-type', 'application/json; charset=utf-8')
+        res.setHeader?.('cache-control', 'no-store')
+        res.end?.(JSON.stringify(obj))
+      } catch {}
+    }
+    const minReadBody = async (req) => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      const text = Buffer.concat(chunks).toString('utf8').trim()
+      return text ? JSON.parse(text) : {}
+    }
+    const minRoute = (path, handler) => ctx.effect(() => ctx.webServer.register({
+      kind: 'exact',
+      path: PREFIX_MIN + path,
+      handler: async (req, res) => {
+        try {
+          const remote = String(req?.socket?.remoteAddress || '')
+          if (remote && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote)) {
+            return minReply(res, 403, { ok: false, message: '恢复管理接口只允许本机访问' })
+          }
+          const result = await handler(req, res)
+          if (result !== undefined) minReply(res, 200, result)
+        } catch (error) {
+          minReply(res, 500, { ok: false, message: error?.message || String(error) })
+        }
+      },
+    }), `aurabot: 最小恢复 ${path}`)
+    minRoute('/backup/state', async () => ({
+      ok: true,
+      recoveryMode: 'backup-moving',
+      guard: readRecoveryGuard(dataRoot),
+      backupState: inspectBackupRestoreState(dataRoot),
+      list: listBackups(),
+      pending: pendingRestore(),
+      modules: pendingModules(),
+      dir: dataDir('backups'),
+    }))
+    minRoute('/backup/recovery', async () => ({
+      ok: true,
+      recoveryMode: 'backup-moving',
+      guard: readRecoveryGuard(dataRoot),
+      backupState: inspectBackupRestoreState(dataRoot),
+    }))
+    minRoute('/backup/recovery/rollback', async (req) => {
+      if (req.method !== 'POST' || req.headers?.['x-aurabot-backup'] !== '1') {
+        return { ok: false, message: '请从恢复面板发起回滚操作' }
+      }
+      const res = recoverBackupRestore(dataRoot, { action: 'rollback' })
+      clearRecoveryGuard(dataRoot)
+      return { ...res, message: '备份已回滚到原数据，重启或重新加载插件即可恢复运行' }
+    })
+    minRoute('/backup/recovery/continue', async (req) => {
+      if (req.method !== 'POST' || req.headers?.['x-aurabot-backup'] !== '1') {
+        return { ok: false, message: '请从恢复面板发起继续提交操作' }
+      }
+      await minReadBody(req)
+      const res = recoverBackupRestore(dataRoot, { action: 'continue' })
+      clearRecoveryGuard(dataRoot)
+      return { ...res, message: '备份已继续提交，重启或重新加载插件即可恢复运行' }
+    })
+    return {
+      recoveryMode: 'backup-moving',
+      guard,
+      recovery: () => readRecoveryGuard(dataRoot),
+      backupState: () => inspectBackupRestoreState(dataRoot),
+      recoverBackup: (recOpts) => {
+        const res = recoverBackupRestore(dataRoot, recOpts)
+        clearRecoveryGuard(dataRoot)
+        return res
+      },
+      qqOwnership: {
+        status: () => ({ revision: 0, legacyQqEnabled: false, phase: 'backup-moving' }),
+        recovery: () => readRecoveryGuard(dataRoot),
+      },
+      gateway: null,
+      onebot: null,
+      hub: null,
+      ready: Promise.resolve(),
+    }
+  }
+
+  let unloaded = false
+  let qqStartupPaused = false
+  let qqOwnershipTransfer = null
+  let pendingCommittedRecovery = null
+  let lastPausePromise = Promise.resolve()
+  let qqPausePending = false
+  let qqPauseInFlight = null
+  let qqPauseRetryTimer = null
+  let qqPauseReason = ''
+  let qqPauseStartedAt = 0
+  let qqPauseAttempts = 0
+  let qqPauseHeld = false
+  let qqGatewayStopPending = false
+  let qqLegacyStopPending = false
+  let qqRecoveryActionInFlight = false
+  const qqPauseTimeoutMs = Math.max(1, Number(opts.migrationPauseTimeoutMs) || 6000)
+  const qqRecoveryWaitingForStop = () => Boolean(qqPauseInFlight || qqLegacyStopPending || qqGatewayStopPending)
+
+  function scheduleQqPauseRetry(reason) {
+    if (unloaded || !qqStartupPaused || !qqPausePending || qqRecoveryActionInFlight || qqPauseRetryTimer || qqPauseInFlight) return
+    qqPauseRetryTimer = setTimeout(() => {
+      qqPauseRetryTimer = null
+      if (unloaded || !qqStartupPaused || !qqPausePending || qqRecoveryActionInFlight) return
+      const guard = readRecoveryGuard(dataRoot)
+      const keepHeld = ['recovering', 'committed'].includes(guard.phase) && !isGuardInvalid(guard)
+      void queueQqPause(reason, { keepHeld })
+    }, 1000)
+    qqPauseRetryTimer.unref?.()
+  }
+
+  function queueQqPause(reason, { keepHeld = false } = {}) {
+    if (unloaded) return Promise.resolve(false)
+    const heldLease = qqOwnershipTransfer?.lease || null
+    const retainLease = Boolean(keepHeld && heldLease)
+    if (qqPauseInFlight) {
+      // 溢出或损坏可升级暂停要求。等当前尝试结束后再实际关闭原本仅挂起的连接。
+      return qqPauseInFlight.retainLease && !retainLease
+        ? lastPausePromise.then(() => qqStartupPaused && queueQqPause(reason))
+        : lastPausePromise
+    }
+    clearTimeout(qqPauseRetryTimer)
+    qqPauseRetryTimer = null
+    if (!qqPausePending && !qqPauseHeld) {
+      qqPauseStartedAt = Date.now()
+      qqPauseAttempts = 0
+    }
+    qqPauseAttempts++
+    qqPausePending = true
+    qqPauseHeld = false
+    qqPauseReason = '正在等待默认 QQ 连接停止'
+    let legacyStopped = false
+    const controller = new AbortController()
+    const { signal } = controller
+    qqPauseInFlight = { controller, retainLease }
+    const attempt = Promise.allSettled([
+      Promise.resolve().then(async () => {
+        await onebot?.stopAndWait?.({ signal })
+        legacyStopped = true
+      }),
+      Promise.resolve().then(() => retainLease || platformGateway?.pauseInstance?.(defaultPlatform, reason, { heldLease, signal })),
+    ])
+    const deadline = new Promise((resolve) => signal.addEventListener('abort', () => resolve(null), { once: true }))
+    const timeout = setTimeout(() => controller.abort(), qqPauseTimeoutMs)
+    timeout.unref?.()
+    lastPausePromise = Promise.race([attempt, deadline]).then((result) => {
+      clearTimeout(timeout)
+      if (qqPauseInFlight?.controller !== controller) return false
+      // 用同一个完成结果更新状态。成功结果之后的中止不能撤销停机确认。
+      const deadlineWon = result === null
+      const gateway = result?.[1]
+      const gatewayConfirmed = gateway?.status === 'fulfilled' && gateway.value !== false
+      const adapterStopPending = gateway?.status === 'rejected' && gateway.reason?.code === 'INSTANCE_STOP_PENDING'
+      const adapterStopUnsupported = gateway?.status === 'rejected' && gateway.reason?.code === 'MIGRATION_STOP_UNSUPPORTED'
+      qqLegacyStopPending = !legacyStopped
+      qqPausePending = qqLegacyStopPending || !gatewayConfirmed
+      qqPauseHeld = retainLease && !qqPausePending
+      qqGatewayStopPending = deadlineWon || adapterStopPending
+      qqPauseReason = deadlineWon ? '等待默认 QQ 停止超时，正在等待重试'
+        : qqLegacyStopPending ? '旧版 QQ 连接尚未停止，正在等待重试'
+          : adapterStopPending ? '网关适配器仍在执行原停止任务，正在等待确认'
+            : adapterStopUnsupported ? '当前网关适配器缺少迁移所需的停机确认能力'
+              : !gatewayConfirmed ? '网关 QQ 连接尚未确认停止，正在等待重试'
+                : qqPauseHeld ? '网关连接仍由迁移租约保留，等待重试迁移' : ''
+      qqPauseInFlight = null
+      scheduleQqPauseRetry(reason)
+      return !qqPausePending
+    })
+    return lastPausePromise
+  }
+
+  function clearQqRecoveryPause() {
+    qqStartupPaused = false
+    qqPauseInFlight?.controller.abort()
+    qqPauseInFlight = null
+    lastPausePromise = Promise.resolve(true)
+    clearTimeout(qqPauseRetryTimer)
+    qqPauseRetryTimer = null
+    qqPausePending = false
+    qqPauseHeld = false
+    qqGatewayStopPending = false
+    qqLegacyStopPending = false
+    qqPauseReason = ''
+    qqPauseStartedAt = 0
+    qqPauseAttempts = 0
+  }
+  const isGuardTxnIdInvalid = (guard = readRecoveryGuard(dataRoot)) => {
+    const rawId = String(guard?.txnId || '').trim()
+    return Boolean(rawId && !isValidMigrationTxnId(rawId))
+  }
+  const isGuardPhaseInvalid = (guard = readRecoveryGuard(dataRoot)) => {
+    return Boolean(guard?.corrupt || !isKnownGuardPhase(guard?.phase))
+  }
+  const isDataEpochCorrupt = () => Boolean(readDataEpoch(dataRoot).corrupt)
+  const isBackupJournalCorrupt = () => Boolean(readBackupRestoreJournal(dataRoot)?.corrupt)
+  const isGuardInvalid = (guard = readRecoveryGuard(dataRoot)) => {
+    return Boolean(isGuardTxnIdInvalid(guard) || isGuardPhaseInvalid(guard) || isDataEpochCorrupt() || isBackupJournalCorrupt())
+  }
+  const isQqRecoveryPaused = () => {
+    if (qqStartupPaused) return true
+    const guard = readRecoveryGuard(dataRoot)
+    if (isGuardInvalid(guard)) {
+      qqStartupPaused = true
+      hub?.setDefaultQqTransportPaused?.(true)
+      try { if (onebot?.state && onebot.state !== 'stopped') onebot.stop() } catch {}
+      void queueQqPause(`${qqRecoveryPausedMessage}（恢复门状态异常：phase=${guard?.phase || '?'}）`)
+      return true
+    }
+    return false
+  }
+  const backupState0 = inspectBackupRestoreState(dataRoot)
+  if (backupState0.state === 'backup-moving') {
+    return enterMinimalBackupMovingRecovery(backupState0.journal)
+  }
+
+  // 启动迁移 / 备份恢复仲裁（先看迁移事务与待恢复备份，绝不在未决时放行默认 QQ）：
+  const txns0 = listMigrationTxns(dataRoot)
+  for (const item of txns0) {
+    if (TERMINAL_TXN_PHASES.has(item.journal?.phase)) {
+      cleanupMigrationTxn(dataRoot, item.journal.txnId)
+    }
+  }
+  const activeTxns0 = findActiveMigrationTxns(dataRoot)
+  if (backupState0.state === 'backup-journal-corrupt') {
+    qqStartupPaused = true
+    writeRecoveryGuard(dataRoot, {
+      phase: 'migration-ambiguous',
+      txnId: activeTxns0[0]?.journal?.txnId || '',
+      dataEpoch: readDataEpoch(dataRoot).epoch,
+      reason: '备份恢复日志损坏（backup-journal-corrupt），已暂停默认 QQ 等待人工处理',
+    })
+    log.warn('检测到备份恢复日志 backup-restore-journal.json 已损坏，已暂停默认 QQ（其他平台与恢复面板照常可用）')
+  } else if (backupState0.state === 'backup-not-started' && activeTxns0.length > 0) {
+    qqStartupPaused = true
+    writeRecoveryGuard(dataRoot, {
+      phase: 'backup-not-started',
+      txnId: activeTxns0[0].journal?.txnId || '',
+      dataEpoch: readDataEpoch(dataRoot).epoch,
+      reason: '存在待恢复备份与未完成迁移事务冲突，等待人工确认',
+    })
+    log.warn('检测到待恢复备份与未完成默认 QQ 迁移事务冲突，已暂停默认 QQ（其他平台与恢复面板照常可用）')
+  } else {
+    // 恢复备份必须在读配置之前：读完配置后内存里的旧状态会写回去
+    try {
+      const restored = applyPendingRestore()
+      if (restored) {
+        log.info(`已恢复备份：${restored} 个文件，原来的文件在 backups/ 里留了底`)
+        const report = lastRestoreResult()
+        if (report?.notice) log.warn(report.notice)
+      }
+    } catch (error) {
+      if (error?.code === 'BACKUP_RESTORE_MOVING') {
+        return enterMinimalBackupMovingRecovery(error.journal)
+      }
+      if (error?.code === 'BACKUP_JOURNAL_CORRUPT') {
+        qqStartupPaused = true
+        writeRecoveryGuard(dataRoot, {
+          phase: 'migration-ambiguous',
+          txnId: activeTxns0[0]?.journal?.txnId || '',
+          dataEpoch: readDataEpoch(dataRoot).epoch,
+          reason: '备份恢复日志损坏（backup-journal-corrupt），已暂停默认 QQ 等待人工处理',
+        })
+      }
+      log.error('恢复备份失败：', error.message)
+    }
+  }
+
+  const PAUSED_GUARD_PHASES = new Set(['migration-ambiguous', 'buffer-overflow', 'aborted-uncertain'])
+
+  if (!qqStartupPaused) {
+    const epochState = readDataEpoch(dataRoot)
+    const postRestoreActive = findActiveMigrationTxns(dataRoot)
+    if (epochState.corrupt) {
+      qqStartupPaused = true
+      writeRecoveryGuard(dataRoot, {
+        phase: 'migration-ambiguous',
+        txnId: postRestoreActive[0]?.journal?.txnId || '',
+        dataEpoch: 0,
+        reason: '数据代次文件 qq-data-epoch.json 损坏，已暂停默认 QQ 等待人工确认',
+      })
+      log.warn('检测到数据代次文件 qq-data-epoch.json 已损坏，已暂停默认 QQ 等待确认')
+    } else {
+      const epochNow = epochState.epoch
+      for (const item of postRestoreActive) {
+        const j = item.journal
+        if (Number(j.dataEpoch || 0) < epochNow) {
+          try {
+            updateMigrationTxn(dataRoot, j.txnId, { phase: 'rolled-back', reason: 'stale-epoch-after-backup' })
+          } catch {}
+          cleanupMigrationTxn(dataRoot, j.txnId)
+          continue
+        }
+      if (j.phase === 'aborted-uncertain') {
+        const abBuf = createHeldBufferStore(dataRoot, j.txnId)
+        abBuf.markAllPendingUncertain('aborted-uncertain')
+        const phase = abBuf.isCorrupt() ? 'migration-ambiguous' : abBuf.isOverflowed() ? 'buffer-overflow' : 'aborted-uncertain'
+        qqStartupPaused = true
+        writeRecoveryGuard(dataRoot, {
+          phase,
+          txnId: j.txnId || '',
+          dataEpoch: epochNow,
+          reason: '上次中止回滚的迁移仍存在未决或溢出缓冲消息，等待确认后再恢复默认 QQ',
+        })
+        log.warn(`默认 QQ 迁移事务 ${j.txnId} 存在中止未决缓冲，已暂停默认 QQ 等待确认`)
+        break
+      }
+      if (j.phase === 'migration-ambiguous') {
+        qqStartupPaused = true
+        writeRecoveryGuard(dataRoot, {
+          phase: 'migration-ambiguous',
+          txnId: j.txnId || '',
+          dataEpoch: epochNow,
+          reason: j.error ? `默认 QQ 迁移事务处于不确定状态：${j.error}` : '默认 QQ 迁移事务处于不确定状态，已暂停默认 QQ 等待确认',
+        })
+        log.warn(`默认 QQ 迁移事务 ${j.txnId} 处于 migration-ambiguous，已暂停默认 QQ`)
+        break
+      }
+      if (postRestoreActive.length > 1 || j.corrupt || !verifyRawQqSnapshot(item.preSnapshot)) {
+        qqStartupPaused = true
+        writeRecoveryGuard(dataRoot, {
+          phase: 'migration-ambiguous',
+          txnId: j.txnId || '',
+          dataEpoch: epochNow,
+          reason: '默认 QQ 迁移事务或原配置快照校验失败，已暂停默认 QQ 等待确认',
+        })
+        log.warn(`默认 QQ 迁移事务 ${j.txnId} 校验失败，已暂停默认 QQ`)
+        break
+      }
+      if (j.committed !== true) {
+        if (j.phase === 'committing') {
+          const curRaw = readRawConfig()
+          const curSnap = captureRawQqSnapshot(curRaw)
+          const samePre = curSnap.hash === item.preSnapshot.hash
+          const matchesTarget = item.targetRecord && j.targetLegacyQqEnabled === (curRaw.legacyQqEnabled !== false)
+            && isDeepStrictEqual(curRaw.platforms?.qq || null, item.targetRecord.platform || null)
+          if (!samePre && matchesTarget) {
+            updateMigrationTxn(dataRoot, j.txnId, { phase: 'committed', committed: true })
+            const reconciled = createHeldBufferStore(dataRoot, j.txnId)
+            reconciled.reconcileAfterCrash()
+            if (reconciled.isCorrupt() || reconciled.isOverflowed()) {
+              const phase = reconciled.isCorrupt() ? 'migration-ambiguous' : 'buffer-overflow'
+              qqStartupPaused = true
+              writeRecoveryGuard(dataRoot, {
+                phase,
+                txnId: j.txnId,
+                dataEpoch: epochNow,
+                reason: reconciled.isCorrupt() ? '迁移缓冲存在损坏条目，需要人工处理' : '迁移缓冲已满，需要人工处理',
+              })
+              break
+            }
+            pendingCommittedRecovery = { ...item, journal: { ...j, phase: 'committed', committed: true } }
+            qqStartupPaused = true
+            writeRecoveryGuard(dataRoot, {
+              phase: 'recovering',
+              txnId: j.txnId,
+              dataEpoch: epochNow,
+              reason: '默认 QQ 迁移已提交，等待启动后以 held 状态重新验号交还',
+            })
+            break
+          }
+          if (!samePre) {
+            qqStartupPaused = true
+            writeRecoveryGuard(dataRoot, {
+              phase: 'migration-ambiguous',
+              txnId: j.txnId,
+              dataEpoch: epochNow,
+              reason: 'committing 阶段崩溃且当前配置与原快照不一致，等待恢复确认',
+            })
+            log.warn(`迁移事务 ${j.txnId} 在 committing 阶段中断且配置状态不明，已暂停默认 QQ`)
+            break
+          }
+        }
+        try {
+          const curRaw = readRawConfig()
+          const restoredRaw = applyRawQqSnapshot(curRaw, item.preSnapshot)
+          writeRawConfigAtomic(restoredRaw)
+          const preBuf = createHeldBufferStore(dataRoot, j.txnId)
+          const hasPreBuffer = preBuf.list().length > 0 || preBuf.isOverflowed() || preBuf.isCorrupt()
+          if (hasPreBuffer) {
+            preBuf.markAllPendingUncertain('aborted-uncertain')
+            const phase = preBuf.isCorrupt() ? 'migration-ambiguous' : preBuf.isOverflowed() ? 'buffer-overflow' : 'aborted-uncertain'
+            updateMigrationTxn(dataRoot, j.txnId, { phase, rolledBack: true })
+            qqStartupPaused = true
+            writeRecoveryGuard(dataRoot, {
+              phase,
+              txnId: j.txnId,
+              dataEpoch: epochNow,
+              reason: '未提交迁移事务崩溃回滚后仍留有 held 缓冲消息，已暂停默认 QQ 等待确认',
+            })
+            log.warn(`未提交迁移事务 ${j.txnId} 崩溃回滚时存在 held 缓冲消息，已标为 ${phase} 并暂停默认 QQ`)
+            break
+          }
+          updateMigrationTxn(dataRoot, j.txnId, { phase: 'rolled-back', reason: 'crash-before-commit' })
+          cleanupMigrationTxn(dataRoot, j.txnId)
+          clearRecoveryGuard(dataRoot)
+          log.info(`启动恢复：已回滚未提交的 QQ 迁移事务 ${j.txnId}`)
+        } catch (error) {
+          qqStartupPaused = true
+          writeRecoveryGuard(dataRoot, {
+            phase: 'migration-ambiguous',
+            txnId: j.txnId,
+            dataEpoch: epochNow,
+            reason: `回滚未提交迁移事务失败：${error?.message || error}`,
+          })
+          log.warn(`回滚未提交迁移事务 ${j.txnId} 失败，已暂停默认 QQ：`, error?.message || error)
+        }
+      } else {
+        const bufferStore = createHeldBufferStore(dataRoot, j.txnId)
+        if (bufferStore.isCorrupt() || bufferStore.isOverflowed()) {
+          const phase = bufferStore.isCorrupt() ? 'migration-ambiguous' : 'buffer-overflow'
+          qqStartupPaused = true
+          writeRecoveryGuard(dataRoot, {
+            phase,
+            txnId: j.txnId,
+            dataEpoch: epochNow,
+            reason: bufferStore.isCorrupt() ? '迁移缓冲存在损坏条目，需要人工处理' : '迁移缓冲已满，需要人工处理',
+          })
+          break
+        }
+        bufferStore.reconcileAfterCrash()
+        pendingCommittedRecovery = item
+        qqStartupPaused = true
+        writeRecoveryGuard(dataRoot, {
+          phase: 'recovering',
+          txnId: j.txnId,
+          dataEpoch: epochNow,
+          reason: '已提交的 QQ 迁移事务等待重启后验号与交还',
+        })
+      }
+    }
+    if (!qqStartupPaused) {
+      const guardPost = readRecoveryGuard(dataRoot)
+      const invalidGuard = isGuardInvalid(guardPost)
+      if (invalidGuard) {
+        qqStartupPaused = true
+        log.warn(`启动恢复门包含非法状态（phase=${guardPost.phase}, txnId=${guardPost.txnId}），已暂停默认 QQ 等待人工清理`)
+      } else if (KNOWN_PAUSED_GUARD_PHASES.has(guardPost.phase) && !(guardPost.phase === 'recovering' && pendingCommittedRecovery)) {
+        if (Number(guardPost.dataEpoch || 0) < epochNow) {
+          clearRecoveryGuard(dataRoot)
+        } else {
+          qqStartupPaused = true
+          log.warn(`启动恢复门（${guardPost.phase}）仍未解除，已暂停默认 QQ：${guardPost.reason || ''}`)
+        }
+      }
+    }
+    }
+  }
+  let cfg = loadConfig(), startupNewClaimedQq = false
+  // 启动迁移（I4/I3 就地升级点）：有旧记忆文件先成组备份并升级迁移身份表，再补认领旧配置 ownerQQ
   try {
-    const restored = applyPendingRestore()
-    if (restored) log.info(`已恢复备份：${restored} 个文件，原来的文件在 backups/ 里留了底`)
-  } catch (error) { log.error('恢复备份失败：', error.message) }
-  let cfg = loadConfig()
-  if (cfg.ownerQQ && !ownerAuthorizationRevision(cfg)) {
-    try { cfg = commitConfig(cfg, cfg) }
+    ensureUpgradedStorage({
+      root: dataDir(),
+      log: logger.child('upgrade'),
+      onClaimOwner: (idStore) => { if (cfg.ownerQQ && !idStore.owner()) { idStore.claimOwner('qq', cfg.ownerQQ); startupNewClaimedQq = true } },
+    })
+  } catch (error) { log.warn('迁移记忆与身份库失败：', error?.message || error) }
+
+  // 启动迁移（I3 唯一合法转换点）：身份库尚无主人而旧配置有 ownerQQ 时认领进身份主线
+  const identity = createIdentity({ dataDir: dataDir('gateway'), log: logger.child('identity') })
+  if (cfg.ownerQQ && !identity.owner()) {
+    try { identity.claimOwner('qq', cfg.ownerQQ); startupNewClaimedQq = true }
+    catch (error) { log.warn('迁移配置主人 QQ 到身份主线失败：', error?.message || error) }
+  }
+  const startupOwner = identity.owner() || ''
+  const legacyQqOwner = cfg.ownerQQ && startupOwner ? identity.lookup('qq', cfg.ownerQQ) : ''
+  if (startupOwner && cfg.ownerQQ && legacyQqOwner !== startupOwner) {
+    log.warn('配置里的 ownerQQ 与当前身份库主人不一致，已清空陈旧 ownerQQ 并重置授权代次')
+    const actualQq = identity.accountOn(startupOwner, 'qq') || ''
+    try { cfg = saveConfig({ ...cfg, ownerQQ: actualQq, ownerPersonId: startupOwner }, { ...cfg, ownerAuthorization: undefined }) }
+    catch { log.warn('重置不一致主人配置失败，本次启动沿用会话授权') }
+  } else if (startupOwner !== cfg.ownerPersonId) {
+    const verified = Boolean(startupOwner && !cfg.ownerPersonId && legacyQqOwner === startupOwner)
+    try { cfg = saveConfig({ ...cfg, ownerPersonId: startupOwner }, cfg, { verifiedOwnerUpgrade: verified }) }
+    catch { log.warn('同步主人身份编号失败，本次启动沿用旧配置') }
+  }
+  if (authOwnerKey(cfg) && !ownerAuthorizationRevision(cfg)) {
+    try { cfg = saveConfig(cfg, cfg) }
     catch { log.warn('初始化主人授权记录失败，本次启动使用会话授权') }
+  }
+  // DSH 退出后清理累积的 dsh-auth-* Cookie；默认关闭，只在开关打开时拉起 helper。
+  const dshCookieCleanup = installDshCookieCleanup({
+    getConfig: () => cfg,
+    dataDir: () => dataDir(),
+    log: logger.child('dsh-cookies'),
+  })
+  if (dshCookieCleanup.enabled() && process.platform === 'win32' && !findPython(cfg)) {
+    log.warn('DSH Cookie 清理已开启，但没找到 Python；退出时不会执行清理')
+  }
+  const configuredSelfInstances = (conf) => {
+    const out = []
+    const defPlat = parseChatId('private:0')?.platform || 'qq'
+    if (conf?.botQQ) {
+      out.push({ instance: defPlat, platform: defPlat, self: { account: String(conf.botQQ) } })
+    }
+    for (const [instName, raw] of Object.entries(conf?.platforms || {})) {
+      if (!raw || typeof raw !== 'object') continue
+      const plat = String(raw.platform || String(instName).split('#')[0] || instName).trim()
+      const selfAcc = raw.selfId ?? raw.selfOpenId ?? raw.selfOpenid ?? raw.selfAccount ?? raw.self?.account ?? ''
+      if (selfAcc) {
+        out.push({ instance: instName, platform: plat, self: { account: String(selfAcc) } })
+      }
+    }
+    return out
+  }
+  const reconcileFallbackOrderList = ({
+    curOrder,
+    nextOwner,
+    nextAccounts,
+    prevOwner = '',
+    prevAccounts = [],
+    allowAutoAppend = true,
+    preferredInstanceByKey = null,
+    instances = null,
+    lookupInstance = null,
+  }) => {
+    const base = normalizeFallbackOrderList(curOrder)
+    if (!base.length || !nextOwner) return []
+    const validAccSet = new Set(
+      (nextAccounts || [])
+        .filter((a) => a?.platform && a?.account)
+        .map((a) => `${a.platform}\0${String(a.account)}`),
+    )
+    let nextOrder = base.filter((item) => validAccSet.has(`${item.platform}\0${item.account}`))
+    if (Array.isArray(instances) && instances.length) {
+      nextOrder = nextOrder.filter((item) => {
+        const exactInst = instances.find((x) => x.instance === item.instance)
+        const checkInsts = exactInst ? [exactInst] : instances.filter((x) => x.platform === item.platform)
+        return !checkInsts.some((inst) => inst?.self?.account && String(inst.self.account) === item.account)
+      })
+    }
+    // base.length > 0 说明自定义优先列表原本已激活；即使全为失效项被清成空，只要允许自动追加仍须纳入新绑定账号
+    if (!allowAutoAppend) return nextOrder
+    const prevAccSet = (prevOwner && prevOwner === nextOwner)
+      ? new Set(
+        (prevAccounts || [])
+          .filter((a) => a?.platform && a?.account)
+          .map((a) => `${a.platform}\0${String(a.account)}`),
+      )
+      : new Set()
+    const appended = [...nextOrder]
+    for (const acc of nextAccounts || []) {
+      if (!acc?.platform || !acc?.account) continue
+      const accStr = String(acc.account)
+      const key = `${acc.platform}\0${accStr}`
+      if (prevAccSet.has(key)) continue
+      const platInsts = Array.isArray(instances) ? instances.filter((x) => x.platform === acc.platform) : []
+      const preferred = preferredInstanceByKey?.get?.(key)
+        || (typeof lookupInstance === 'function' ? lookupInstance(acc.platform, accStr) : '')
+        || ''
+      let targetInst = preferred || acc.platform
+      if (!preferred && platInsts.length) {
+        const nonSelf = platInsts.filter((inst) => !(inst?.self?.account && String(inst.self.account) === accStr))
+        targetInst = nonSelf[0]?.instance || platInsts[0]?.instance || acc.platform
+      }
+      if (platInsts.some((inst) => inst.instance === targetInst && inst?.self?.account && String(inst.self.account) === accStr)) continue
+      if (!appended.some((x) => x.platform === acc.platform && x.instance === targetInst && x.account === accStr)) {
+        appended.push({ platform: acc.platform, instance: targetInst, account: accStr })
+      }
+    }
+    return normalizeFallbackOrderList(appended)
+  }
+  const logFallbackOrderChange = (source, before, after) => {
+    if (isDeepStrictEqual(before, after)) return
+    logger.child('gateway').info(`接收优先级已变更（${source}）｜账号数 ${before.length} → ${after.length}`)
+  }
+  // 启动期清理失效/已解绑 stale 及已知机器人自身账号；仅当配置 QQ 系本次启动新认领进身份库时才允许追加，绝不复活用户刻意排除的 QQ
+  if ((cfg.ownerPrimary?.fallbackOrder?.length || 0) > 0) {
+    const startupAccs = startupOwner ? (identity.accountsOf(startupOwner) || []) : []
+    const cleanedStartupOrder = reconcileFallbackOrderList({
+      curOrder: cfg.ownerPrimary.fallbackOrder,
+      nextOwner: startupOwner,
+      nextAccounts: startupAccs,
+      prevOwner: startupNewClaimedQq ? '' : startupOwner,
+      prevAccounts: startupNewClaimedQq ? [] : startupAccs,
+      allowAutoAppend: startupNewClaimedQq,
+      instances: configuredSelfInstances(cfg),
+    })
+    const before = cfg.ownerPrimary.fallbackOrder
+    if (!isDeepStrictEqual(cleanedStartupOrder, before)) {
+      try {
+        cfg = saveConfig({ ...cfg, ownerPrimary: { ...cfg.ownerPrimary, fallbackOrder: cleanedStartupOrder } }, cfg)
+        logFallbackOrderChange('启动校验', before, cfg.ownerPrimary.fallbackOrder)
+      } catch (error) {
+        logger.child('gateway').warn('启动清理失效接收优先级列表失败：', error?.message || error)
+      }
+    }
   }
   // 全新安装（根目录还没有记忆、会话和流水）：当前人格直接认领根目录。老用户升级要主人在面板里认领。
   if (!dataOwner(cfg) && !hasRootData()) {
@@ -182,30 +825,122 @@ export function apply(ctx) {
   // 已注册的策略源实例（name → policy），给 deliver 的 enginePolicy 解析用
   const enginePolicies = new Map()
   const getConfig = () => cfg
-  const personaMemoryRuntime = createPersonaMemoryRuntime({ getConfig })
+  const personaMemoryRuntime = createPersonaMemoryRuntime({ getConfig, identity })
+  let qqOwnershipRevision = 0
+  const legacyQqOwnsConnection = () => cfg.legacyQqEnabled !== false
+  const legacyQqAvailable = () => legacyQqOwnsConnection() && !qqOwnershipTransfer && !isQqRecoveryPaused()
+  const legacyQqActive = () => cfg.enabled && legacyQqAvailable()
+  const gatewayQqMessage = '默认 QQ 已由多平台网关托管，请在通讯平台页管理连接'
+  const qqTransferMessage = '默认 QQ 正在切换托管，请等待事务完成'
+  const qqRecoveryPausedMessage = '默认 QQ 等待恢复确认，已暂停启动'
+  const qqConfigFields = (c) => qqOwnershipConfigSnapshot(c)
   setSsrpMode(() => (getConfig().security && getConfig().security.ssrfMode === 'loose' ? 'loose' : 'strict'))
   const secrets = () => {
+    for (const k of ['webuiPassword', 'httpToken', 'wsToken']) registerSecret(cfg.snowluma[k])
     registerSecret(cfg.voice?.fishApiKey)
     for (const pool of Object.values(cfg.voice?.keyPools || {})) {
       for (const account of pool.accounts || []) registerSecret(account.apiKey)
     }
-    for (const k of ['webuiPassword', 'httpToken', 'wsToken']) registerSecret(cfg.snowluma[k]); registerSecret(cfg.imageGen.apiKey); for (const e of cfg.imageGen.fallbacks || []) registerSecret(e.apiKey); registerSecret(cfg.bridge.token); registerSecret(cfg.backup?.remote?.token); registerSecret(cfg.backup?.remote?.webdav?.password) } // backup 令牌/WebDAV 密码也按密钥脱敏（云备份）
-  const setConfig = (next) => {
+    registerSecret(cfg.imageGen.apiKey)
+    registerSecret(cfg.imageGen.minimax?.apiKey)
+    registerSecret(cfg.video?.minimax?.apiKey)
+    for (const e of cfg.imageGen.fallbacks || []) registerSecret(e.apiKey)
+    registerSecret(cfg.bridge.token)
+    registerSecret(cfg.backup?.remote?.token)
+    registerSecret(cfg.backup?.remote?.webdav?.password)
+    for (const p of Object.values(cfg.platforms || {})) {
+      if (!p || typeof p !== 'object') continue
+      for (const k of PLATFORM_SECRET_KEYS) registerSecret(p[k])
+    }
+  } // 含平台与云备份凭据，日志统一打码
+  const writeConfig = (next, source = '配置写入') => {
     const before = cfg
-    // 统一提交函数（方案 §2.2）：落盘 + 发布 + configRevision 递增都收敛在 commitConfig 里；
-    // 值与已发布配置完全一致时不落盘不递增（面板「只提交没变化字段」回执取接纳时版本）。
     cfg = commitConfig(next, before)
+    logFallbackOrderChange(source, before.ownerPrimary.fallbackOrder, cfg.ownerPrimary.fallbackOrder)
+    if (!isDeepStrictEqual(qqConfigFields(before), qqConfigFields(cfg))) qqOwnershipRevision++
+    return before
+  }
+  const publishConfig = (before) => {
     // 改机器人号后旧连接的核对结果立刻失效，必须重新核对才能处理消息或完成向导。
     if (before.botQQ !== cfg.botQQ) {
       wrongAccount = ''
-      if (onebotState === 'connected') onebot.restart()
+      if (legacyQqActive() && onebotState === 'connected') onebot.restart()
     }
     secrets()
+    if (before.persona.current !== cfg.persona.current || before.persona.dataOwner !== cfg.persona.dataOwner) {
+      hub?.invalidateSessionIndex?.()
+    }
     if (bridge && (before.bridge.dshTools !== cfg.bridge.dshTools || before.persona.current !== cfg.persona.current)) bridge.refresh()
-    if (mods && (JSON.stringify(before.modules) !== JSON.stringify(cfg.modules) || before.safeMode !== cfg.safeMode)) mods.sync().catch(() => {})
+    const platformsChanged = JSON.stringify(before.platforms) !== JSON.stringify(cfg.platforms)
+    const ownershipChanged = before.legacyQqEnabled !== cfg.legacyQqEnabled
+    if (platformsChanged || ownershipChanged || (!legacyQqOwnsConnection() && before.enabled !== cfg.enabled)) {
+      if (hasAnyPlatform() && !platformGateway) ensureGateway()
+      else platformGateway?.sync?.().catch((error) => logger.child('gateway').warn('同步平台网关失败：', error?.message || error))
+    }
+    if (JSON.stringify(before.ownerPrimary) !== JSON.stringify(cfg.ownerPrimary)) {
+      lastBlockedRoute = null
+      blockedWarnAt.clear()
+    }
+    syncOwnerFixedCleanup(platformGateway, { allowMigrate: false })
+    hub?.refreshSharedConfig()
+    if (mods && (platformsChanged || ownershipChanged || JSON.stringify(before.modules) !== JSON.stringify(cfg.modules) || before.safeMode !== cfg.safeMode)) mods.sync().catch(() => {})
     mods?.emit('config', cfg, before)
     if (JSON.stringify(before.backup?.remote) !== JSON.stringify(cfg.backup?.remote)) scheduleRemoteBackup()
     return cfg
+  }
+  const setConfig = (next, source) => {
+    // 默认 QQ 托管权只由宿主内部的 QQ 切换事务提交。
+    const candidate = normalize({ ...next, legacyQqEnabled: cfg.legacyQqEnabled })
+    if (qqOwnershipTransfer && !isDeepStrictEqual(qqConfigFields(cfg), qqConfigFields(candidate))) {
+      throw Object.assign(new Error(qqTransferMessage), { code: 'QQ_OWNERSHIP_BUSY', status: 409 })
+    }
+    if (!legacyQqOwnsConnection()) {
+      const beforeSelf = cfg.platforms?.qq?.selfId
+      const nextSelf = candidate.platforms?.qq?.selfId
+      if (candidate.botQQ !== cfg.botQQ || (nextSelf !== beforeSelf && String(nextSelf || '') !== cfg.botQQ)) {
+        throw Object.assign(new Error('网关托管的默认 QQ 使用原机器人号，换号需要单独切换'), { code: 'QQ_ACCOUNT_CHANGE_REQUIRES_SWITCH', status: 409 })
+      }
+    }
+    return publishConfig(writeConfig(candidate, source))
+  }
+  const syncOwnerPersonId = () => {
+    const ownerNow = identity.owner() || ''
+    if (ownerNow !== cfg.ownerPersonId) {
+      setConfig({ ...cfg, ownerPersonId: ownerNow })
+    }
+    return ownerNow
+  }
+  const syncOwnerFallbackOnAccountChange = ({
+    prevOwner = '',
+    prevAccounts = [],
+    allowAutoAppend = true,
+    preferredInstanceByKey = null,
+    source = '主人账号变更',
+  } = {}) => {
+    const curPref = getConfig()?.ownerPrimary
+    const curOrder = curPref?.fallbackOrder || []
+    if (!curOrder.length) return curOrder
+    const nextOwner = identity.owner() || ''
+    const nextAccounts = nextOwner ? (identity.accountsOf(nextOwner) || []) : []
+    const instances = [
+      ...(platformGateway ? knownPlatformInstances() : []),
+      ...configuredSelfInstances(getConfig()),
+    ]
+    const nextOrder = reconcileFallbackOrderList({
+      curOrder,
+      nextOwner,
+      nextAccounts,
+      prevOwner,
+      prevAccounts,
+      allowAutoAppend,
+      preferredInstanceByKey,
+      instances,
+      lookupInstance: (plat, acc) => platformGateway?.routing?.instancesForAccount?.(plat, acc)?.[0] || '',
+    })
+    if (JSON.stringify(nextOrder) !== JSON.stringify(curOrder)) {
+      setConfig(mergeFromPanel(getConfig(), { ownerPrimary: { fallbackOrder: nextOrder } }), source)
+    }
+    return nextOrder
   }
   secrets()
   seedPersonas()
@@ -214,7 +949,34 @@ export function apply(ctx) {
 
   // ---------- 人格与规则：通过提示词变量注入到 Aurabot 的两个 preset ----------
   const variable = (n, fn) => ctx.effect(() => ctx.systemPrompt.variable(n, (...args) => captureSystemPrompt(n, cleanText(fn(...args)))), `aurabot: 变量 ${n}`)
-  const rulesOpts = (kind) => (mods ? { off: mods.builtinOff(), extra: mods.rules(kind) } : {})
+  const hasNonDefaultQqInstance = () => {
+    const plats = getConfig()?.platforms
+    if (plats && typeof plats === 'object') {
+      for (const [inst, v] of Object.entries(plats)) {
+        if (!v || v.enabled === false) continue
+        const p = String(v.platform || inst.split(':')[0].split('#')[0] || '').trim()
+        if (p === defaultPlatform && inst !== defaultPlatform) return true
+      }
+    }
+    const insts = platformGateway?.instances?.()
+    if (Array.isArray(insts)) {
+      for (const st of insts) {
+        if (st?.enabled && st.platform === defaultPlatform && st.instance !== defaultPlatform) return true
+      }
+    }
+    return false
+  }
+  const globalQqPokeAllowed = () => {
+    if (hasNonDefaultQqInstance()) return false
+    const qqCaps = platformGateway?.caps?.(defaultPlatform)
+    if (qqCaps && qqCaps.poke === false) return false
+    return true
+  }
+  const rulesOpts = (kind) => ({
+    ...(mods ? { off: mods.builtinOff(), extra: mods.rules(kind), activePlatforms: mods.activePlatforms?.() } : {}),
+    identity,
+    poke: globalQqPokeAllowed(),
+  })
   // 扩展模块能整段改写人格和规则（同步：提示词变量不能等）
   const rewrite = (event, text, ...args) => { const r = mods ? mods.filterSync(event, text, ...args) : text; return typeof r === 'string' ? r : r === null ? '' : text }
   variable('aurabot_persona', () => {
@@ -229,6 +991,9 @@ export function apply(ctx) {
       : '')
   })
   variable('aurabot_rules_social', () => rewrite('rules', rulesText('social', cfg, rulesOpts('social')), 'social'))
+  // 她的后台工作间（自驱引擎 preset aurabot-autotelic）：有 fs 只读、无 shell、无 QQ 社交工具。
+  // 不能套 social 规则——那句「不能读写电脑上的文件」跟她手里的 fs 工具自相矛盾。
+  variable('aurabot_rules_autotelic', () => rewrite('rules', rulesText('autotelic', cfg, rulesOpts('autotelic')), 'autotelic'))
   variable('aurabot_rules_group_owner', () => {
     const base = rewrite('rules', rulesText('group-owner', cfg, rulesOpts('group-owner')), 'group-owner')
     return base + (cfg.security && cfg.security.dangerConfirm
@@ -272,12 +1037,16 @@ export function apply(ctx) {
   // 核对期间收到的事件先攒着：核对通过就补处理，核对失败就丢掉。
   // 直接丢弃的话，刚连上那几百毫秒里主人发的消息就没了（登录核对要等一次 get_login_info 往返）。
   let verifying = false
+  let loginGeneration = 0
   let pendingEvents = []
   let hub = null
   let dangerGuard = null // 危险命令确认（security.dangerConfirm 开着才生效）
   let approvalRelay = null // DSH 要授权时在 QQ 私聊问主人（approvalViaQQ 开着才生效）
   let noticeRelay = null // DSH 要授权 / 要选选项时通知到主人私聊（config.notice，按工作区开关）
   async function checkLogin() {
+    if (!legacyQqActive()) return
+    const generation = loginGeneration
+    const current = () => generation === loginGeneration && legacyQqActive() && onebotState === 'connected'
     verifying = true
     pendingEvents = []
     try {
@@ -291,13 +1060,15 @@ export function apply(ctx) {
       } catch (error) {
         logger.child('onebot').warn('核对登录的 QQ 号失败：', error.message)
       }
-      if (onebotState !== 'connected') return
+      if (!current()) return
       if (!uin) {
         // 核对不了就别用，断开后由看门狗重试
         onebot.stop()
         return
       }
-      if (await snowluma.confirmLogin(uin)) {
+      const confirmed = await snowluma.confirmLogin(uin)
+      if (!current()) return
+      if (confirmed) {
         loginOk = true
         wrongAccount = ''
         // 把核对期间攒下的补上（按到达顺序）
@@ -310,12 +1081,12 @@ export function apply(ctx) {
         onebot.stop()
       }
     } finally {
-      verifying = false
+      if (generation === loginGeneration) verifying = false
     }
   }
   /** 核对通过后的事件都在这里处理（onEvent 直接调，核对期间攒下的也会补到这里）。 */
   function handleEvent(ev) {
-    if (!hub) return
+    if (!hub || !legacyQqActive()) return
     // 模块能看到所有原始事件（加群、撤回、好友申请……），只看不拦
     mods?.emit('onebot', ev)
     if (ev.post_type === 'message' || ev.post_type === 'message_sent') {
@@ -345,6 +1116,766 @@ export function apply(ctx) {
   }
   // 网关未就绪时先攒着：只有「确定没发出去」的消息才入队，连接后按 TTL 补发。
   const outbox = createOutbox({ log: logger.child('outbox') })
+  // ── 多平台网关（G3）：中枢只和网关说话，平台端按 config.platforms 启停 ──
+  // **惰性创建**：配置里一个平台都没开时不建网关、不开身份库。
+  // 原因有两条，都是踩出来的：
+  //  ① createIdentity 会打开 SQLite；createGateway+sync 会注册平台端并起重连定时器。
+  //     未启用多平台的宿主（含测试的 fake ctx）不该为此付出句柄代价，
+  //     否则 apply() 之后进程不退出（hub-lifecycle 26/26 全过却挂住，就是这么来的）。
+  //  ② 现有直连 OneBot 的路径必须保持行为不变——网关存在本身就会让 sendSegments 改走
+  //     gateway.send，而 e2e 的既有断言是照直连路径写的。
+  let platformGateway = null
+  const platformCandidates = new Map() // 私聊里最近发话的人：首次向导用它认主
+  const defaultPlatform = parseChatId('private:0')?.platform || ''
+  const platformLabel = (platform) => ({ qq: 'QQ', feishu: '飞书', qqbot: 'QQ 官方机器人', 'wechat-clawbot': '微信 ClawBot', dingtalk: '钉钉', wecom: '企业微信', bridge: '通用桥' })[platform] || platform
+  const gatewayPlatforms = () => {
+    const platforms = cfg.platforms || {}
+    const qq = platforms[defaultPlatform]
+    if (cfg.enabled || legacyQqOwnsConnection() || !qq) return platforms
+    return { ...platforms, [defaultPlatform]: { ...qq, enabled: false } }
+  }
+  const hasAnyPlatform = () => Object.entries(gatewayPlatforms()).some(
+    ([k, p]) => p && p.enabled !== false && !(k === defaultPlatform && legacyQqOwnsConnection()),
+  )
+  const gatewayQqStatus = () => platformGateway?.instances().find((status) => status.instance === defaultPlatform)
+  let lastBlockedRoute = null // { at, reason, target, purpose }
+  const blockedWarnAt = new Map()
+  const BLOCKED_WARN_THROTTLE_MS = 5 * 60_000
+  function recordBlockedRoute(reason, target, purpose) {
+    const now = Date.now()
+    if (purpose === 'proactive') {
+      lastBlockedRoute = { at: now, reason, target, purpose }
+    }
+    const warnKey = `${reason}:${target?.platform || ''}:${target?.instance || ''}`
+    const prev = blockedWarnAt.get(warnKey) || 0
+    if (now - prev >= BLOCKED_WARN_THROTTLE_MS) {
+      blockedWarnAt.set(warnKey, now)
+      const desc = target ? `${target.platform || ''}/${target.instance || ''}/${target.account || ''}` : '未指定'
+      logger.child('gateway').warn(`主账号路由被阻塞（purpose=${purpose}, reason=${reason}, target=${desc}），已停止发送并禁止跨平台串发`)
+    }
+  }
+  function warnUnobservedSingleAccount(platform, instance, account) {
+    const now = Date.now()
+    const key = `unobserved:${platform}:${instance}:${account}`
+    const prev = blockedWarnAt.get(key) || 0
+    if (now - prev >= BLOCKED_WARN_THROTTLE_MS) {
+      blockedWarnAt.set(key, now)
+      logger.child('gateway').warn(`单实例平台 ${platform}(${instance}) 主账号 ${account} 尚未观测到私聊归属记录，暂按单实例归属放行`)
+    }
+  }
+  /** 一次性将旧 router.fixed[owner] 迁入 ownerPrimary 并幂等清空（仅在已有明确 ownerPrimary 或本次迁移成功后才允许清 fixed，绝不在只读解析中调用）。 */
+  function syncOwnerFixedCleanup(gw = platformGateway, { allowMigrate = false } = {}) {
+    const owner = identity.owner()
+    if (!owner || !gw?.routing?.fixedPlatform || !gw?.routing?.setFixed) return
+    const legacyFixed = String(gw.routing.fixedPlatform(owner) || '').trim()
+    if (!legacyFixed) return
+    const cur = getConfig()?.ownerPrimary
+    const hasConfiguredPrimary = Boolean(cur && (cur.mode === 'recent' || cur.platform || cur.instance))
+    if (!hasConfiguredPrimary) {
+      if (!allowMigrate) return
+      try {
+        writeConfig({
+          ...cfg,
+          ownerPrimary: { ...(cfg.ownerPrimary || {}), mode: 'fixed', platform: legacyFixed },
+        })
+      } catch (error) {
+        logger.child('gateway').warn('迁移旧固定平台到 ownerPrimary 失败：', error?.message || error)
+        return
+      }
+    }
+    try { gw.routing.setFixed(owner, '') } catch {}
+  }
+  /** 构建主人路由只读快照上下文，供主账号解析与候选评估复用。 */
+  function createOwnerRouteContext(owner) {
+    const gwInstances = platformGateway?.instances?.() || []
+    const managedInstances = gwInstances.filter((x) => !(x.instance === defaultPlatform && legacyQqActive()))
+    const hasDefInGateway = Boolean(platformGateway && defaultPlatform && platformGateway.caps?.(`${defaultPlatform}:private:0`))
+    const defAcc = defaultPlatform ? String(identity.accountOn(owner, defaultPlatform) || '') : ''
+    const qqGwInsts = defaultPlatform ? managedInstances.filter((x) => x.platform === defaultPlatform) : []
+    const qqGwEnabled = qqGwInsts.some((x) => x.enabled)
+    const ownerAccountsAll = identity.accountsOf(owner) || []
+    return {
+      owner,
+      gwInstances,
+      managedInstances,
+      hasDefInGateway,
+      defAcc,
+      qqGwInsts,
+      qqGwEnabled,
+      ownerAccountsAll,
+    }
+  }
+  /** 纯只读评估单个主人目标（含传统直连 QQ 与网关多实例隔离校验）。 */
+  function evaluateOwnerTarget(spec, ctx) {
+    const implicitLegacyQq = Boolean(spec?.implicitLegacyQq)
+    const useLegacyDefault = !ctx.gatewayOnly && legacyQqActive()
+    let targetInstance = String(spec?.instance || '').trim()
+    let targetPlatform = implicitLegacyQq ? defaultPlatform : String(spec?.platform || '').trim()
+    let matchedInst = null
+
+    if (targetInstance) {
+      if (targetInstance === defaultPlatform && useLegacyDefault) {
+        targetPlatform = defaultPlatform
+      } else {
+        matchedInst = ctx.managedInstances.find((x) => x.instance === targetInstance) || null
+        targetPlatform = matchedInst?.platform || targetPlatform || String(targetInstance).split('#')[0] || ''
+      }
+    } else {
+      if (targetPlatform === defaultPlatform && useLegacyDefault && !ctx.hasDefInGateway) {
+        targetInstance = defaultPlatform
+      } else {
+        const same = ctx.managedInstances.filter((x) => x.platform === targetPlatform)
+        matchedInst = same.find((x) => x.enabled && x.state === 'connected' && x.caps && x.caps.proactive !== 'none')
+          || same.find((x) => x.enabled && x.state === 'connected')
+          || same[0]
+          || null
+        targetInstance = matchedInst?.instance || targetPlatform
+      }
+    }
+    const samePlat = targetPlatform ? ctx.managedInstances.filter((x) => x.platform === targetPlatform) : []
+
+    const ownerAccounts = ctx.ownerAccountsAll.filter((a) => a && a.platform === targetPlatform && a.account)
+    let acc = ''
+    let failReason = ''
+    const explicitAccount = implicitLegacyQq ? '' : String(spec?.account || '').trim()
+    if (explicitAccount) {
+      const hit = ownerAccounts.find((a) => String(a.account) === explicitAccount)
+      if (!hit) {
+        failReason = 'primary-unlinked'
+        acc = explicitAccount
+      } else {
+        acc = String(hit.account)
+      }
+    } else if (spec?.requireExplicitAccount) {
+      failReason = 'primary-unlinked'
+    } else if (implicitLegacyQq && ctx.defAcc) {
+      acc = ctx.defAcc
+    } else if (ownerAccounts.length === 1) {
+      acc = String(ownerAccounts[0].account)
+    } else if (ownerAccounts.length > 1) {
+      const matchedByInst = targetInstance
+        ? ownerAccounts.find((a) =>
+            (platformGateway?.routing?.instancesForAccount?.(targetPlatform, a.account) || []).includes(targetInstance)
+          )
+        : null
+      acc = String(matchedByInst?.account || identity.accountOn(ctx.owner, targetPlatform) || ownerAccounts[0].account)
+    } else {
+      failReason = 'primary-unlinked'
+    }
+
+    const target = { platform: targetPlatform, instance: targetInstance || targetPlatform, account: acc }
+    if (!failReason) {
+      if (targetInstance === defaultPlatform && useLegacyDefault && !ctx.hasDefInGateway) {
+        if (onebotState === 'connected' && !wrongAccount) {
+          return {
+            ok: true,
+            chatId: `private:${acc}`,
+            failReason: '',
+            target: { platform: defaultPlatform, instance: defaultPlatform, account: acc },
+            unobservedSingle: false,
+          }
+        }
+        failReason = 'primary-offline'
+      } else {
+        const st = matchedInst || ctx.managedInstances.find((x) => x.instance === targetInstance) || null
+        const unavailableDefault = ctx.gatewayOnly && targetInstance === defaultPlatform
+          && (legacyQqOwnsConnection() || qqOwnershipTransfer || isQqRecoveryPaused())
+        if (unavailableDefault || !st || !st.enabled || st.state !== 'connected') {
+          failReason = 'primary-offline'
+        } else if (ctx.gatewayOnly && !String(st.self?.account || '').trim()) {
+          failReason = 'primary-identity-pending'
+        } else {
+          const knownInsts = platformGateway?.routing?.instancesForAccount?.(targetPlatform, acc) || []
+          if (st.self?.account && String(st.self.account) === String(acc)) {
+            failReason = 'primary-unlinked'
+          } else if (knownInsts.length > 0 && !knownInsts.includes(targetInstance)) {
+            failReason = 'primary-unlinked'
+          } else if (samePlat.length > 1 && !knownInsts.includes(targetInstance)) {
+            failReason = 'primary-unlinked'
+          } else if (!st.caps || st.caps.proactive === 'none') {
+            failReason = 'primary-proactive-none'
+          } else {
+            const chatId = formatChatId({ instance: st.instance, platform: st.platform, kind: 'private', id: acc })
+            if (!chatId) {
+              failReason = 'primary-unlinked'
+            } else {
+              return {
+                ok: true,
+                chatId,
+                failReason: '',
+                target: { platform: st.platform, instance: st.instance, account: acc },
+                unobservedSingle: knownInsts.length === 0,
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return { ok: false, chatId: '', failReason: failReason || 'primary-unlinked', target, unobservedSingle: false }
+  }
+  function isSameOwnerTarget(a, b) {
+    if (!a || !b) return false
+    const pa = String(a.platform || '').trim()
+    const pb = String(b.platform || '').trim()
+    const ia = String(a.instance || pa).trim()
+    const ib = String(b.instance || pb).trim()
+    const aa = String(a.account || '').trim()
+    const ab = String(b.account || '').trim()
+    return Boolean(pa && pb && aa && ab && pa === pb && ia === ib && aa === ab)
+  }
+  function pickFromFallbackOrder(orderList, ctx, excludeTarget = null) {
+    for (const item of orderList || []) {
+      if (!item?.platform || !item?.account) continue
+      const spec = {
+        platform: item.platform,
+        instance: item.instance || item.platform,
+        account: item.account,
+        requireExplicitAccount: true,
+      }
+      if (excludeTarget && isSameOwnerTarget(spec, excludeTarget)) continue
+      const res = evaluateOwnerTarget(spec, ctx)
+      if (res.ok) return res
+    }
+    return null
+  }
+  function evalLastSeenTarget(ctx) {
+    const seen = platformGateway?.routing?.lastSeen?.(ctx.owner)
+    const addr = seen?.chatId ? parseChatId(seen.chatId) : null
+    if (!addr || addr.kind !== 'private' || !addr.id) return null
+    const accStr = String(addr.id)
+    const owned = ctx.ownerAccountsAll.some((a) => a && a.platform === addr.platform && String(a.account) === accStr)
+    if (!owned) return null
+    const res = evaluateOwnerTarget({
+      platform: addr.platform,
+      instance: addr.instance || addr.platform,
+      account: accStr,
+      requireExplicitAccount: true,
+    }, ctx)
+    return res.ok ? res : null
+  }
+  /**
+   * 纯只读集中式主人出站路由决策（v5 §5.2 + 账号接收优先级）：
+   * - 返回 { chatId, blocked, reason, target, fallbackUsed }
+   * - 严禁在本函数内调用 setFixed 或写 router.json
+   */
+  function resolveOwnerRoute({ purpose = 'proactive', record = true, sharedBinding } = {}) {
+    const owner = identity.owner()
+    if (!owner) return { chatId: '', blocked: false, reason: 'no-owner', target: null, fallbackUsed: false }
+
+    const pref = getConfig()?.ownerPrimary || {
+      mode: 'fixed', platform: '', instance: '', account: '', fallback: false, noticeFallback: true, fallbackOrder: [],
+    }
+    const orderList = normalizeFallbackOrderList(pref.fallbackOrder)
+    const hasCustomOrder = orderList.length > 0
+    const ctx = createOwnerRouteContext(owner)
+    // 旧配置未设置 ownerPrimary（mode='fixed' 且 platform/instance 均空）且主人启用了 QQ：
+    // 必须继续优先走 QQ，绝不因 router.seen 里有飞书等其他平台而默认漂移；只有显式 mode='recent' 或未启用 QQ（含仅存在 enabled=false 的 QQ 实例 / 纯非 QQ 主人）才跟随最近私聊。
+    const implicitLegacyQq = pref.mode !== 'recent'
+      && !pref.platform
+      && !pref.instance
+      && Boolean(ctx.defAcc && (legacyQqActive() || ctx.qqGwEnabled || (ctx.hasDefInGateway && ctx.qqGwInsts.length === 0)))
+
+    const finishOk = (res, reason, fallbackUsed) => {
+      if (record && res.unobservedSingle) warnUnobservedSingleAccount(res.target.platform, res.target.instance, res.target.account)
+      if (record && purpose === 'proactive') lastBlockedRoute = null
+      return {
+        chatId: res.chatId,
+        blocked: false,
+        reason,
+        target: res.target,
+        fallbackUsed,
+      }
+    }
+    if (sharedBinding) {
+      // 共享搭话只在已绑定的网关私聊间回退。通用路由的隐式尾选仍供普通会话使用。
+      const sharedCtx = { ...ctx, gatewayOnly: true }
+      const primary = evaluateOwnerTarget({ ...sharedBinding, requireExplicitAccount: true }, sharedCtx)
+      if (primary.ok) return finishOk(primary, 'ok', false)
+      if (pref.fallback === true) {
+        const fallback = pickFromFallbackOrder(orderList, sharedCtx, primary.target)
+        if (fallback) return finishOk(fallback, 'fallback-used', true)
+      }
+      if (record) recordBlockedRoute(primary.failReason, primary.target, purpose)
+      return { chatId: '', blocked: true, reason: primary.failReason, target: primary.target, fallbackUsed: false }
+    }
+    const legacyOrGatewayTail = (isFallback) => {
+      if (platformGateway) {
+        const r = platformGateway.routeTo(owner)
+        const cid = typeof r === 'string' ? r : r?.chatId
+        if (cid) {
+          const chatId = String(cid)
+          const addr = parseChatId(chatId)
+          if (record && purpose === 'proactive') lastBlockedRoute = null
+          return {
+            chatId,
+            blocked: false,
+            reason: isFallback ? 'fallback-used' : 'ok',
+            target: addr ? { platform: addr.platform, instance: addr.instance || addr.platform, account: addr.id } : null,
+            fallbackUsed: Boolean(isFallback),
+          }
+        }
+      }
+      if (ctx.defAcc && !ctx.hasDefInGateway && onebotState === 'connected' && !wrongAccount) {
+        if (record && purpose === 'proactive') lastBlockedRoute = null
+        return {
+          chatId: `private:${ctx.defAcc}`,
+          blocked: false,
+          reason: isFallback ? 'fallback-used' : 'ok',
+          target: { platform: defaultPlatform, instance: defaultPlatform, account: ctx.defAcc },
+          fallbackUsed: Boolean(isFallback),
+        }
+      }
+      return { chatId: '', blocked: false, reason: 'no-route', target: null, fallbackUsed: false }
+    }
+
+    if (pref.mode !== 'recent' && (pref.platform || pref.instance || implicitLegacyQq)) {
+      const res = evaluateOwnerTarget({
+        platform: pref.platform,
+        instance: pref.instance,
+        account: pref.account,
+        implicitLegacyQq,
+      }, ctx)
+      if (res.ok) return finishOk(res, 'ok', false)
+
+      const allowFallback = purpose === 'notice' ? (pref.noticeFallback !== false) : (pref.fallback === true)
+      if (!allowFallback) {
+        if (record) recordBlockedRoute(res.failReason, res.target, purpose)
+        return { chatId: '', blocked: true, reason: res.failReason, target: res.target, fallbackUsed: false }
+      }
+      if (hasCustomOrder) {
+        const fb = pickFromFallbackOrder(orderList, ctx, res.target)
+        if (fb) return finishOk(fb, 'fallback-used', true)
+        return { chatId: '', blocked: false, reason: 'no-route', target: null, fallbackUsed: false }
+      }
+      return legacyOrGatewayTail(true)
+    }
+
+    if (pref.mode === 'recent') {
+      if (hasCustomOrder) {
+        const recentRes = evalLastSeenTarget(ctx)
+        if (recentRes) return finishOk(recentRes, 'ok', false)
+        const fb = pickFromFallbackOrder(orderList, ctx, null)
+        if (fb) return finishOk(fb, 'ok', false)
+        return { chatId: '', blocked: false, reason: 'no-route', target: null, fallbackUsed: false }
+      }
+      return legacyOrGatewayTail(false)
+    }
+
+    // 固定模式且未单独指定主账号（纯非 QQ，无 implicitLegacyQq）
+    if (hasCustomOrder) {
+      const fb = pickFromFallbackOrder(orderList, ctx, null)
+      if (fb) return finishOk(fb, 'ok', false)
+      return { chatId: '', blocked: false, reason: 'no-route', target: null, fallbackUsed: false }
+    }
+    return legacyOrGatewayTail(false)
+  }
+  /** 纯只读计算面板回退下一跳预览（不记录告警与 blocked 状态）。 */
+  function computeFallbackPreview() {
+    const pref = getConfig()?.ownerPrimary || {
+      mode: 'fixed', platform: '', instance: '', account: '', fallback: false, noticeFallback: true, fallbackOrder: [],
+    }
+    const proactiveFallbackEnabled = pref.fallback === true
+    const noticeFallbackEnabled = pref.noticeFallback !== false
+    const owner = identity.owner()
+    if (!owner) {
+      return {
+        available: false,
+        reason: 'no-owner',
+        chatId: '',
+        target: null,
+        candidateTarget: null,
+        proactiveFallbackEnabled,
+        noticeFallbackEnabled,
+      }
+    }
+    const orderList = normalizeFallbackOrderList(pref.fallbackOrder)
+    const hasCustomOrder = orderList.length > 0
+    const ctx = createOwnerRouteContext(owner)
+    const implicitLegacyQq = pref.mode !== 'recent'
+      && !pref.platform
+      && !pref.instance
+      && Boolean(ctx.defAcc && (legacyQqActive() || ctx.qqGwEnabled || (ctx.hasDefInGateway && ctx.qqGwInsts.length === 0)))
+
+    const previewNext = (excludeTarget) => {
+      if (hasCustomOrder) {
+        const r = pickFromFallbackOrder(orderList, ctx, excludeTarget)
+        return r ? { chatId: r.chatId, target: r.target } : null
+      }
+      const recentHit = evalLastSeenTarget(ctx)
+      if (recentHit && (!excludeTarget || !isSameOwnerTarget(recentHit.target, excludeTarget))) {
+        return { chatId: recentHit.chatId, target: recentHit.target }
+      }
+      for (const st of ctx.managedInstances) {
+        if (!st || !st.enabled || st.state !== 'connected' || !st.caps || st.caps.proactive === 'none') continue
+        const r = evaluateOwnerTarget({ platform: st.platform, instance: st.instance, account: '' }, ctx)
+        if (r.ok && (!excludeTarget || !isSameOwnerTarget(r.target, excludeTarget))) {
+          return { chatId: r.chatId, target: r.target }
+        }
+      }
+      if (ctx.defAcc && !ctx.hasDefInGateway && onebotState === 'connected' && !wrongAccount) {
+        const legacyTarget = { platform: defaultPlatform, instance: defaultPlatform, account: ctx.defAcc }
+        if (!excludeTarget || !isSameOwnerTarget(legacyTarget, excludeTarget)) {
+          return { chatId: `private:${ctx.defAcc}`, target: legacyTarget }
+        }
+      }
+      return null
+    }
+
+    if (pref.mode !== 'recent' && (pref.platform || pref.instance || implicitLegacyQq)) {
+      const primaryRes = evaluateOwnerTarget({
+        platform: pref.platform,
+        instance: pref.instance,
+        account: pref.account,
+        implicitLegacyQq,
+      }, ctx)
+      const next = previewNext(primaryRes.target)
+      if (!proactiveFallbackEnabled && !noticeFallbackEnabled) {
+        return {
+          available: false,
+          reason: 'fallback-disabled',
+          chatId: '',
+          target: null,
+          candidateTarget: next ? next.target : null,
+          proactiveFallbackEnabled,
+          noticeFallbackEnabled,
+        }
+      }
+      if (next) {
+        return {
+          available: true,
+          reason: 'ok',
+          chatId: next.chatId,
+          target: next.target,
+          candidateTarget: next.target,
+          proactiveFallbackEnabled,
+          noticeFallbackEnabled,
+        }
+      }
+      return {
+        available: false,
+        reason: 'no-route',
+        chatId: '',
+        target: null,
+        candidateTarget: null,
+        proactiveFallbackEnabled,
+        noticeFallbackEnabled,
+      }
+    }
+
+    const recentHit = pref.mode === 'recent' ? evalLastSeenTarget(ctx) : null
+    const cand = recentHit ? previewNext(recentHit.target) : previewNext(null)
+    if (pref.mode === 'recent') {
+      return {
+        available: Boolean(cand),
+        reason: 'recent-preview',
+        chatId: cand ? cand.chatId : '',
+        target: cand ? cand.target : null,
+        currentTarget: recentHit ? recentHit.target : null,
+        candidateTarget: cand ? cand.target : null,
+        proactiveFallbackEnabled,
+        noticeFallbackEnabled,
+      }
+    }
+    return {
+      available: Boolean(cand),
+      reason: 'not-applicable',
+      chatId: cand ? cand.chatId : '',
+      target: cand ? cand.target : null,
+      currentTarget: null,
+      candidateTarget: cand ? cand.target : null,
+      proactiveFallbackEnabled,
+      noticeFallbackEnabled,
+    }
+  }
+  function routeOwner() {
+    return resolveOwnerRoute({ purpose: 'proactive' }).chatId
+  }
+  /** 仅限 /modules/simulate 沙箱推算模拟聊天地址，禁止任何真实出站路径调用。 */
+  function simOwnerChatId() {
+    const routed = routeOwner()
+    if (routed) return routed
+    const owner = identity.owner()
+    if (!owner) return ''
+    const defAcc = defaultPlatform ? identity.accountOn(owner, defaultPlatform) : ''
+    if (defAcc) return `private:${defAcc}`
+    const first = (identity.accountsOf(owner) || []).find((a) => a?.platform && a?.account)
+    return first ? `${first.platform}:private:${first.account}` : ''
+  }
+  /** 需要网关时才建（面板访问、配置里有平台、或中枢要路由时） */
+  function ensureGateway() {
+    if (platformGateway) return platformGateway
+    try {
+      // I1 的 dataDir 要**目录字符串**（它自己拼 identity.sqlite），G1 的 dataDir 是函数，别混用；宿主直连 QQ 时不抢接 defaultPlatform 实例
+      platformGateway = createGateway({
+        config: { get platforms() { return gatewayPlatforms() } },
+        dataDir: (...p) => dataDir('gateway', ...p),
+        isExternalInstance: (inst) => inst === defaultPlatform && !isQqRecoveryPaused() && legacyQqOwnsConnection(),
+        isPausedInstance: (inst) => inst === defaultPlatform && isQqRecoveryPaused(),
+        http: { route: (path, handler) => {
+          // 平台回调必须挂在 /platform/<实例>/callback，不能套 /aurabot/api 前缀，
+          // 也不能走面板的 Host/CSRF 鉴权；平台端自己用签名验来源。
+          const off = ctx.effect(() => ctx.webServer.register({
+            kind: 'exact',
+            path: String(path),
+            auth: 'anonymous',
+            handler: async (req, res) => {
+              try {
+                if (req.rawBody == null && req.method !== 'GET' && req.method !== 'HEAD') {
+                  try { req.rawBody = await readRaw(req, 10 * 1024 * 1024) } catch (error) {
+                    logger.child('gateway').warn(`平台回调 ${path} 读原始 body 失败：`, error?.message || error)
+                  }
+                }
+                await handler(req, res)
+              } catch (error) {
+                logger.child('gateway').warn(`平台回调 ${path} 出错：`, error?.message || error)
+                try {
+                  if (!res.headersSent) res.statusCode = 500
+                  if (!res.writableEnded) res.end('callback error')
+                } catch (writeError) {}
+              }
+            },
+          }))
+          return off || (() => {})
+        } },
+        identity,
+        log: logger.child('gateway'),
+      })
+      // 网关自己维护回调表；再用一个匿名 prefix 兜底，避免宿主精确路由与
+      // DSH 自身 /platform 路由冲突时整个回调表都接不到。
+      try {
+        ctx.effect(() => ctx.webServer.register({
+          kind: 'prefix',
+          path: '/platform',
+          auth: 'anonymous',
+          handler: async (req, res) => {
+            try {
+              if (req.rawBody == null && req.method !== 'GET' && req.method !== 'HEAD') {
+                try { req.rawBody = await readRaw(req, 10 * 1024 * 1024) } catch (error) {}
+              }
+              await platformGateway.handleHttp(req, res)
+            } catch (error) {
+              logger.child('gateway').warn('平台回调分发失败：', error?.message || error)
+              if (!res.headersSent) res.statusCode = 500
+              if (!res.writableEnded) res.end('callback error')
+            }
+          },
+        }), 'aurabot: 平台回调兜底')
+      } catch (error) {
+        logger.child('gateway').warn('注册平台回调兜底路由失败：', error?.message || error)
+      }
+      const adapterLocalDirs = () => {
+        const c = getConfig()
+        return [
+          workspaceDirOf(c),
+          dataDir(),
+          ...(Array.isArray(c?.files?.dirs) ? c.files.dirs : []),
+        ].filter(Boolean)
+      }
+      for (const [factory, id] of [
+        [createQqAdapter, 'qq'],
+        [createFeishuAdapter, 'feishu'],
+        [createQqbotAdapter, 'qqbot'],
+        [() => createWechatClawbotAdapter({
+          ...(opts?.wechatClient ? { client: opts.wechatClient } : {}),
+          allowedLocalDirs: adapterLocalDirs,
+        }), 'wechat-clawbot'],
+        [() => createDingtalkAdapter({
+          ...(opts?.dingtalkFetch ? { getFetch: () => opts.dingtalkFetch } : {}),
+          ...(opts?.dingtalkWs ? { createWebSocket: opts.dingtalkWs } : {}),
+          getFfmpegPath: () => findFfmpegForConfig(getConfig()),
+          allowedLocalDirs: adapterLocalDirs,
+        }), 'dingtalk'],
+        [() => createWecomAdapter({
+          ...(opts?.wecomFetch ? { getFetch: () => opts.wecomFetch } : {}),
+          ...(opts?.wecomWs ? { createWebSocket: opts.wecomWs } : {}),
+          getFfmpegPath: () => findFfmpegForConfig(getConfig()),
+          allowedLocalDirs: adapterLocalDirs,
+        }), 'wecom'],
+        [createBridgeAdapter, 'bridge'],
+      ]) {
+        try { platformGateway.register(() => factory()) } catch (error) { logger.child('gateway').warn(`注册平台端 ${id} 失败：`, error?.message || error) }
+      }
+      if (Array.isArray(opts?.adapters)) {
+        for (const extraFactory of opts.adapters) {
+          if (typeof extraFactory === 'function') {
+            try { platformGateway.register(() => extraFactory()) } catch (error) { logger.child('gateway').warn('注册注入平台端失败：', error?.message || error) }
+          }
+        }
+      }
+      syncOwnerFixedCleanup(platformGateway, { allowMigrate: true })
+      // 接线要等 hub 建好；这里只登记，由下面的 effect 在 hub 就绪后订阅
+      gatewayReady?.(platformGateway)
+    } catch (error) {
+      logger.child('gateway').warn('多平台网关初始化失败：', error?.message || error)
+      platformGateway = null
+    }
+    return platformGateway
+  }
+  const platformAuth = createPlatformAuthManager({
+    getInstanceConfig: (instance) => (getConfig().platforms || {})[instance] || {},
+    applyCompletion: async ({ platform, instance, method, configPatch, secretPatch }) => {
+      if (!platformGateway) ensureGateway()
+      const curPlats = getConfig().platforms || {}
+      const curInst = curPlats[instance] || {}
+      const entry = (platformGateway?.catalog?.() || []).find((x) => x.id === platform)
+      const defaults = {}
+      for (const s of entry?.settings || []) {
+        if (s.default !== undefined && curInst[s.key] === undefined) defaults[s.key] = s.default
+      }
+      for (const val of Object.values(secretPatch || {})) {
+        if (val) registerSecret(val)
+      }
+      const nextInst = {
+        ...defaults,
+        ...curInst,
+        ...configPatch,
+        ...secretPatch,
+        enabled: true,
+        authMode: method,
+      }
+      setConfig(mergeFromPanel(getConfig(), { platforms: { [instance]: nextInst } }))
+    },
+    syncInstance: async () => {
+      if (!platformGateway) ensureGateway()
+      await platformGateway?.sync?.()
+    },
+    verifyInstance: async ({ platform, instance, method, expectedSelf }) => {
+      const disableFailedInstance = async () => {
+        setConfig(mergeFromPanel(getConfig(), { platforms: { [instance]: { enabled: false } } }))
+        try { await platformGateway?.sync?.() } catch {}
+      }
+      const feishuPendingPublishDetail = (detail) => {
+        if (platform !== 'feishu' || method !== 'qr-app') return null
+        if (!/230006|99991663|99991672|1000040343|1000040344|未发布|待发布|审批|未启用机器人|forbidden|permission|not.?publish|not.?activat|bot.?not.?enable/i.test(detail)) {
+          return null
+        }
+        return {
+          ok: false,
+          code: 'app-pending-publish',
+          message: '飞书应用凭证已保存，但连接核验未通过（可能待企业管理员发布/审批、未开启机器人能力或缺少权限）。请在飞书开放平台完成发布与权限配置后，直接开启「启用这个实例」即可，无需重新扫码。详情：' + detail,
+          retryable: true,
+        }
+      }
+      if (!platformGateway) {
+        await disableFailedInstance()
+        return { ok: false, code: 'gateway-unavailable', message: '多平台网关尚未初始化，认证核验失败', retryable: true }
+      }
+      const verifyTimeoutMs = Math.max(100, Number(opts?.authVerifyTimeoutMs) || 8000)
+      const deadline = Date.now() + verifyTimeoutMs
+      let wakeUp = null
+      const offState = platformGateway.onState?.((status) => {
+        if (status?.instance === instance && wakeUp) wakeUp()
+      })
+      let lastInst = null
+      try {
+        while (true) {
+          const inst = (platformGateway.instances?.() || []).find((x) => x.instance === instance)
+          lastInst = inst
+          if (!inst) {
+            await disableFailedInstance()
+            return { ok: false, code: 'instance-not-found', message: `网关中未找到实例 ${instance}，认证核验失败`, retryable: false }
+          }
+          if (inst.state === 'unconfigured' || inst.state === 'stopped') {
+            await disableFailedInstance()
+            const detail = String(inst.detail || '')
+            const pending = inst.state === 'stopped' ? feishuPendingPublishDetail(detail) : null
+            if (pending) return pending
+            return {
+              ok: false,
+              code: 'instance-not-connected',
+              message: detail || `实例 ${instance} 尚未就绪（${inst.state}），认证核验失败`,
+              retryable: true,
+            }
+          }
+          if (inst.state === 'disconnected') {
+            await disableFailedInstance()
+            const detail = String(inst.detail || '')
+            const pending = feishuPendingPublishDetail(detail)
+            if (pending) return pending
+            const whoamiErr = /whoami/i.test(detail)
+            return {
+              ok: false,
+              code: whoamiErr ? 'whoami-mismatch' : 'instance-disconnected',
+              message: detail || `实例 ${instance} 连接已断开，认证核验失败`,
+              retryable: true,
+            }
+          }
+          if (inst.state === 'connected') {
+            const actualAccount = String(inst.self?.account || '').trim()
+            if (actualAccount) {
+              if (expectedSelf?.account && actualAccount !== String(expectedSelf.account)) {
+                await disableFailedInstance()
+                return {
+                  ok: false,
+                  code: 'whoami-mismatch',
+                  message: `账号身份核验不一致：实际连接为 ${actualAccount}，预期为 ${expectedSelf.account}`,
+                  retryable: true,
+                }
+              }
+              return { ok: true, self: inst.self }
+            }
+          }
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) break
+          await new Promise((resolve) => {
+            let timer = null
+            const done = () => {
+              if (wakeUp === done) wakeUp = null
+              if (timer !== null) { clearTimeout(timer); timer = null }
+              resolve()
+            }
+            wakeUp = done
+            timer = setTimeout(done, Math.min(20, remaining))
+            timer.unref?.()
+          })
+        }
+      } finally {
+        wakeUp = null
+        try { offState?.() } catch {}
+      }
+      const finalInst = (platformGateway.instances?.() || []).find((x) => x.instance === instance) || lastInst
+      await disableFailedInstance()
+      if (finalInst?.state === 'connected') {
+        return {
+          ok: false,
+          code: 'whoami-timeout',
+          message: `等待实例 ${instance} 完成账号身份（whoami）核验超时`,
+          retryable: true,
+        }
+      }
+      return {
+        ok: false,
+        code: 'connect-timeout',
+        message: finalInst?.detail || `等待实例 ${instance} 建立连接超时（当前状态：${finalInst?.state || 'unknown'}）`,
+        retryable: true,
+      }
+    },
+    registerSecret,
+    redact,
+    log: logger.child('auth'),
+  })
+  platformAuth.register(createWechatClawbotAuthDriver({
+    getClient: () => opts?.wechatQrClient || opts?.wechatClient,
+  }))
+  platformAuth.register(createFeishuAuthDriver({
+    getFetch: () => opts?.feishuAuthFetch,
+  }))
+  platformAuth.register(createQqbotAuthDriver({
+    getFetch: () => opts?.qqbotAuthFetch,
+  }))
+  platformAuth.register(createDingtalkAuthDriver({
+    getFetch: () => opts?.dingtalkAuthFetch,
+  }))
+  platformAuth.register(createWecomAuthDriver({
+    getFetch: () => opts?.wecomAuthFetch,
+  }))
+  if (Array.isArray(opts?.authDrivers)) {
+    for (const driver of opts.authDrivers) platformAuth.register(driver)
+  }
+  let gatewayReady = null
+  // 配置里已经有启用的平台：启动时就建，面板与入站立刻可用
+  if (hasAnyPlatform()) ensureGateway()
   // 网关预热：从第一次 connecting 到 connected 之间的时间，用于面板显示「已等 N 秒」而不是干等
   let gatewayWarmSince = 0
   let gatewayLastLogAt = 0
@@ -355,11 +1886,12 @@ export function apply(ctx) {
     endpoint,
     log: logger.child('onebot'),
     onState: (s, d) => {
+      loginGeneration++
       onebotState = s
       if (s === 'connected' || s === 'stopped' || s === 'unconfigured') { gatewayWarmSince = 0; warmupPhase = { phase: '', label: '' } }
-      else if (!gatewayWarmSince && cfg.enabled) gatewayWarmSince = Date.now()
-      if (s !== 'connected') { loginOk = false; pendingEvents = []; loginSnapshot = { uin: '', nickname: '', at: loginSnapshot.at } }
-      else checkLogin().then(() => { if (loginOk) flushOutbox() }).catch((error) => log.warn('核对登录号出错：', error.message))
+      else if (!gatewayWarmSince && legacyQqActive()) gatewayWarmSince = Date.now()
+      if (s !== 'connected') { loginOk = false; verifying = false; pendingEvents = []; loginSnapshot = { uin: '', nickname: '', at: loginSnapshot.at } }
+      else if (legacyQqActive()) checkLogin().then(() => { if (loginOk) flushOutbox() }).catch((error) => log.warn('核对登录号出错：', error.message))
       // 预热阶段 connecting/disconnected 会每 3 秒来回刷：首次和每 20 秒记一条 info，其余进 debug
       const line = `QQ 网关：${s}${d ? '（' + d + '）' : ''}`
       const now = Date.now()
@@ -369,8 +1901,8 @@ export function apply(ctx) {
       } else {
         logger.child('onebot').debug(line)
       }
-      mods?.emit('onebot/state', s)
-      if (s === 'disconnected' || s === 'stopped') {
+      if (legacyQqOwnsConnection()) mods?.emit('onebot/state', s)
+      if (legacyQqAvailable() && (s === 'disconnected' || s === 'stopped')) {
         const ep = endpoint()
         void disconnectNotifier.notify({
           state: s,
@@ -382,6 +1914,7 @@ export function apply(ctx) {
       }
     },
     onEvent: (ev) => {
+      if (!legacyQqActive()) return
       // 还没核对是机器人号：核对期间先攒着，核对通过后补处理
       if (!loginOk) {
         if (verifying) {
@@ -393,9 +1926,959 @@ export function apply(ctx) {
       handleEvent(ev)
     },
   })
+  const legacyOnebot = () => legacyQqAvailable() ? onebot : null
+  const rebindLegacyQq = () => {
+    const client = legacyOnebot()
+    hub.setLegacyQqTransport({ onebot: client, outbox: client ? outbox : null })
+  }
+
+  const dispatchGatewayEvent = (ev) => {
+    if (!ev) return
+    if (ev.type === 'recall' && ev.messageId) {
+      hub?.onGatewayRecall?.(ev.chatId || '', ev.messageId)
+    } else if (ev.type === 'native' && ev.name === 'im.message.recalled_v1') {
+      const mid = ev.raw?.event?.message_id
+      if (mid) hub?.onGatewayRecall?.('', mid)
+    }
+  }
+
+  function pauseForRecovery(phase, txnId, reason, extra = {}) {
+    qqStartupPaused = true
+    hub?.setDefaultQqTransportPaused?.(true)
+    rebindLegacyQq()
+    try { if (onebot?.state && onebot.state !== 'stopped') onebot.stop() } catch {}
+    const pauseMsg = `${qqRecoveryPausedMessage}${reason ? `（${reason}）` : ''}`
+    const pause = queueQqPause(pauseMsg, { keepHeld: phase === 'recovering' || phase === 'committed' })
+    writeRecoveryGuard(dataRoot, {
+      phase,
+      txnId: String(txnId || ''),
+      dataEpoch: readDataEpoch(dataRoot).epoch,
+      reason: String(reason || ''),
+      ...extra,
+    })
+    return pause
+  }
+
+  function makeMigrationBufferStore(txnId, onOverflowExtra, subDir = 'buffer') {
+    return createHeldBufferStore(dataRoot, txnId, {
+      maxItems: Math.max(1, Number(opts?.migrationBufferMaxItems) || MAX_HELD_BUFFER_ITEMS),
+      maxBytes: Math.max(128, Number(opts?.migrationBufferMaxBytes) || MAX_HELD_BUFFER_BYTES),
+      subDir,
+      onOverflow(overflowInfo) {
+        try { updateMigrationTxn(dataRoot, txnId, { bufferOverflow: overflowInfo }) } catch {}
+        void pauseForRecovery('buffer-overflow', txnId, '迁移缓冲已满，需要人工处理')
+        try { onOverflowExtra?.(overflowInfo) } catch {}
+      },
+    })
+  }
+
+  function assertBufferClean(txnId, bufferStore) {
+    if (bufferStore?.isCorrupt?.()) {
+      pauseForRecovery('migration-ambiguous', txnId, '迁移缓冲存在损坏条目，需要人工处理')
+      throw Object.assign(new Error('迁移缓冲存在损坏条目，需要人工处理'), { code: 'MIGRATION_BUFFER_CORRUPT' })
+    }
+    if (bufferStore?.isOverflowed?.()) {
+      pauseForRecovery('buffer-overflow', txnId, '迁移缓冲已满，需要人工处理')
+      throw Object.assign(new Error('迁移缓冲已满，需要人工处理'), { code: 'MIGRATION_BUFFER_OVERFLOW' })
+    }
+  }
+
+  /**
+   * 迁移放行前按序闭合排空 held 期间的持久化缓冲：
+   * - 循环扫描直到本轮及 lease.release() 边界均无 pending（防止排空途中新到消息丢失）；
+   * - 缓冲满/持续新消息超轮次或超时时保持 held 并进入明确恢复门，绝不静默丢消息；
+   * - 超时或 bufferStore.close() 后的迟到回执只记日志，绝不再写入/重建已清理事务目录。
+   */
+  async function drainHeldBuffer(txnId, lease, bufferStore, { targetLegacyQqEnabled = false, timeoutMs = 10_000 } = {}) {
+    if (targetLegacyQqEnabled || !lease || !bufferStore) return { drained: 0 }
+    const maxRounds = Math.max(1, Number(opts?.migrationMaxDrainRounds) || 20)
+    const entryTimeoutMs = Math.max(50, Number(opts?.migrationDrainEntryTimeoutMs) || timeoutMs)
+    const maxDurationMs = Math.max(500, Number(opts?.migrationMaxDrainDurationMs) || Math.max(entryTimeoutMs * 5, 15_000))
+    const startedAt = Date.now()
+    let drained = 0
+
+    for (let round = 1; ; round++) {
+      if (unloaded) throw new Error('插件已卸载，终止缓冲排空')
+      assertBufferClean(txnId, bufferStore)
+      const entries = bufferStore.list().filter((e) => e.status === 'pending')
+      if (!entries.length) break
+      if (round > maxRounds || Date.now() - startedAt > maxDurationMs) {
+        await pauseForRecovery('recovering', txnId, '迁移缓冲持续有新消息进入，已暂停放行等待确认')
+        throw Object.assign(new Error('迁移缓冲持续有新消息进入，已暂停放行等待确认'), { code: 'MIGRATION_DRAIN_BOUND_EXCEEDED' })
+      }
+
+      for (const entry of entries) {
+        if (unloaded) throw new Error('插件已卸载，终止缓冲排空')
+        assertBufferClean(txnId, bufferStore)
+        if (entry.kind === 'event') {
+          const wrapped = lease.materializeEvent(entry.payload)
+          if (!wrapped) {
+            bufferStore.markStatus(entry.seq, 'filtered', { reason: 'event-invalid' })
+            continue
+          }
+          bufferStore.markStatus(entry.seq, 'dispatching', {})
+          try {
+            dispatchGatewayEvent(wrapped)
+            bufferStore.markStatus(entry.seq, 'accepted', {})
+            drained++
+          } catch (error) {
+            bufferStore.markStatus(entry.seq, 'uncertain', { reason: error?.message || 'event-dispatch-failed' })
+          }
+          continue
+        }
+        const inbound = lease.materializeInbound(entry.payload)
+        if (!inbound) {
+          bufferStore.markStatus(entry.seq, 'filtered', { reason: 'deduped-or-invalid' })
+          continue
+        }
+        if (inbound.kind === 'private' && inbound.sender?.account) {
+          if (dangerGuard?.handleReply(inbound.chatId, inbound.sender.account, inbound.text)
+            || approvalRelay?.handleReply(inbound.chatId, inbound.sender.account, inbound.text)) {
+            bufferStore.markStatus(entry.seq, 'filtered', { reason: 'relay-reply' })
+            continue
+          }
+        }
+        let resolveSettled
+        const settled = new Promise((resolve) => { resolveSettled = resolve })
+        let finished = false
+        let timedOut = false
+        const receipt = {
+          onBeforeDispatch({ sessionId, messageId, baselineSeq }) {
+            if (timedOut || bufferStore.isClosed?.()) return
+            bufferStore.markStatus(entry.seq, 'dispatching', { sessionId, messageId, baselineSeq })
+          },
+          onVerified({ status, sessionId, messageId, baselineSeq, reason }) {
+            if (timedOut || bufferStore.isClosed?.()) {
+              log.warn(`迁移缓冲条目 #${entry.seq} 收到迟到回执（status=${status}），已跳过写盘`)
+              return
+            }
+            bufferStore.markStatus(entry.seq, status, {
+              ...(sessionId ? { sessionId } : {}),
+              ...(messageId ? { messageId } : {}),
+              ...(baselineSeq !== undefined ? { baselineSeq } : {}),
+              reason: reason || '',
+            })
+            if (!finished) {
+              finished = true
+              resolveSettled(status)
+            }
+          },
+        }
+        let timer = null
+        try {
+          const delivery = Promise.resolve()
+            .then(() => hub.deliverMigrationInbound(inbound, receipt))
+            .catch((error) => {
+              if (!timedOut && !bufferStore.isClosed?.() && !finished) {
+                finished = true
+                bufferStore.markStatus(entry.seq, 'uncertain', { reason: error?.message || 'drain-error' })
+                resolveSettled('uncertain')
+              } else {
+                log.warn(`迁移缓冲条目 #${entry.seq} 迟到投递错误已忽略：`, error?.message || error)
+              }
+            })
+          await Promise.race([
+            settled,
+            delivery.then(() => settled),
+            new Promise((resolve) => {
+              timer = setTimeout(() => {
+                if (!finished) {
+                  timedOut = true
+                  finished = true
+                  if (!bufferStore.isClosed?.()) {
+                    bufferStore.markStatus(entry.seq, 'uncertain', { reason: 'drain-timeout' })
+                  }
+                  resolve('uncertain')
+                }
+              }, entryTimeoutMs)
+            }),
+          ])
+          drained++
+        } catch (error) {
+          if (!timedOut && !bufferStore.isClosed?.() && !finished) {
+            finished = true
+            bufferStore.markStatus(entry.seq, 'uncertain', { reason: error?.message || 'drain-error' })
+          }
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      }
+    }
+    assertBufferClean(txnId, bufferStore)
+    return { drained }
+  }
+
+  /** 闭合排空并在网关锁内校验最后边界无新消息，再交还正式通道。 */
+  async function drainAndReleaseLease(txnId, lease, bufferStore, { targetLegacyQqEnabled = false, timeoutMs = 10_000 } = {}) {
+    if (targetLegacyQqEnabled) {
+      bufferStore?.close?.()
+      await lease?.release?.()
+      return { drained: 0 }
+    }
+    const maxRounds = Math.max(1, Number(opts?.migrationMaxDrainRounds) || 20)
+    let totalDrained = 0
+    for (let attempt = 1; attempt <= maxRounds + 1; attempt++) {
+      const { drained } = await drainHeldBuffer(txnId, lease, bufferStore, { targetLegacyQqEnabled: false, timeoutMs })
+      totalDrained += drained
+      try {
+        await lease.release()
+        return { drained: totalDrained }
+      } catch (error) {
+        if (error?.code === 'MIGRATION_BUFFER_CORRUPT' || error?.code === 'MIGRATION_BUFFER_OVERFLOW') {
+          assertBufferClean(txnId, bufferStore)
+          throw error
+        }
+        if (error?.code === 'MIGRATION_BUFFER_NOT_DRAINED' && attempt <= maxRounds) {
+          continue
+        }
+        if (error?.code === 'MIGRATION_BUFFER_NOT_DRAINED') {
+          await pauseForRecovery('recovering', txnId, '迁移缓冲持续有新消息进入，已暂停放行等待确认')
+          throw Object.assign(new Error('迁移缓冲持续有新消息进入，已暂停放行等待确认'), { code: 'MIGRATION_DRAIN_BOUND_EXCEEDED' })
+        }
+        throw error
+      }
+    }
+  }
+
+  const normalizeGatewayEndpoint = (value) => String(value || '').trim().replace(/\/+$/, '')
+  const sameGatewayEndpoint = (left, right) => {
+    const a = normalizeGatewayEndpoint(left)
+    const b = normalizeGatewayEndpoint(right)
+    return Boolean(a && b && a === b)
+  }
+
+  /** 目标地址是否仍指向旧版直连正在使用的 OneBot 端点。 */
+  function targetMatchesLegacyEndpoint(target = {}) {
+    const legacy = endpoint()
+    const ws = normalizeGatewayEndpoint(target.wsUrl)
+    const http = normalizeGatewayEndpoint(target.httpUrl)
+    const legacyWs = normalizeGatewayEndpoint(legacy.wsUrl)
+    const legacyHttp = normalizeGatewayEndpoint(legacy.httpUrl)
+    if (!legacyWs && !legacyHttp) return false
+    if (legacyWs && !sameGatewayEndpoint(ws, legacyWs)) return false
+    if (legacyHttp && !sameGatewayEndpoint(http, legacyHttp)) return false
+    return true
+  }
+
+  function resolveTargetGatewayPlatform(inputPlat = {}, extra = {}) {
+    const curPlat = cfg.platforms?.[defaultPlatform] && typeof cfg.platforms[defaultPlatform] === 'object' && !Array.isArray(cfg.platforms[defaultPlatform])
+      ? cfg.platforms[defaultPlatform]
+      : {}
+    const legacy = endpoint()
+    const src = { ...(inputPlat && typeof inputPlat === 'object' && !Array.isArray(inputPlat) ? inputPlat : {}) }
+    if (src.wsUrl === undefined && (extra.targetWsUrl !== undefined || extra.wsUrl !== undefined)) {
+      src.wsUrl = extra.targetWsUrl ?? extra.wsUrl
+    }
+    if (src.httpUrl === undefined && (extra.targetHttpUrl !== undefined || extra.httpUrl !== undefined)) {
+      src.httpUrl = extra.targetHttpUrl ?? extra.httpUrl
+    }
+    if (src.backend === undefined && extra.backend !== undefined) src.backend = extra.backend
+    if (src.wsToken === undefined && extra.wsToken !== undefined) src.wsToken = extra.wsToken
+    if (src.httpToken === undefined && extra.httpToken !== undefined) src.httpToken = extra.httpToken
+    if (src.token === undefined && extra.token !== undefined) src.token = extra.token
+
+    const backend = String(src.backend || curPlat.backend || (cfg.gateway === 'onebot' ? 'onebot' : 'snowluma')).trim() || 'onebot'
+    // 地址优先级：显式表单 > 已保存的 platforms.qq > 旧版直连 endpoint。
+    const wsUrl = src.wsUrl !== undefined
+      ? String(src.wsUrl || '').trim()
+      : String(curPlat.wsUrl || legacy.wsUrl || '').trim()
+    const httpUrl = src.httpUrl !== undefined
+      ? String(src.httpUrl || '').trim()
+      : String(curPlat.httpUrl || legacy.httpUrl || '').trim()
+    const selfId = String(src.selfId || curPlat.selfId || cfg.botQQ || '').trim()
+
+    const merged = { ...curPlat, ...src, enabled: true, backend, selfId, wsUrl, httpUrl }
+    const inheritLegacyCredentials = extra.inheritLegacyCredentials !== false
+      && targetMatchesLegacyEndpoint({ wsUrl, httpUrl })
+    const hasSecret = (value) => value !== null && value !== undefined && String(value).trim() !== ''
+    for (const k of PLATFORM_SECRET_KEYS) {
+      if (Object.hasOwn(src, k)) {
+        // 缺省或空白沿用旧值，null 清除该字段的覆盖。端点仍可继承统一令牌。
+        const v = typeof src[k] === 'string' ? src[k].trim() : src[k]
+        if (v === null) merged[k] = ''
+        else if (v === undefined || v === '') {
+          if (Object.hasOwn(curPlat, k) && hasSecret(curPlat[k])) merged[k] = curPlat[k]
+          else if (inheritLegacyCredentials && legacy[k]) merged[k] = legacy[k]
+          else if (Object.hasOwn(curPlat, k)) merged[k] = curPlat[k]
+          else delete merged[k]
+        } else merged[k] = String(v).trim()
+      } else if (Object.hasOwn(curPlat, k) && hasSecret(curPlat[k])) {
+        merged[k] = curPlat[k]
+      } else if (inheritLegacyCredentials && legacy[k]) {
+        merged[k] = legacy[k]
+      } else if (Object.hasOwn(curPlat, k)) {
+        // 归一化后的空字段不能挡住旧版直连 token 的自动继承。
+        merged[k] = curPlat[k]
+      }
+      delete merged[`${k}Set`]
+    }
+    const explicitUnified = (typeof src.token === 'string' && src.token.trim()) || (typeof src.accessToken === 'string' && src.accessToken.trim())
+    if (explicitUnified) {
+      if (!(typeof src.httpToken === 'string' && src.httpToken.trim()) && src.httpToken !== null) delete merged.httpToken
+      if (!(typeof src.wsToken === 'string' && src.wsToken.trim()) && src.wsToken !== null) delete merged.wsToken
+    }
+    // 旧版直连原本由插件管理 SnowLuma 时，迁到网关 qq 也应继续由插件管理；
+    // 否则目标适配器只会连端点，不会在 DSH 重启后把 SnowLuma 拉起来。
+    if (!Object.hasOwn(src, 'snowlumaManaged')
+      && legacyQqOwnsConnection()
+      && cfg.gateway === 'snowluma'
+      && backend === 'snowluma') {
+      merged.snowlumaManaged = true
+    }
+    return merged
+  }
+
+  async function stopAndReleaseLease(lease, bufferStore) {
+    if (lease) {
+      try { await lease.stop() } catch {}
+      bufferStore?.close?.()
+      try { await lease.release() } catch {}
+    } else {
+      bufferStore?.close?.()
+    }
+  }
+
+  async function stopGatewayForRecovery(reason, waitForStopRetry) {
+    const stopPending = (cause) => Object.assign(new Error('目标网关 QQ 旧连接尚未完全停止，请稍后重试', { cause }), {
+      code: 'INSTANCE_STOP_PENDING', retryable: true,
+    })
+    const stop = async () => {
+      try { return await platformGateway?.pauseInstance(defaultPlatform, reason, { forceReleaseLease: true }) }
+      catch (error) {
+        if (error?.code === 'MIGRATION_STOP_UNSUPPORTED') throw error
+        if (error?.code === 'INSTANCE_STOP_PENDING' || error?.code === 'ONEBOT_CLOSE_TIMEOUT' || error?.name === 'TimeoutError') return false
+        throw stopPending(error)
+      }
+    }
+    let stopped = await stop()
+    if (stopped === false && waitForStopRetry && await waitForStopRetry()) stopped = await stop()
+    if (stopped === false) throw stopPending()
+    qqOwnershipTransfer?.bufferStore?.close()
+    qqOwnershipTransfer = null
+  }
+
+  const qqOwnership = {
+    status: () => ({
+      revision: qqOwnershipRevision,
+      legacyQqEnabled: legacyQqOwnsConnection(),
+      phase: qqOwnershipTransfer?.phase || 'idle',
+      paused: isQqRecoveryPaused(),
+      guard: readRecoveryGuard(dataRoot),
+      bufferOverflow: qqOwnershipTransfer?.bufferStore?.overflowState?.() || null,
+    }),
+    recovery: () => readRecoveryGuard(dataRoot),
+    bufferStatus(targetTxnId = '') {
+      if (targetTxnId !== undefined && targetTxnId !== null && String(targetTxnId).trim() !== '') {
+        assertValidMigrationTxnId(String(targetTxnId))
+      }
+      const rawId = String(targetTxnId || qqOwnershipTransfer?.txnId || readRecoveryGuard(dataRoot)?.txnId || '').trim()
+      const id = rawId && isValidMigrationTxnId(rawId) ? rawId : ''
+      if (!id) return { txnId: '', overflow: null, corrupt: false, corruptFiles: [], entries: [] }
+      const store = qqOwnershipTransfer?.txnId === id ? qqOwnershipTransfer.bufferStore : createHeldBufferStore(dataRoot, id)
+      return {
+        txnId: id,
+        overflow: store.overflowState(),
+        corrupt: store.isCorrupt(),
+        corruptFiles: store.corruptFiles(),
+        entries: store.list(),
+      }
+    },
+    async resolveRecovery({ txnId: targetTxnId = '', action = 'acknowledge', operator = 'panel-admin', reason: customReason = '', retryStopPending = false } = {}) {
+      if (targetTxnId !== undefined && targetTxnId !== null && targetTxnId !== '') {
+        assertValidMigrationTxnId(String(targetTxnId))
+      }
+      if (!['retry', 'rollback', 'acknowledge', 'discard-uncertain'].includes(action)) {
+        throw new Error(`未知恢复确认动作：${action}`)
+      }
+      if (unloaded || qqOwnershipTransfer?.inFlight || qqRecoveryActionInFlight) {
+        throw new Error('当前迁移事务仍在执行中，无法解除恢复暂停')
+      }
+      await lastPausePromise.catch(() => {})
+      const readRecoveryPrerequisites = () => {
+        const bkJournal = readBackupRestoreJournal(dataRoot)
+        if (bkJournal?.corrupt) {
+          throw Object.assign(new Error('备份恢复日志损坏，请先保留并隔离损坏日志'), { code: 'BACKUP_JOURNAL_CORRUPT' })
+        }
+        if (pendingRestore() || bkJournal) {
+          throw Object.assign(new Error('存在待恢复或恢复中的备份，请先完成或取消备份恢复后再执行 QQ 迁移恢复'), { code: 'BACKUP_RESTORE_PENDING' })
+        }
+        const guard = readRecoveryGuard(dataRoot)
+        if (action !== 'rollback') {
+          if (isDataEpochCorrupt()) {
+            throw Object.assign(new Error('数据代际记录损坏，只能回滚恢复'), { code: 'DATA_EPOCH_CORRUPT' })
+          }
+          if (isGuardTxnIdInvalid(guard) || isGuardPhaseInvalid(guard)) {
+            throw Object.assign(new Error('QQ 恢复门状态损坏或未知，只能回滚恢复'), { code: 'RECOVERY_GUARD_INVALID' })
+          }
+        }
+        return guard
+      }
+      const guard = readRecoveryPrerequisites()
+      let stopRetryAvailable = retryStopPending === true && (action === 'retry' || action === 'rollback')
+      const retryScope = stopRetryAvailable ? {
+        revision: qqOwnershipRevision,
+        transfer: qqOwnershipTransfer,
+        phase: qqOwnershipTransfer?.phase,
+        epoch: readDataEpoch(dataRoot),
+        txns: findActiveMigrationTxns(dataRoot),
+      } : null
+      const waitForStopRetry = async () => {
+        if (!stopRetryAvailable) return false
+        stopRetryAvailable = false
+        await delay(2000)
+        const stateChanged = (cause) => Object.assign(new Error('QQ 恢复状态已变化，请重新核对后再操作', { cause }), { code: 'RECOVERY_STATE_CHANGED' })
+        if (unloaded || retryScope.revision !== qqOwnershipRevision || retryScope.transfer !== qqOwnershipTransfer || retryScope.phase !== qqOwnershipTransfer?.phase
+          || !isDeepStrictEqual(guard, readRecoveryGuard(dataRoot)) || !isDeepStrictEqual(retryScope.epoch, readDataEpoch(dataRoot))
+          || !isDeepStrictEqual(retryScope.txns, findActiveMigrationTxns(dataRoot))) {
+          throw stateChanged()
+        }
+        try { readRecoveryPrerequisites() } catch (error) { throw stateChanged(error) }
+        return true
+      }
+      if (qqRecoveryWaitingForStop() && stopRetryAvailable) await waitForStopRetry()
+      if (qqRecoveryWaitingForStop()) {
+        throw Object.assign(new Error('默认 QQ 旧连接尚未完全停止，请稍后重试'), { code: 'INSTANCE_STOP_PENDING', retryable: true })
+      }
+      if (unloaded || qqOwnershipTransfer?.inFlight || qqRecoveryActionInFlight) {
+        throw new Error('当前迁移事务仍在执行中，无法解除恢复暂停')
+      }
+      const list = retryScope?.txns ?? findActiveMigrationTxns(dataRoot)
+      const activeTxnId = qqOwnershipTransfer?.txnId || ''
+      if (qqOwnershipTransfer && targetTxnId && activeTxnId !== targetTxnId) {
+        throw new Error('指定的迁移事务与当前活跃事务不匹配')
+      }
+      const validGuardId = guard?.txnId && isValidMigrationTxnId(String(guard.txnId).trim()) ? String(guard.txnId).trim() : ''
+      const id = String(targetTxnId || activeTxnId || validGuardId || list[0]?.journal?.txnId || '').trim()
+      if (id) assertValidMigrationTxnId(id)
+
+      const verificationAudit = (buffer) => {
+        const entries = buffer?.list() || []
+        const verifyAccepted = entries.filter((entry) => entry.status === 'accepted').length
+        const verifyFiltered = entries.filter((entry) => entry.status === 'filtered').length
+        return { verifyAccepted, verifyFiltered, verifyDiscarded: entries.length - verifyAccepted - verifyFiltered }
+      }
+      let verifyAudit = verificationAudit()
+      const recordDiscardAudit = (targetId, act) => {
+        const bufSnap = targetId && isValidMigrationTxnId(targetId)
+          ? qqOwnership.bufferStatus(targetId)
+          : { entries: [], overflow: null, corruptFiles: [] }
+        const entries = Array.isArray(bufSnap.entries) ? bufSnap.entries : []
+        const pendingCount = entries.filter((e) => e.status === 'pending' || e.status === 'dispatching').length
+        const uncertainCount = entries.filter((e) => e.status === 'uncertain').length
+        const overflowDroppedCount = Number(bufSnap.overflow?.count) || 0
+        const corruptFiles = Array.isArray(bufSnap.corruptFiles) ? bufSnap.corruptFiles : []
+        const discardedMain = pendingCount + uncertainCount
+        const defaultReason = act === 'rollback'
+          ? '用户确认回滚并丢弃迁移缓冲'
+          : '用户确认丢弃未决/溢出迁移缓冲'
+        const audit = {
+          txnId: targetId || '',
+          action: act,
+          operator: String(operator || 'panel-admin'),
+          reason: String(customReason || defaultReason),
+          discardedCount: discardedMain + verifyAudit.verifyDiscarded,
+          discardedMain,
+          discardedVerify: verifyAudit.verifyDiscarded,
+          ...verifyAudit,
+          pendingCount,
+          uncertainCount,
+          overflowDroppedCount,
+          corruptFiles,
+          at: Date.now(),
+        }
+        writeRecoveryGuard(dataRoot, { lastResolution: audit })
+        log.warn(`默认 QQ 迁移恢复审计（${act}）：txn=${audit.txnId || '(无)'} operator=${audit.operator} discarded=${audit.discardedCount} (main=${audit.discardedMain}, verify=${audit.verifyDiscarded}) verifyAccepted=${audit.verifyAccepted} verifyFiltered=${audit.verifyFiltered} uncertain=${audit.uncertainCount} overflow=${audit.overflowDroppedCount} reason=${audit.reason}`)
+        return audit
+      }
+
+      let enteredMutatingRecovery = false
+      qqRecoveryActionInFlight = true
+      try {
+        if (action === 'retry') {
+          if (qqOwnershipTransfer) {
+            if (qqOwnershipTransfer.phase === 'committed' && qqOwnershipTransfer.tx) {
+              enteredMutatingRecovery = true
+              await qqOwnershipTransfer.tx.finish({ timeoutMs: Math.max(500, Number(opts?.migrationTimeoutMs) || 6000) })
+              return { ok: !isQqRecoveryPaused(), status: qqOwnership.status() }
+            }
+            throw new Error('当前迁移事务尚未提交，请使用 rollback 回滚后再重新迁移')
+          }
+          const item = (pendingCommittedRecovery && (!targetTxnId || pendingCommittedRecovery.journal?.txnId === targetTxnId)
+            ? pendingCommittedRecovery
+            : null) || list.find((x) => x.journal?.committed === true && (!targetTxnId || x.journal.txnId === targetTxnId))
+          if (!item) throw new Error('没有可重试的已提交迁移事务')
+          enteredMutatingRecovery = true
+          await resumeCommittedRecovery(item)
+          return { ok: !isQqRecoveryPaused(), status: qqOwnership.status() }
+        }
+        if (action === 'rollback') {
+          enteredMutatingRecovery = true
+          const item = (id ? readMigrationTxn(dataRoot, id) : null) || list[0] || null
+          if (item?.preSnapshot && !verifyRawQqSnapshot(item.preSnapshot)) {
+            throw new Error('原配置快照校验失败，无法自动回滚到迁移前配置')
+          }
+          await stopGatewayForRecovery('准备回滚到旧版直连 QQ', waitForStopRetry)
+          if (item?.preSnapshot) {
+            const restoredRaw = applyRawQqSnapshot(readRawConfig(), item.preSnapshot)
+            cfg = writeRawConfigAtomic(restoredRaw)
+            qqOwnershipRevision++
+            secrets()
+            hub?.refreshSharedConfig?.()
+          } else if (!legacyQqOwnsConnection()) {
+            const target = { ...(cfg.platforms?.[defaultPlatform] || {}), enabled: false }
+            const before = writeConfig({
+              ...cfg,
+              legacyQqEnabled: true,
+              platforms: { ...cfg.platforms, [defaultPlatform]: target },
+            })
+            publishConfig(before)
+          }
+          const audit = recordDiscardAudit(id, 'rollback')
+          if (id) cleanupMigrationTxn(dataRoot, id)
+          if (readDataEpoch(dataRoot).corrupt) {
+            writeJsonAtomicFsync(dataEpochPath(dataRoot), {
+              version: 1,
+              epoch: 0,
+              lastTxnId: '',
+              updatedAt: Date.now(),
+            })
+          }
+          clearRecoveryGuard(dataRoot, audit)
+          pendingCommittedRecovery = null
+          clearQqRecoveryPause()
+          wrongAccount = ''
+          rebindLegacyQq()
+          hub.setDefaultQqTransportPaused(false)
+          if (platformGateway) await platformGateway.sync()
+          if (legacyQqActive()) await watchdog()
+          return { ok: !isQqRecoveryPaused(), status: qqOwnership.status() }
+        }
+
+        const item = (id ? readMigrationTxn(dataRoot, id) : null) || list[0] || null
+        if (!legacyQqOwnsConnection()) {
+          if (action === 'acknowledge') {
+            throw Object.assign(new Error('网关托管目标不允许直接 acknowledge 跳过验号，请使用 discard-uncertain、retry 或 rollback'), {
+              code: 'ACKNOWLEDGE_REQUIRES_LEGACY',
+            })
+          }
+          enteredMutatingRecovery = true
+          await stopGatewayForRecovery('准备执行网关托管恢复验号')
+          const gw = ensureGateway()
+          if (!gw) throw new Error('恢复网关托管 QQ 失败：多平台网关未就绪')
+          const targetCfg = cfg.platforms?.[defaultPlatform]
+          if (!targetCfg || targetCfg.enabled !== true || String(targetCfg.selfId || '') !== String(cfg.botQQ || '')) {
+            throw new Error('恢复网关托管 QQ 失败：目标网关配置缺失或与机器人 QQ 不一致')
+          }
+          const timeoutMs = Math.max(500, Number(opts?.migrationTimeoutMs) || 6000)
+          const verifyBuffer = id ? makeMigrationBufferStore(id, null, 'buffer-verify') : null
+          let lease = null
+          let audit = null
+          try {
+            lease = await gw.acquireLease(defaultPlatform, {
+              config: { ...targetCfg, enabled: true },
+              buffer: verifyBuffer,
+            })
+            await lease.startHeld()
+            await lease.whenReady({ timeoutMs })
+            await drainAndReleaseLease(id || 'discard-verify', lease, verifyBuffer, { targetLegacyQqEnabled: false, timeoutMs })
+            verifyAudit = verificationAudit(verifyBuffer)
+            audit = recordDiscardAudit(id, action)
+            if (id) {
+              createHeldBufferStore(dataRoot, id).discardAll()
+            }
+          } catch (error) {
+            await stopAndReleaseLease(lease, verifyBuffer)
+            verifyAudit = verificationAudit(verifyBuffer)
+            verifyBuffer?.discardAll?.()
+            throw error
+          }
+          verifyBuffer?.close?.()
+          if (id) {
+            try { updateMigrationTxn(dataRoot, id, { phase: 'active' }) } catch {}
+            cleanupMigrationTxn(dataRoot, id)
+          }
+          clearRecoveryGuard(dataRoot, audit)
+          pendingCommittedRecovery = null
+          clearQqRecoveryPause()
+          wrongAccount = ''
+          rebindLegacyQq()
+          hub.setDefaultQqTransportPaused(false)
+          if (platformGateway) await platformGateway.sync()
+          return { ok: !isQqRecoveryPaused(), status: qqOwnership.status() }
+        }
+
+        enteredMutatingRecovery = true
+        if (qqOwnershipTransfer) {
+          await stopGatewayForRecovery('结束当前迁移并恢复旧版直连 QQ')
+          if (item?.preSnapshot && verifyRawQqSnapshot(item.preSnapshot)) {
+            const restoredRaw = applyRawQqSnapshot(readRawConfig(), item.preSnapshot)
+            cfg = writeRawConfigAtomic(restoredRaw)
+            qqOwnershipRevision++
+            secrets()
+            hub?.refreshSharedConfig?.()
+          }
+        }
+        const audit = recordDiscardAudit(id, action)
+        if (id) cleanupMigrationTxn(dataRoot, id)
+        clearRecoveryGuard(dataRoot, audit)
+        pendingCommittedRecovery = null
+        clearQqRecoveryPause()
+        wrongAccount = ''
+        rebindLegacyQq()
+        hub.setDefaultQqTransportPaused(false)
+        if (platformGateway) await platformGateway.sync()
+        if (legacyQqActive()) await watchdog()
+        return { ok: !isQqRecoveryPaused(), status: qqOwnership.status() }
+      } catch (error) {
+        if (enteredMutatingRecovery && error?.code !== 'RECOVERY_STATE_CHANGED') {
+          const failedResolution = {
+            txnId: id || '',
+            action,
+            operator: String(operator || 'panel-admin'),
+            reason: String(customReason || ''),
+            ...verifyAudit,
+            discardedVerify: verifyAudit.verifyDiscarded,
+            discardedCount: verifyAudit.verifyDiscarded,
+            error: error?.message || String(error),
+            ok: false,
+            at: Date.now(),
+          }
+          const curGuardPhase = readRecoveryGuard(dataRoot)?.phase
+          const keepSpecificRetryGuard = action === 'retry' && qqStartupPaused && ['buffer-overflow', 'migration-ambiguous', 'aborted-uncertain', 'recovering'].includes(curGuardPhase)
+          if (keepSpecificRetryGuard) {
+            writeRecoveryGuard(dataRoot, { lastFailedResolution: failedResolution })
+          } else {
+            if (id && isValidMigrationTxnId(id)) {
+              try {
+                updateMigrationTxn(dataRoot, id, {
+                  phase: 'migration-ambiguous',
+                  error: error?.message || String(error),
+                })
+              } catch {}
+            }
+            await pauseForRecovery('migration-ambiguous', id, `执行恢复动作（${action}）失败：${error?.message || error}`, {
+              lastFailedResolution: failedResolution,
+            })
+          }
+        }
+        throw error
+      } finally {
+        qqRecoveryActionInFlight = false
+        scheduleQqPauseRetry(qqRecoveryPausedMessage)
+      }
+    },
+    view: () => qqMigrationView(),
+    async preflight({ sessionId, platform, targetLegacyQqEnabled, targetWsUrl, targetHttpUrl, wsUrl, httpUrl, backend } = {}) {
+      if (unloaded) return { ok: false, reason: 'unloaded' }
+      if (isQqRecoveryPaused()) return { ok: false, reason: 'recovery-paused' }
+      if (qqOwnershipTransfer) return { ok: false, reason: 'migration-busy' }
+      if (pendingRestore() || readBackupRestoreJournal(dataRoot)) {
+        return { ok: false, reason: 'backup-restore-pending' }
+      }
+      if (!cfg.enabled || !cfg.botQQ || cfg.multiPlatformPrivateSession) {
+        return { ok: false, reason: 'preconditions-not-met' }
+      }
+      const toLegacy = targetLegacyQqEnabled !== undefined ? Boolean(targetLegacyQqEnabled) : !legacyQqOwnsConnection()
+      if (!toLegacy) {
+        const targetPlat = resolveTargetGatewayPlatform(platform, { targetWsUrl, targetHttpUrl, wsUrl, httpUrl, backend })
+        const hasWs = Boolean(String(targetPlat.wsUrl || '').trim())
+        const hasHttp = Boolean(String(targetPlat.httpUrl || '').trim())
+        if (!hasWs && !hasHttp) {
+          return { ok: false, reason: 'missing-target-endpoint' }
+        }
+        if (!hasWs) {
+          return { ok: false, reason: 'missing-target-ws-url' }
+        }
+      }
+      if (!hub?.isDefaultQqTransportIdle?.() || outbox.status().count) {
+        return { ok: false, reason: 'default-qq-not-idle' }
+      }
+      return await checkMigrationPersistencePreflight(ctx, { sessionId })
+    },
+    // 此接口只供宿主迁移流程使用。面板和模块没有这条配置写入路径。
+    begin({ txnId, expectedRevision, legacyQqEnabled, platform } = {}) {
+      assertValidMigrationTxnId(txnId)
+      if (qqOwnershipTransfer) {
+        throw Object.assign(new Error('QQ 托管迁移事务正在进行中'), { code: 'MIGRATION_BUSY' })
+      }
+      if (unloaded || isQqRecoveryPaused() || expectedRevision !== qqOwnershipRevision) {
+        throw Object.assign(new Error('QQ 托管事务或配置 revision 已失效'), { code: 'REVISION_MISMATCH' })
+      }
+      if (pendingRestore() || readBackupRestoreJournal(dataRoot)) {
+        throw Object.assign(new Error('存在待恢复或恢复中的备份，暂不允许启动 QQ 托管迁移'), { code: 'BACKUP_RESTORE_PENDING' })
+      }
+      if (!cfg.enabled || !cfg.botQQ || cfg.multiPlatformPrivateSession) {
+        throw new Error('请启用 Aurabot、核对机器人 QQ 并关闭共享私聊后再切换托管')
+      }
+      if (typeof legacyQqEnabled !== 'boolean' || legacyQqEnabled === legacyQqOwnsConnection()) {
+        throw Object.assign(new Error('QQ 托管切换需要不同的目标托管方'), { code: 'ALREADY_IN_TARGET_MODE' })
+      }
+      if (legacyQqOwnsConnection() && (!loginOk || onebotState !== 'connected')) {
+        throw new Error('旧版 QQ 直连尚未通过登录核对')
+      }
+      if (!legacyQqEnabled && (!platform || platform.enabled !== true || String(platform.selfId || '') !== cfg.botQQ)) {
+        throw new Error('目标 QQ 必须启用并使用原机器人号')
+      }
+      if (!legacyQqEnabled && !String(platform?.wsUrl || '').trim()) {
+        const hasHttp = Boolean(String(platform?.httpUrl || '').trim())
+        throw Object.assign(
+          new Error(hasHttp ? '目标 QQ 迁移必须配置 OneBot WS URL（仅配置 HTTP URL 无法完成事件连接与双端点验号）' : '目标 QQ 缺少 OneBot WS URL'),
+          { code: hasHttp ? 'MISSING_TARGET_WS_URL' : 'MISSING_TARGET_ENDPOINT' },
+        )
+      }
+      if (!hub.isDefaultQqTransportIdle() || outbox.status().count) {
+        throw new Error('请等默认 QQ 的回合和旧补发队列清空后再切换')
+      }
+      const gw = ensureGateway()
+      if (!gw) throw new Error('多平台网关初始化失败')
+      if (expectedRevision !== qqOwnershipRevision) throw Object.assign(new Error('QQ 配置 revision 已失效，请重新检查'), { code: 'REVISION_MISMATCH' })
+      if (gw.outbox.status(defaultPlatform).count) throw new Error('请等默认 QQ 的网关补发队列清空后再切换')
+
+      const target = structuredClone(legacyQqEnabled ? { ...cfg.platforms.qq, enabled: false } : platform)
+      for (const k of PLATFORM_SECRET_KEYS) registerSecret(target[k])
+      const rawPreConfig = readRawConfig()
+      const { snapshot } = createMigrationTxn(dataRoot, {
+        txnId,
+        expectedRevision,
+        fromLegacyQqEnabled: legacyQqOwnsConnection(),
+        targetLegacyQqEnabled: legacyQqEnabled,
+        targetPlatform: target,
+        rawPreConfig,
+        targetConfig: {
+          ...cfg,
+          legacyQqEnabled,
+          platforms: { ...cfg.platforms, [defaultPlatform]: target },
+        },
+      })
+      let transfer = null
+      const bufferStore = makeMigrationBufferStore(txnId, () => {
+        if (transfer) transfer.overflowed = true
+      })
+      writeRecoveryGuard(dataRoot, {
+        phase: 'recovering',
+        txnId,
+        dataEpoch: readDataEpoch(dataRoot).epoch,
+        reason: '默认 QQ 托管权切换事务进行中',
+      })
+
+      transfer = { txnId, revision: expectedRevision, phase: 'locked', inFlight: false, lease: null, bufferStore, snapshot, overflowed: false, tx: null }
+      qqOwnershipTransfer = transfer
+      hub.setDefaultQqTransportPaused(true)
+      rebindLegacyQq()
+
+      const requirePhase = (...phases) => {
+        if (unloaded || qqOwnershipTransfer !== transfer || transfer.revision !== qqOwnershipRevision || !phases.includes(transfer.phase)) {
+          throw new Error('QQ 托管事务状态已失效')
+        }
+      }
+      const resume = async () => {
+        qqOwnershipTransfer = null
+        rebindLegacyQq()
+        hub.setDefaultQqTransportPaused(false)
+        await gw.sync()
+        if (legacyQqActive()) await watchdog()
+      }
+      const txObj = Object.freeze({
+        async prepare({ timeoutMs } = {}) {
+          requirePhase('locked')
+          transfer.inFlight = true
+          transfer.phase = 'preparing'
+          updateMigrationTxn(dataRoot, txnId, { phase: 'preparing' })
+          try {
+            transfer.lease = await gw.acquireLease(defaultPlatform, {
+              config: { ...target, enabled: true },
+              buffer: !legacyQqEnabled ? bufferStore : null,
+            })
+            requirePhase('preparing')
+            if (gw.outbox.status(defaultPlatform).count) throw new Error('默认 QQ 的网关补发队列尚未清空')
+            if (legacyQqEnabled) {
+              await transfer.lease.stop()
+            } else {
+              await onebot.stopAndWait()
+              await transfer.lease.startHeld()
+              await transfer.lease.whenReady({ timeoutMs })
+            }
+            requirePhase('preparing')
+            transfer.phase = 'prepared'
+            updateMigrationTxn(dataRoot, txnId, { phase: 'prepared' })
+          } catch (error) {
+            transfer.phase = 'prepare-failed'
+            try { updateMigrationTxn(dataRoot, txnId, { phase: 'prepare-failed', error: error?.message || String(error) }) } catch {}
+            throw error
+          } finally {
+            transfer.inFlight = false
+          }
+        },
+        commit({ txnId: id, expectedRevision: revision } = {}) {
+          requirePhase('prepared')
+          transfer.inFlight = true
+          try {
+            if (id !== transfer.txnId || revision !== transfer.revision) throw new Error('QQ 托管事务或配置 revision 已失效')
+            assertBufferClean(txnId, bufferStore)
+            if (!legacyQqEnabled && !transfer.lease.isReady()) {
+              const err = new Error('目标 QQ 的登录核对已失效')
+              pauseForRecovery('recovering', txnId, err.message)
+              throw err
+            }
+            updateMigrationTxn(dataRoot, txnId, { phase: 'committing' })
+            // 同一次配置替换写入托管方和默认 QQ 实例，失败时内存仍保留旧配置。
+            try {
+              const before = writeConfig({
+                ...cfg, legacyQqEnabled,
+                platforms: { ...cfg.platforms, [defaultPlatform]: target },
+              })
+              transfer.revision = qqOwnershipRevision
+              transfer.phase = 'committed'
+              updateMigrationTxn(dataRoot, txnId, {
+                phase: 'committed',
+                committed: true,
+                committedRevision: transfer.revision,
+              })
+              publishConfig(before)
+            } catch (error) {
+              if (!qqStartupPaused) pauseForRecovery('recovering', txnId, `迁移配置提交失败：${error?.message || error}`)
+              throw error
+            }
+          } finally {
+            transfer.inFlight = false
+          }
+        },
+        async finish({ timeoutMs } = {}) {
+          requirePhase('committed')
+          transfer.inFlight = true
+          try {
+            assertBufferClean(txnId, bufferStore)
+            transfer.phase = 'finishing'
+            updateMigrationTxn(dataRoot, txnId, { phase: 'finishing' })
+            try {
+              if (!legacyQqEnabled && !transfer.lease.isReady()) await transfer.lease.whenReady({ timeoutMs })
+              requirePhase('finishing')
+              await drainAndReleaseLease(txnId, transfer.lease, bufferStore, { targetLegacyQqEnabled: legacyQqEnabled, timeoutMs })
+              requirePhase('finishing')
+            } catch (error) {
+              transfer.phase = 'committed'
+              try { updateMigrationTxn(dataRoot, txnId, { phase: 'committed', error: error?.message || String(error) }) } catch {}
+              if (bufferStore.isCorrupt()) {
+                await pauseForRecovery('migration-ambiguous', txnId, '迁移缓冲存在损坏条目，需要人工处理')
+              } else if (bufferStore.isOverflowed()) {
+                await pauseForRecovery('buffer-overflow', txnId, '迁移缓冲已满，需要人工处理')
+              } else if (!qqStartupPaused) {
+                await pauseForRecovery('recovering', txnId, error?.message || '迁移排空或交还失败，等待重试')
+              }
+              throw error
+            }
+            bufferStore.close()
+            wrongAccount = ''
+            clearQqRecoveryPause()
+            try {
+              await resume()
+            } catch (error) {
+              try {
+                updateMigrationTxn(dataRoot, txnId, {
+                  phase: 'migration-ambiguous',
+                  error: error?.message || String(error),
+                })
+              } catch {}
+              await pauseForRecovery('migration-ambiguous', txnId, `迁移放行后运行态同步失败：${error?.message || error}`)
+              throw error
+            }
+            // 先持久化终态 active 并完成 resume，再清配置快照、缓冲与恢复门（v7/v8 顺序要求）。
+            updateMigrationTxn(dataRoot, txnId, { phase: 'active' })
+            cleanupMigrationTxn(dataRoot, txnId)
+            clearRecoveryGuard(dataRoot)
+          } finally {
+            transfer.inFlight = false
+          }
+        },
+        async abort() {
+          requirePhase('locked', 'prepare-failed', 'prepared')
+          transfer.inFlight = true
+          transfer.phase = 'aborting'
+          updateMigrationTxn(dataRoot, txnId, { phase: 'aborting' })
+          try {
+            try {
+              if (transfer.lease) {
+                await transfer.lease.stop()
+                bufferStore.markAllPendingUncertain('aborted-uncertain')
+                await transfer.lease.release()
+              } else {
+                bufferStore.markAllPendingUncertain('aborted-uncertain')
+                bufferStore.close()
+              }
+            } catch (error) {
+              transfer.phase = 'prepare-failed'
+              try { updateMigrationTxn(dataRoot, txnId, { phase: 'prepare-failed', error: error?.message || String(error) }) } catch {}
+              throw error
+            }
+            bufferStore.close()
+            try {
+              const curRaw = readRawConfig()
+              const restoredRaw = applyRawQqSnapshot(curRaw, snapshot)
+              cfg = writeRawConfigAtomic(restoredRaw)
+              qqOwnershipRevision++
+            } catch (error) {
+              qqOwnershipTransfer = null
+              try {
+                updateMigrationTxn(dataRoot, txnId, {
+                  phase: 'migration-ambiguous',
+                  error: error?.message || String(error),
+                })
+              } catch {}
+              await pauseForRecovery('migration-ambiguous', txnId, `中止迁移回滚配置失败：${error?.message || error}`)
+              throw error
+            }
+            const entriesAfterAbort = bufferStore.list()
+            const hasOverflow = bufferStore.isOverflowed()
+            const hasCorrupt = bufferStore.isCorrupt()
+            if (entriesAfterAbort.length > 0 || hasOverflow || hasCorrupt) {
+              const guardPhase = hasCorrupt ? 'migration-ambiguous' : hasOverflow ? 'buffer-overflow' : 'aborted-uncertain'
+              const reason = hasCorrupt
+                ? '迁移已中止回滚，但缓冲存在损坏条目，需人工确认后再恢复默认 QQ'
+                : hasOverflow
+                  ? '迁移已中止回滚，但缓冲曾发生溢出，需人工确认未决消息后再恢复默认 QQ'
+                  : '迁移已中止回滚，缓冲中存在未决消息（aborted-uncertain），需人工确认后再恢复默认 QQ'
+              qqOwnershipTransfer = null
+              try {
+                updateMigrationTxn(dataRoot, txnId, {
+                  phase: guardPhase,
+                  rolledBack: true,
+                  uncertainCount: entriesAfterAbort.length,
+                  ...(bufferStore.overflowState() ? { bufferOverflow: bufferStore.overflowState() } : {}),
+                })
+              } catch {}
+              await pauseForRecovery(guardPhase, txnId, reason)
+              return
+            }
+            try {
+              clearQqRecoveryPause()
+              await resume()
+            } catch (error) {
+              qqOwnershipTransfer = null
+              try {
+                updateMigrationTxn(dataRoot, txnId, {
+                  phase: 'migration-ambiguous',
+                  rolledBack: true,
+                  error: error?.message || String(error),
+                })
+              } catch {}
+              await pauseForRecovery('migration-ambiguous', txnId, `中止迁移后恢复运行态失败：${error?.message || error}`)
+              throw error
+            }
+            updateMigrationTxn(dataRoot, txnId, { phase: 'rolled-back' })
+            cleanupMigrationTxn(dataRoot, txnId)
+            clearRecoveryGuard(dataRoot)
+          } finally {
+            transfer.inFlight = false
+          }
+        },
+      })
+      transfer.tx = txObj
+      return txObj
+    },
+  }
   let flushingOutbox = false
   async function flushOutbox () {
-    if (flushingOutbox || onebotState !== 'connected' || !loginOk) return
+    if (flushingOutbox || !legacyQqActive() || onebotState !== 'connected' || !loginOk) return
     flushingOutbox = true
     try {
       const r = await outbox.flush((action, params, opts) => onebot.call(action, params, { ...opts, retries: 0 }),
@@ -457,18 +2940,15 @@ export function apply(ctx) {
   }
   ctx.effect(() => ctx.interval(() => { probeWarmup().catch(() => {}) }, 2000), 'aurabot: 网关预热探测')
 
-  // 可选主动心跳：qqDisconnectNotice.heartbeatSec > 0 时定期用 get_login_info 探活；
-  // 探测超时视为心跳超时，发通知后重连。默认 0，不改动原有连接行为。
-  let lastHeartbeatAt = 0
-  ctx.effect(() => ctx.interval(() => {
-    const ncfg = cfg.qqDisconnectNotice || {}
-    const sec = Number(ncfg.heartbeatSec) || 0
-    if (sec <= 0 || onebotState !== 'connected') return
-    const at = Date.now()
-    if (at - lastHeartbeatAt < sec * 1000) return
-    lastHeartbeatAt = at
-    void onebot.call('get_login_info', {}, { timeoutMs: 5000, retries: 0 }).catch((error) => {
-      logger.child('disconnect-notice').warn('心跳探测失败，按心跳超时处理：', error.message)
+  const disconnectHeartbeat = createDisconnectHeartbeat({
+    state: () => ({
+      enabled: isDisconnectNoticeEnabled(cfg.qqDisconnectNotice) && legacyQqActive() && onebotState === 'connected',
+      intervalMs: (Number(cfg.qqDisconnectNotice?.heartbeatSec) || 0) * 1000,
+      generation: loginGeneration,
+    }),
+    capture: () => onebot.captureTransport(),
+    onFailure: () => {
+      logger.child('disconnect-notice').warn('QQ WebSocket 心跳探测失败，准备重连')
       const ep = endpoint()
       void disconnectNotifier.notify({
         state: 'disconnected',
@@ -479,9 +2959,10 @@ export function apply(ctx) {
         gateway: cfg.gateway,
       }).catch(() => {})
       onebot.restart()
-    })
-  }, 1000), 'aurabot: QQ 断开通知心跳探测')
-  const groupRoles = createGroupRoles({ onebot, getConfig, log: logger.child('chat') })
+    },
+  })
+  ctx.effect(() => ctx.interval(() => { void disconnectHeartbeat() }, 1000), 'aurabot: QQ 断开通知心跳探测')
+  const groupRoles = createGroupRoles({ onebot, getGateway: () => platformGateway, getConfig, dataDir, log: logger.child('chat') })
   const local = createLocal({ getConfig, log: logger })
   const mutes = createMutes()
 
@@ -513,6 +2994,7 @@ export function apply(ctx) {
   const use = (id) => mods?.use(id) || null
   const stickers = {
     match: (q) => use('stickers')?.match?.(q) ?? null,
+    partFor: (it) => use('stickers')?.partFor?.(it) ?? null,
     segmentFor: (it) => use('stickers')?.segmentFor?.(it) ?? null,
     markUsed: (md5) => use('stickers')?.markUsed?.(md5),
     pickForReply: (t) => use('stickers')?.pickForReply?.(t) ?? null,
@@ -532,8 +3014,32 @@ export function apply(ctx) {
     dsh: ctx,
     getConfig,
     log: logger.child('chat'),
-    onebot,
-    outbox,
+    onebot: legacyOnebot(),
+    outbox: legacyQqAvailable() ? outbox : null,
+    // ── G3：把网关交给中枢。出站改走 gateway.send；中枢原有直连路径在 gateway 为空时保留。
+    // 惰性：只有配置里真开了平台才把它给 hub（见 ensureGateway），QQ 单平台时行为与改动前完全一致。
+    gateway: platformGateway,
+    identity,
+    isDefaultQqTransportPaused: () => Boolean(qqOwnershipTransfer || isQqRecoveryPaused()),
+    resolveSharedPrimary: () => fixedSharedPrimary({
+      cfg: getConfig(), identity, instances: knownPlatformInstances(),
+      instancesForAccount: (platform, account) => platformGateway?.routing?.instancesForAccount?.(platform, account),
+    }),
+    handover: createHandover({ dsh: ctx, getConfig, identity, log: logger.child('handover') }),
+    platformLabel,
+    resolveOwnerRoute,
+    routeOwner,
+    onOwnerAccountLinked: ({ prevOwner, prevAccounts, platform, instance, account }) => {
+      const preferredInstanceByKey = platform && account && instance
+        ? new Map([[`${platform}\0${String(account)}`, instance]])
+        : null
+      syncOwnerFallbackOnAccountChange({
+        prevOwner,
+        prevAccounts,
+        allowAutoAppend: true,
+        preferredInstanceByKey,
+      })
+    },
     stickers,
     tts,
     // ACP 标记的模型兜底（chat.acpSanitize.modelFallback，默认关）要用它问一次宿主模型。
@@ -542,22 +3048,39 @@ export function apply(ctx) {
     buildTools: (where) => mods.buildTools(where),
     // 模块声明的能力（module.json capabilities）：子智能体委派这类要本机权限的能力靠它把关（一审 #177）
     capabilitiesOf: (id) => (typeof mods.capabilitiesOf === 'function' ? mods.capabilitiesOf(id) : []),
-    contextProviders: [(args) => mods.contextFor(args)],
+    contextProviders: [
+      (args) => mods.contextFor(args),
+      ({ chat }) => {
+        if (!chat || chat.kind === 'system' || !mods) return ''
+        const active = mods.activePlatforms?.() || []
+        const addr = parseChatId(normalizeChatId(chat.chatId) || String(chat.chatId || ''))
+        const plat = chat.platform || addr?.platform || ''
+        if (plat !== defaultPlatform) return ''
+        const isDefInst = !addr?.instance || addr.instance === defaultPlatform
+        const poke = isDefInst && platformGateway?.caps?.(chat.chatId)?.poke !== false
+        if (active.length <= 1 && active.includes(defaultPlatform)) {
+          return !globalQqPokeAllowed() && poke ? QQ_POKE_RULE : ''
+        }
+        return qqSessionRulesText(getConfig(), { off: mods.builtinOff(), poke })
+      },
+    ],
     onActivity: (a) => mods.emit('activity', a),
     // 群聊话题和她的记忆有多相关（插话判断用）
     memoryScore: (text) => use('memory')?.topicScore?.(text) ?? 0,
     dislikes: (qq) => use('memory')?.dislikes?.(qq) ?? false,
     onMemoryCommand: (msg, text) => use('memory')?.handleCommand?.(msg, text),
-    // QQ 里的主人命令（模块加的命令优先）
+    // 主人命令（模块加的命令优先；按当前对话平台和 L2 能力过滤）
     onCommand: async (msg, markSensitive, ownerStillCurrent) => {
-      const commands = mods.commands()
-      const cmd = parseCommand(msg.text, commands)
+      const commands = mods.commands({ platform: msg.platform, chatId: msg.chatId })
+      const msgPlat = msg.platform || parseChatId(msg.chatId)?.platform || 'qq'
+      const hidden = msgPlat !== 'qq' ? new Set(['diary']) : null
+      const cmd = parseCommand(msg.text, commands, { hidden })
       if (!cmd) return null
       if (!ownerStillCurrent()) {
         const key = delegatedCommandKey(cmd)
         if (!canUseDelegatedCommand(getConfig(), msg, key)) return '这条命令没有执行，你当前没有使用权限。'
         if (key === 'help') {
-          const list = commandList(commands).filter((item) => canUseDelegatedCommand(getConfig(), msg, delegatedCommandKey(parseCommand('/' + item.name, commands))))
+          const list = commandList(commands, { hidden }).filter((item) => canUseDelegatedCommand(getConfig(), msg, delegatedCommandKey(parseCommand('/' + item.name, commands, { hidden }))))
           return '你可以使用的命令：\n' + list.map((item) => {
             const desc = item.name === 'model' ? '查看或切换当前私聊模型' : item.desc
             return `/${item.name}  ${desc}`
@@ -570,7 +3093,7 @@ export function apply(ctx) {
         return String((await cmd.ext.run(cmd.arg, msg)) ?? '')
       }
       if (['permissions', 'groupsettings'].includes(cmd.name) && !markSensitive(cmd.name)) return ''
-      return runCommand(cmd, msg, { getConfig, setConfig, mutes, hub, onebot, ownerStillCurrent, log: logger, mood: use('mood'), memory: use('memory'), qzone: use('diary'), song: use('song'), listModels, reasoningFor: (provider, model) => modelReasoning(ctx, provider, model, { refresh: true }), defaultModel: () => defaultModel(ctx, { model: {} }), extraCommands: mods.commands() })
+      return runCommand(cmd, msg, { getConfig, setConfig, mutes, hub, identity, onebot, listJoinedGroups: () => onebot.call('get_group_list', {}, { timeoutMs: 10000, retries: 0 }), ownerStillCurrent, log: logger, mood: use('mood'), memory: use('memory'), qzone: use('diary'), song: use('song'), listModels, reasoningFor: (provider, model) => modelReasoning(ctx, provider, model, { refresh: true }), defaultModel: () => defaultModel(ctx, { model: {} }), extraCommands: commands, hidden })
     },
     isMuted: (chatId) => mutes.muted(chatId),
     moodEffects: () => use('mood')?.effects?.() ?? null,
@@ -596,11 +3119,75 @@ export function apply(ctx) {
       delivery: personaMemoryRuntime.confirmDelivery,
     },
   })
+  if (isQqRecoveryPaused()) hub.setDefaultQqTransportPaused(true)
+
+  // 启动时修正旧版本留下的重复平台前缀（QQ · QQ · …），失败不影响主流程。
+  Promise.resolve().then(() => hub.migrateLegacyTitles()).catch((error) => logger.child('chat').debug?.('迁移会话标题失败：', error?.message || error))
+
+  // 网关建好之后再接线（惰性创建，见上面 ensureGateway 的说明）
+  gatewayReady = (gw) => {
+    hub?.setGateway?.(gw)
+    const offMsg = gw.onMessage((m) => {
+      if (qqOwnershipTransfer && m?.instance === defaultPlatform) return
+      if (m && m.kind === 'private' && m.sender?.account) {
+        const key = `${m.platform}:${m.sender.account}`
+        platformCandidates.set(key, { instance: m.instance || m.platform, platform: m.platform, account: m.sender.account, name: m.sender.name || '', at: Number(m.at) || Date.now() })
+        if (platformCandidates.size > 50) platformCandidates.delete(platformCandidates.keys().next().value)
+        if (dangerGuard?.handleReply(m.chatId, m.sender?.account, m.text)) return
+        if (approvalRelay?.handleReply(m.chatId, m.sender?.account, m.text)) return
+      }
+      hub?.onGatewayMessage(m).catch((error) => logger.child('gateway').error('处理平台消息出错：', error?.message || error))
+    })
+    const offFlushed = gw.onFlushed((message, result) => {
+      try { hub?.onGatewayFlushed?.(message, result) } catch (error) { logger.child('gateway').debug?.('补发留痕出错：', error?.message || error) }
+    })
+    const offEvent = gw.onEvent?.((ev) => {
+      if (!ev) return
+      if (qqOwnershipTransfer && ev.instance === defaultPlatform) return
+      if (ev.type === 'self-sent') {
+        hub?.onGatewaySelfSent?.(ev)
+      } else if (ev.type === 'recall' && ev.messageId) {
+        hub?.onGatewayRecall?.(ev.chatId || '', ev.messageId)
+      } else if (ev.type === 'native' && ev.name === 'im.message.recalled_v1') {
+        const mid = ev.raw?.event?.message_id
+        if (mid) hub?.onGatewayRecall?.('', mid)
+      }
+    })
+    const offState = gw.onState?.(() => {
+      const curOwner = identity.owner() || ''
+      const curAccs = curOwner ? (identity.accountsOf(curOwner) || []) : []
+      syncOwnerFallbackOnAccountChange({ prevOwner: curOwner, prevAccounts: curAccs, allowAutoAppend: false, source: '网关状态校验' })
+    })
+    let capsRemountTimer = null
+    const offCapsChanged = gw.onCapsChanged?.(() => {
+      if (capsRemountTimer) clearTimeout(capsRemountTimer)
+      capsRemountTimer = setTimeout(() => {
+        capsRemountTimer = null
+        try { hub?.remountAll?.('平台能力变化') } catch (error) { logger.child('gateway').warn('能力变化重挂工具失败：', error?.message || error) }
+      }, 100)
+      capsRemountTimer.unref?.()
+    })
+    gw.sync().catch((error) => logger.child('gateway').warn('网关首次同步失败：', error?.message || error))
+    return () => {
+      if (capsRemountTimer) { clearTimeout(capsRemountTimer); capsRemountTimer = null }
+      offCapsChanged?.(); offEvent?.(); offMsg?.(); offFlushed?.(); offState?.()
+    }
+  }
+  let gatewayOff = null
+  if (platformGateway) gatewayOff = gatewayReady(platformGateway)
+  ctx.effect(() => () => {
+    try { gatewayOff?.() } catch {}
+    // 关掉全部实例（平台端的重连/长轮询定时器必须收掉，否则宿主 dispose 后进程不退出）
+    Promise.resolve(platformGateway?.stopAll?.()).catch((error) => logger.child('gateway').debug?.('停实例出错：', error?.message || error))
+  }, 'aurabot: 网关接线')
 
   // ---------- 面板接口的小工具 ----------
-  const send = (res, code, body, type = 'application/json; charset=utf-8', req = null) => {
+  const responseWritable = (res) => !res.destroyed && !res.writableEnded && res.writable !== false
+  const send = (res, code, body, type = 'application/json; charset=utf-8', req = null, timing = null) => {
+    if (!responseWritable(res)) return
     try {
       const { payload, encoding } = encodeResponse(body, type, req?.headers?.['accept-encoding'] || '')
+      if (timing) res.setHeader?.('server-timing', `${timing.name};dur=${(performance.now() - timing.startedAt).toFixed(2)}`)
       res.statusCode = code
       res.setHeader?.('content-type', type)
       res.setHeader?.('cache-control', 'no-store')
@@ -631,14 +3218,47 @@ export function apply(ctx) {
   const query = (req) => {
     try { return Object.fromEntries(new URL(req.url, 'http://x').searchParams) } catch (error) { return {} }
   }
+  const panelTimingEntries = []
+  let panelTimingWindow = 0
+  let panelTimingStarts = 0
+  // Only record opted-in requests that passed the existing access gates. Keep diagnostics off disk.
+  const recordPanelTiming = (path, res, { traceId, at, startedAt }) => {
+    if (startedAt - panelTimingWindow >= 1000) {
+      panelTimingWindow = startedAt
+      panelTimingStarts = 0
+    }
+    if (panelTimingStarts >= 64) return
+    panelTimingStarts++
+    const add = (entry) => {
+      panelTimingEntries.push({ traceId, path, ...entry })
+      if (panelTimingEntries.length > 240) panelTimingEntries.shift()
+    }
+    add({ event: 'enter', at, elapsedMs: 0 })
+    const complete = (event) => ({
+      event, at: Date.now(), elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+    })
+    if (!responseWritable(res)) { add(complete('close')); return }
+    if (!res.headersSent) res.setHeader?.('X-Aurabot-Trace-Id', traceId)
+    const finish = () => {
+      res.removeListener?.('close', close)
+      add({ ...complete('finish'), status: res.statusCode })
+    }
+    const close = () => {
+      res.removeListener?.('finish', finish)
+      add(complete('close'))
+    }
+    res.once?.('finish', finish)
+    res.once?.('close', close)
+  }
   // 核心自己的接口登记成精确路径；模块的接口都走一个前缀路由，请求进来再查表
   // （模块随时开关、重新加载；关着的模块的接口回「模块没开」，面板不会白屏）
-  const answer = async (req, res, fn) => {
+  const answer = async (req, res, fn, serverTiming) => {
+    const timing = serverTiming ? { name: serverTiming, startedAt: performance.now() } : null
     try {
       const r = await fn()
-      if (r !== undefined) send(res, 200, r, 'application/json; charset=utf-8', req)
+      if (r !== undefined) send(res, 200, r, 'application/json; charset=utf-8', req, timing)
     } catch (error) {
-      send(res, 200, { ok: false, message: redact(String(error && error.message ? error.message : error)) }, 'application/json; charset=utf-8', req)
+      send(res, 200, { ok: false, message: redact(String(error && error.message ? error.message : error)) }, 'application/json; charset=utf-8', req, timing)
     }
   }
   // ---------- 面板级访问闸（安全基线，2026-11-02） ----------
@@ -788,12 +3408,20 @@ export function apply(ctx) {
   const route = (path, handler, opts = {}) => ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: PREFIX + path,
-    handler: (req, res) => answer(req, res, () => {
-      if (panelBlocked(req, res)) return undefined
-      if (!opts.skipHostCheck && adminHostBlocked(req, res)) return undefined // DNS rebinding 防护（含 GET）
-      if (csrfBlocked(req, res)) return undefined
-      return handler(req, res)
-    }),
+    handler: (req, res) => {
+      let trace
+      if (opts.panelTiming && req.method === 'GET' && req.url?.includes('trace=')) {
+        const traceId = query(req).trace
+        if (/^[a-z0-9]{12,32}$/.test(traceId || '')) trace = { traceId, at: Date.now(), startedAt: performance.now() }
+      }
+      return answer(req, res, () => {
+        if (panelBlocked(req, res)) return undefined
+        if (!opts.skipHostCheck && adminHostBlocked(req, res)) return undefined // DNS rebinding 防护（含 GET）
+        if (csrfBlocked(req, res)) return undefined
+        if (trace) recordPanelTiming(path, res, trace)
+        return handler(req, res)
+      }, opts.serverTiming)
+    },
   }), `aurabot: 路由 ${path}`)
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -816,6 +3444,8 @@ export function apply(ctx) {
   // 后交给当前活跃策略源做原子预算预占。档位默认 pass（旧行为直发），未启用时完全惰性。
   outbound = createOutboundPolicy({
     getConfig,
+    identity,
+    owner: () => identity.owner() || '',
     // 账本落盘到模块数据目录（源码目录禁写任何数据，见 AGENTS.md §4）
     dataDir: join(dataDir('modules-data'), 'outbound-policy'),
     log: (msg) => logger.child('出站策略').info(msg),
@@ -849,7 +3479,7 @@ export function apply(ctx) {
           if (verdict && verdict.ok && verdict.send === false) return false // 引擎决断：这条不说
           if (verdict && verdict.ok && verdict.text) finalText = verdict.text
         }
-        const r = await hub.deliver(String(to), finalText, { userText: '【系统提醒，不是主人说的话】（代发·经目的引擎决断）' })
+        const r = await hub.deliver(String(to), finalText, { userText: '【系统提醒，不是主人说的话】（代发·经目的引擎决断）', proactive: true, origin: 'speak-up' })
         // deliver 契约：一条都没发出去时返回 {failed>0} 或 undefined——都按「没发出」算
         return Boolean(r && (r.failed ?? 0) === 0)
       } finally {
@@ -862,7 +3492,47 @@ export function apply(ctx) {
 
   // ---------- 模块 ----------
   const core = {
-    hub, onebot, snowluma, local, groupRoles, mutes, logger, bridge: null,
+    hub, snowluma, local, groupRoles, mutes, logger, bridge: null, identity, resolveOwnerRoute, routeOwner,
+    get onebot() { return legacyOnebot() },
+    get legacyQqEnabled() {
+      if (!legacyQqOwnsConnection()) return false
+      // platforms.qq.enabled 可能是回滚时写回的 false；只要有实际旧版端点/连接，
+      // 或用户明确启用了 qq 平台，模块仍应把 QQ 视为已启用。
+      const ep = endpoint()
+      return cfg.platforms?.[defaultPlatform]?.enabled === true
+        || Boolean(ep.wsUrl || ep.httpUrl)
+        || onebotState === 'connected'
+    },
+    get defaultQqTransportPaused() { return Boolean(qqOwnershipTransfer || isQqRecoveryPaused()) },
+    proactHealth: () => lastBlockedRoute,
+    get gateway() { return platformGateway },
+    stickerSync: (() => {
+      const ACTIONS = new Set(['fetch_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_custom_face'])
+      const qqGwInsts = () => (platformGateway?.instances?.() || [])
+        .filter((st) => st?.enabled && st.platform === defaultPlatform && !(st.instance === defaultPlatform && legacyQqActive()))
+      const readyGwInst = () => qqGwInsts()
+        .find((st) => st.caps !== null && platformGateway.features?.(st.instance)?.['sticker.sync.native'])
+      return {
+        ready() {
+          const hit = readyGwInst()
+          if (hit) return true
+          if (qqGwInsts().some((st) => st.caps !== null)) return false
+          return Boolean(legacyQqActive() && onebotState === 'connected')
+        },
+        call(action, params, opts) {
+          if (!ACTIONS.has(action)) throw new Error(`不支持的表情同步动作：${action}`)
+          const hit = readyGwInst()
+          if (hit) return platformGateway.native(hit.instance, action, params, opts)
+          if (qqGwInsts().some((st) => st.caps !== null)) {
+            throw Object.assign(new Error('当前 QQ 网关未启用收藏表情同步（sticker.sync.native=false）'), { code: 'FEATURE_UNAVAILABLE' })
+          }
+          if (!legacyQqActive() || onebotState !== 'connected') {
+            throw Object.assign(new Error('QQ 网关未连接'), { code: 'FEATURE_UNAVAILABLE' })
+          }
+          return onebot.call(action, params, opts)
+        },
+      }
+    })(),
     root: ROOT,
     // 模块经 api.proactive 访问出站治理面（modules.js 里读它）
     outbound,
@@ -871,7 +3541,6 @@ export function apply(ctx) {
     defaultModel: () => defaultModel(ctx, { model: {} }),
     http: { body: readBody, raw: readRaw, query, send },
     media: createMediaAccess({ root: ROOT, use, config: getConfig }),
-    identity: { owner: () => String(cfg.ownerQQ || '') },
     personas: {
       list: listPersonas, read: readPersona, current: () => currentPersonaText(cfg.persona.current),
       look: (sessionId) => {
@@ -886,11 +3555,23 @@ export function apply(ctx) {
   const replyStatus = createReplyStatus({ chatOfSession: id => hub.chatOfSession(id), log })
   mods.listen('reply/status', value => replyStatus.report(value))
   ctx.effect(() => () => replyStatus.dispose(), 'aurabot: 回复稿件标识')
-  route('/reply-status', async req => {
+  route('/reply-status', async (req, res) => {
+    if (!responseWritable(res)) return
     const q = query(req)
-    return { ok: true, status: await replyStatus.read(q.sessionId, q.startSeq, q.endSeq) }
+    const controller = new AbortController()
+    const disconnect = () => controller.abort()
+    res.once?.('close', disconnect)
+    try {
+      const options = { signal: controller.signal }
+      if (q.startSeq == null && q.endSeq == null) {
+        return { ok: true, statuses: await replyStatus.readSession(q.sessionId, options) }
+      }
+      return { ok: true, status: await replyStatus.read(q.sessionId, q.startSeq, q.endSeq, options) }
+    } finally {
+      res.removeListener?.('close', disconnect)
+    }
   })
-  bridge = createBridge({ ctx, getConfig, setConfig, hub, mods, log: logger.child('bridge'), version: VERSION, apiVersion: API_VERSION, overview: () => overview() })
+  bridge = createBridge({ ctx, getConfig, setConfig, hub, mods, identity, resolveOwnerRoute, routeOwner, log: logger.child('bridge'), version: VERSION, apiVersion: API_VERSION, overview: () => overview() })
   core.bridge = bridge
   core.modules = mods
 
@@ -904,9 +3585,26 @@ export function apply(ctx) {
     debug: Boolean(cfg.debug),
     safeMode: Boolean(cfg.safeMode),
   })
+  let panelSnowlumaReadAt = -Infinity
+  const hasPanelSnowluma = () => cfg.gateway === 'snowluma' && legacyQqOwnsConnection()
+  const panelSnowluma = () => {
+    if (!hasPanelSnowluma()) return null
+    panelSnowlumaReadAt = Date.now()
+    return snowluma.statusSnapshot()
+  }
   // 连接快照：QQ 直连只用事件状态（onebotState）+ 已核验登录快照（checkLogin 顺带缓存），
   // 原因码只给可公开的机器值（reason），不给内部细节。
   const connectionsView = () => {
+    const managed = (platformGateway?.instances() || [])
+      .filter((instance) => instance.instance !== 'qq' || !legacyQqOwnsConnection())
+      .map((instance) => ({
+        platform: instance.platform,
+        instanceId: instance.instance,
+        enabled: instance.enabled !== false,
+        stage: instance.enabled === false ? 'disabled' : instance.state,
+        verified: instance.state === 'connected' && Boolean(instance.self?.account),
+      }))
+    if (!legacyQqOwnsConnection()) return managed
     const connected = onebotState === 'connected'
     const verified = connected && loginOk
     let stage = 'connecting'
@@ -926,7 +3624,7 @@ export function apply(ctx) {
       reason, // ok | wrong_account | verifying_login | gateway_warming | gateway_connecting | gateway_disconnected | gateway_unconfigured | disabled_in_config
       login: verified ? { uin: loginSnapshot.uin, nickname: loginSnapshot.nickname } : null,
       warmupSeconds: gatewayWarmSince ? Math.max(0, Math.round((Date.now() - gatewayWarmSince) / 1000)) : 0,
-    }]
+    }, ...managed]
   }
   // 导航摘要：mods 尚未装配时给空表（bootstrap 用 modulesReady=false 提示面板先占位）。
   const navSummary = () => (mods ? mods.summarizeModules() : { navigationRevision: 0, modules: [] })
@@ -939,20 +3637,33 @@ export function apply(ctx) {
   }
   route('/panel/bootstrap', async (req, res) => {
     if (bootstrapping(res)) return
+    if (!responseWritable(res)) return
     const nav = navSummary()
+    const includeConfig = query(req).config === '1'
+    const setupDone = Boolean(cfg.setupDone)
+    let overviewStats
+    if (includeConfig && setupDone) {
+      const { received, sent, voice, stickers } = hub.stats()
+      const counts = { received, sent, voice, stickers }
+      if (Object.values(counts).every(count => Number.isFinite(count) && count >= 0)) overviewStats = counts
+    }
     return {
       ok: true,
       bootId,
       configRevision: configRevision(),
       version: VERSION,
-      setupDone: Boolean(cfg.setupDone),
+      setupDone,
       controls: controlsView(),
       connections: connectionsView(),
+      snowluma: panelSnowluma(),
       modulesReady: modsReady,
       navigationRevision: nav.navigationRevision,
       modules: nav.modules,
+      overviewSummary: true,
+      ...(includeConfig ? { config: publicConfig(cfg) } : {}),
+      ...(overviewStats ? { overviewStats } : {}),
     }
-  })
+  }, { serverTiming: 'aurabot-bootstrap', panelTiming: true })
   route('/panel/pulse', async (req, res) => {
     if (bootstrapping(res)) return
     return {
@@ -963,13 +3674,16 @@ export function apply(ctx) {
       setupDone: Boolean(cfg.setupDone),
       controls: controlsView(),
       connections: connectionsView(),
+      snowluma: panelSnowluma(),
     }
   })
   route('/panel/config', async (req, res) => {
     if (bootstrapping(res)) return
-    // 面板草稿唯一的初始化/刷新来源：现有 publicConfig 的脱敏结果（密码/token 不回传原文）。
+    if (!responseWritable(res)) return
+    // 与 bootstrap 合并读取使用同一脱敏口径（密码/token 不回传原文）。
     return { ok: true, bootId, configRevision: configRevision(), config: publicConfig(cfg) }
-  })
+  }, { panelTiming: true })
+  route('/panel/timing', async () => ({ ok: true, entries: panelTimingEntries.slice() }))
   // 配置已加载、上述路由已注册：之后轻量读接口直接回 200（503 只覆盖装配早期）。
   panelCoreReady = true
 
@@ -1013,15 +3727,18 @@ export function apply(ctx) {
     const cfg = getConfig()
     const dir = join(dataDir('modules-data'), 'outbound-policy')
     const say = (msg) => logger.child('出站策略').info(msg)
-    const budget = createSharedBudget({ ownerQQ: cfg.ownerQQ, dataDir: dir, log: say })
+    const ownerPerson = identity.owner() || ''
+    const ownerChats = () => ownerPrivateChatIds(identity)
+    const budget = createSharedBudget({ owner: ownerPerson, dataDir: dir, log: say })
     try {
-      // 目的引擎（P1/Q1 拍板默认开）：模块在跑且配置未显式关才注册。键缺省=开、显式 false 不注册；
-      // 引擎未 ready 时不注册，服务自己会处理 managed=false 与 deny 语义（设计稿故障语义：不得静默 pass）。
+      // 目的引擎（P1/Q1 拍板默认开）：模块在跑且配置未显式关才注册。
+      // 开关判定与 purposeConfig 同口径：(ext.purpose.enabled ?? speakUp.enabled ?? true) !== false；
+      // 引擎未 ready 或开关关闭时不注册，服务自己会处理 managed=false 与 deny 语义（设计稿故障语义：不得静默 pass）。
       const pu = use('purpose')
-      if (cfg.ext?.purpose?.enabled !== false && pu) {
+      if ((cfg.ext?.purpose?.enabled ?? cfg.speakUp?.enabled ?? true) !== false && pu) {
         const policy = createPurposePolicy({
           getConfig, engine: pu, state: () => pu.state?.() || null,
-          dataDir: dir, log: say, budget,
+          dataDir: dir, log: say, identity, owner: ownerPerson, ownerChat: ownerChats, defaultPlatform, budget,
         })
         outbound.registerPolicySource(policy)
         enginePolicies.set('purpose', policy) // 给 deliver(…, { enginePolicy: 'purpose' }) 用
@@ -1034,12 +3751,12 @@ export function apply(ctx) {
         use('purpose')?.setEnginePolicySource?.(null) // 策略源撤了，凭据一并撤
       }
       // 主动搭话策略源（P3 收拢）：不再注册 speakup 源——主动搭话已并入目的引擎（P1），
-      // 出站治理只认 purpose。createSpeakupPolicy 代码暂留（P5 清理批次处置）；
+      // 出站治理只注册 purpose。
       // 存量账本 speakup-policy.json 保留原文不合并（两套口径不同，见方案 §6）。
       outbound.unregisterPolicySource('speakup')
       enginePolicies.delete('speakup')
       // 主人换号：旧 pending 一律作废（设计稿「接收人固定」）
-      outbound.syncOwnerQQ?.(cfg.ownerQQ)
+      outbound.syncOwner?.(ownerPerson)
       // 面板存过的 activePolicy 要在重启后重新生效（否则配置写了却只有服务实例的默认值在跑）；
       // P3 存量归一化：老配置里存的 'speakup' 生效为 'purpose'（服务侧 setActivePolicy 也兜一层）
       const rawActive = (cfg.ext?.outboundPolicy && cfg.ext.outboundPolicy.activePolicy) || 'auto'
@@ -1062,13 +3779,16 @@ export function apply(ctx) {
     // 判断不出来（hub.isOwnedSession 缺失 / 抛错）时 safeOwnedSession 返回 true，走原 deny 逻辑；
     // 只有明确 false（宿主自己的 GUI/CLI 会话）才放行给 DSH 自己的权限系统，别在异常时 fail-open。
     isOwnedSession: safeOwnedSession(typeof hub?.isOwnedSession === 'function' ? (sessionId) => hub.isOwnedSession(sessionId) : null),
-    ownerQQ: () => cfg.ownerQQ,
+    identity,
+    resolveNoticeOwnerChat: () => resolveOwnerRoute({ purpose: 'notice' }),
   })
   core.dangerGuard = dangerGuard
   approvalRelay = createApprovalRelay({
     getConfig,
     deliver: (chatId, text) => hub.sendText(chatId, text),
     chatOfSession: (id) => hub.chatOfSession(id),
+    identity,
+    resolveNoticeOwnerChat: () => resolveOwnerRoute({ purpose: 'notice' }),
     // 等主人回复「确认」多久：可配置（config.approvalTimeoutSec，秒），默认 5 分钟
     timeoutMs: (Number(getConfig().approvalTimeoutSec) || 300) * 1000,
     log,
@@ -1136,9 +3856,63 @@ export function apply(ctx) {
   }
   mods.listen('module/start', (id) => { if (id === 'pet') injectPetPort() })
 
-  let unloaded = false
+  async function resumeCommittedRecovery(item) {
+    const j = item.journal
+    const txnId = j.txnId
+    const targetLegacy = Boolean(j.targetLegacyQqEnabled)
+    const timeoutMs = Math.max(500, Number(opts?.migrationTimeoutMs) || 6000)
+    const bufferStore = makeMigrationBufferStore(txnId)
+    let lease = null
+    try {
+      assertBufferClean(txnId, bufferStore)
+      const gw = ensureGateway()
+      if (!targetLegacy) {
+        if (!gw) throw new Error('恢复已提交迁移失败：多平台网关未就绪')
+        const targetCfg = cfg.platforms?.[defaultPlatform]
+        if (!targetCfg || targetCfg.enabled !== true) {
+          throw new Error('恢复已提交迁移失败：目标网关 QQ 配置缺失或未启用')
+        }
+        lease = await gw.acquireLease(defaultPlatform, {
+          config: { ...targetCfg, enabled: true },
+          buffer: bufferStore,
+        })
+        await lease.startHeld()
+        await lease.whenReady({ timeoutMs })
+        await drainAndReleaseLease(txnId, lease, bufferStore, { targetLegacyQqEnabled: false, timeoutMs })
+        clearQqRecoveryPause()
+      } else {
+        clearQqRecoveryPause()
+        if (gw) await gw.sync()
+      }
+      bufferStore.close()
+      wrongAccount = ''
+      rebindLegacyQq()
+      hub.setDefaultQqTransportPaused(false)
+      if (gw) await gw.sync()
+      if (legacyQqActive()) await watchdog()
+      updateMigrationTxn(dataRoot, txnId, { phase: 'active' })
+      cleanupMigrationTxn(dataRoot, txnId)
+      clearRecoveryGuard(dataRoot)
+      pendingCommittedRecovery = null
+      log.info(`启动恢复：已完成已提交迁移事务 ${txnId} 的验号与交还`)
+    } catch (error) {
+      await stopAndReleaseLease(lease, bufferStore)
+      const guardPhase = !bufferStore.isCorrupt() && bufferStore.isOverflowed() ? 'buffer-overflow' : 'migration-ambiguous'
+      const reason = guardPhase === 'buffer-overflow'
+        ? '迁移缓冲已满，需要人工处理'
+        : `已提交迁移事务重启恢复失败：${error?.message || error}`
+      await pauseForRecovery(guardPhase, txnId, reason)
+      log.warn(`已提交迁移事务 ${txnId} 重启恢复失败，已保持默认 QQ 暂停：`, error?.message || error)
+    }
+  }
+
   const community = createCommunity({ mods, getConfig, setConfig, log, version: VERSION, alive: () => !unloaded })
   const booted = mods.boot()
+  const ready = booted.then(async () => {
+    if (!unloaded && pendingCommittedRecovery) {
+      await resumeCommittedRecovery(pendingCommittedRecovery)
+    }
+  })
   booted.then(() => { modsReady = true /* 模块目录就绪：bootstrap 的 modulesReady 转 true */ }).catch(() => {})
   booted.then(() => injectPetPort()).catch(() => {})
   booted.then(() => { if (getConfig().debug) hub.ensureDebugSession().catch((error) => log.warn('建调试会话失败：', error.message)) }).catch(() => {})
@@ -1200,8 +3974,17 @@ export function apply(ctx) {
       const prompt = `（这是一条提示信息，通知你的主人：他电脑上有活卡住了，需要他去 DSH 界面处理。现在是 ${clock(Date.now())}。\n下面每一条都是一次单独的审批或选择请求，编号或时间不重复就是不同的事。\n${lines.join('\n')}\n用你自己的性格和语气随口跟他提一句，就当聊天里顺口提一嘴；别念条目、别像发通知。）`
       // 把真正推给会话的内容也记下来：排查「模型为什么说没带编号」时，先看它到底收到了什么
       log.info(`推送提示：${prompt.replace(/\n/g, ' | ').slice(0, 600)}`)
+      const ownerId = identity.owner()
+      const route = resolveOwnerRoute({ purpose: 'notice' })
+      const cid = route.blocked ? '' : route.chatId
+      if (!ownerId || !cid) {
+        if (route.blocked) log.warn?.(`上报推送已暂停：主账号不可达（${route.reason}）且已关闭通知回退`)
+        return false
+      }
+      const addr = parseChatId(cid)
+      const userId = route.target?.account || (addr?.platform && identity.accountOn(ownerId, addr.platform)) || addr?.id || String(ownerId)
       await hub.pushToSession(
-        { chatId: `private:${now.ownerQQ}`, kind: 'private', userId: now.ownerQQ, nickname: owner },
+        { chatId: cid, platform: addr?.platform, kind: 'private', userId, nickname: owner },
         [{ type: 'text', text: prompt }],
         ''
       )
@@ -1214,6 +3997,8 @@ export function apply(ctx) {
   }
   noticeRelay = createNoticeRelay({
     getConfig,
+    identity,
+    hasOwner: () => Boolean(identity.owner()),
     workspaceOf: workspaceOfSession,
     compose: noticeText,
     // 合并窗口可配置（config.notice.windowSec，秒）：审批/选项请求到齐后等多久再推 QQ
@@ -1291,7 +4076,8 @@ export function apply(ctx) {
       // 桌宠的「干活状态」动画 / 结束提醒：把同一条事件顺手转给 pet 模块（模块没开就是 null，纯旁路）
       // QQ 聊天会话不转：聊天每句都有 turn/start→turn/end，桌宠会每句话弹一次「完工」气泡/动作（#184）
       try {
-        if (!isChatSession(hub, session)) use('pet')?.onSessionEvent?.(session, event)
+        const pet = use('pet')
+        if (pet?.onSessionEvent && !isChatSession(hub, session)) pet.onSessionEvent(session, event)
       } catch (error) { log.debug?.('桌宠状态联动出错：', error.message) }
       // 审批请求顺手通知到主人私聊（只通知，不代答）
       if (event && event.type === 'approval/asked') notifyApproval(session, event)
@@ -1300,27 +4086,48 @@ export function apply(ctx) {
       // 她弹选择（ask_user_question）：从工具调用事件里认，答完再撤
       if (event && (event.type === 'tool/call' || event.type === 'tool/result')) noticeQuestion(session, event)
     })
-    return () => { try { if (typeof off === 'function') off() } catch (error) {} }
+    const offDisposed = ctx.on('session/disposed', session => {
+      try { hub.onSessionDisposed?.(session) } catch (error) { log.debug('会话释放失败：', error.message) }
+    })
+    return () => {
+      try { if (typeof off === 'function') off() } catch (error) {}
+      try { if (typeof offDisposed === 'function') offDisposed() } catch (error) {}
+    }
   }, 'aurabot: 盯会话')
 
   // ---------- 启动 / 看门狗 ----------
   async function watchdog() {
+    if (unloaded) return
+    if (isQqRecoveryPaused()) {
+      scheduleQqPauseRetry(qqRecoveryPausedMessage)
+      return
+    }
+    if (qqOwnershipTransfer) return
+    const inst = cfg.enabled ? snowluma.detect() : null
+    // 轻量路由只读快照。面板活跃时由看门狗续期，即使关闭总开关或自动启动。
+    if (hasPanelSnowluma() && Date.now() - panelSnowlumaReadAt < 60_000) {
+      void snowluma.refreshStatusSnapshot().catch((error) => log.warn('SnowLuma 状态刷新失败：', error.message))
+    }
     if (!cfg.enabled) {
       if (onebot.state !== 'stopped') onebot.stop()
       return
     }
-    const own = cfg.gateway === 'snowluma' // 接别人的 OneBot 时不启动、不注入 SnowLuma
-    const inst = snowluma.detect()
-    if (own && inst.installed && cfg.snowluma.autoStart && !(await snowluma.running())) {
+    const qq = cfg.platforms?.[defaultPlatform]
+    const own = cfg.gateway === 'snowluma' && (legacyQqOwnsConnection()
+      || (qq?.enabled && qq.backend === 'snowluma' && qq.snowlumaManaged !== true))
+    if (own && inst.installed && cfg.snowluma.autoStart && !(await snowluma.running()) && !unloaded && !qqOwnershipTransfer && cfg.enabled) {
       const r = await snowluma.start()
       log.info('SnowLuma：', r.message)
     }
-    // 上次连上的不是机器人号：等主人手动点「接入机器人号」或改设置再连
-    if (wrongAccount) return
-    if (onebot.state === 'stopped') onebot.start()
-    if (own && cfg.snowluma.autoAttach && cfg.snowluma.webuiPassword && onebotState !== 'connected' && (await snowluma.running())) {
+    if (legacyQqActive()) {
+      // 上次连上的不是机器人号：等主人手动点「接入机器人号」或改设置再连。
+      if (wrongAccount) return
+      if (onebot.state === 'stopped') onebot.start()
+    }
+    const qqConnected = legacyQqOwnsConnection() ? onebotState === 'connected' : gatewayQqStatus()?.state === 'connected'
+    if (!unloaded && !qqOwnershipTransfer && cfg.enabled && own && cfg.snowluma.autoAttach && cfg.snowluma.webuiPassword && !qqConnected && (await snowluma.running())) {
       const last = snowluma.lastAttach
-      if (Date.now() - last.at > 60_000) {
+      if (!unloaded && !qqOwnershipTransfer && cfg.enabled && Date.now() - last.at > 60_000) {
         const r = await snowluma.attachBot()
         log.info('接入机器人号：', r.message)
       }
@@ -1333,6 +4140,8 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     unloaded = true
     clearTimeout(firstWatch)
+    clearTimeout(qqPauseRetryTimer)
+    qqPauseInFlight?.controller.abort()
     if (pushTimer) { clearTimeout(pushTimer); pushTimer = null } // 云备份的每日定时也要收尾，别留悬空回调
     dangerGuard?.dispose()
     approvalRelay?.dispose()
@@ -1340,7 +4149,9 @@ export function apply(ctx) {
     closeUsage()
     bridge.dispose()
     mods.dispose()
+    Promise.resolve(platformAuth?.dispose?.()).catch(() => {})
     onebot.stop()
+    qqBindingManager.dispose()
     snowluma.dispose()
   }, 'aurabot: 收尾')
 
@@ -1355,11 +4166,286 @@ export function apply(ctx) {
     return value
   }
 
+  const formatBufferEntryForView = (entry) => {
+    const p = entry?.payload || {}
+    const chatKind = String(p?.chat?.kind || '')
+    const chatId = String(p?.chat?.id || '')
+    const senderAccount = String(p?.sender?.account || '')
+    const source = entry?.kind === 'event'
+      ? `事件 ${String(entry?.instance || defaultPlatform)}`
+      : chatKind === 'group'
+        ? `群 ${chatId || '?'}`
+        : `私聊 ${senderAccount || chatId || '?'}`
+    return {
+      seq: Number(entry?.seq) || 0,
+      kind: entry?.kind === 'event' ? 'event' : 'inbound',
+      status: String(entry?.status || 'pending'),
+      reason: String(entry?.reason || ''),
+      messageId: String(entry?.messageId || p?.messageId || ''),
+      sessionId: String(entry?.sessionId || ''),
+      senderAccount,
+      senderName: String(p?.sender?.name || ''),
+      chatKind,
+      chatId,
+      source,
+      text: extractBufferPayloadText(p),
+      at: Number(entry?.at) || 0,
+    }
+  }
+
+  function formatMigrationPhaseLabel(phase, { invalid = false, corrupt = false } = {}) {
+    const key = String(phase || '').trim()
+    if (key === 'corrupt-guard' || corrupt || invalid) {
+      return key && key !== 'corrupt-guard' && !isKnownGuardPhase(key)
+        ? `恢复门状态损坏（未知阶段：${key}，请执行回滚或查看日志）`
+        : '恢复门状态损坏（请执行回滚或查看日志）'
+    }
+    const labels = {
+      idle: '空闲（idle）',
+      preparing: '预检与旧端排空中（preparing）',
+      prepared: '旧端已排空待提交（prepared）',
+      committed: '配置已提交待切换完成（committed）',
+      finishing: '目标端缓冲回放与切换收尾中（finishing）',
+      recovering: '迁移恢复中（recovering）',
+      'migration-ambiguous': '恢复状态待人工确认（migration-ambiguous）',
+      'buffer-overflow': '迁移缓冲已满（buffer-overflow）',
+      'aborted-uncertain': '迁移已中止·存在未决消息（aborted-uncertain）',
+      'backup-not-started': '待恢复备份与迁移事务冲突（backup-not-started）',
+      'backup-moving': '备份恢复搬移中断（backup-moving）',
+    }
+    return labels[key] || `恢复门状态损坏（未知阶段：${key || '?'}，请执行回滚或查看日志）`
+  }
+
+  function qqMigrationView() {
+    const guard = readRecoveryGuard(dataRoot)
+    const rawGuardTxnId = String(guard?.txnId || '').trim()
+    const txnIdInvalid = Boolean(rawGuardTxnId && !isValidMigrationTxnId(rawGuardTxnId))
+    const phaseInvalid = isGuardPhaseInvalid(guard)
+    const epochCorrupt = isDataEpochCorrupt()
+    const backupJournalObj = readBackupRestoreJournal(dataRoot)
+    const backupJournalCorrupt = Boolean(backupJournalObj?.corrupt)
+    const guardInvalid = Boolean(txnIdInvalid || phaseInvalid || epochCorrupt || backupJournalCorrupt)
+    const safeGuardTxnId = (!txnIdInvalid && rawGuardTxnId) ? rawGuardTxnId : ''
+    const activeTxns = findActiveMigrationTxns(dataRoot)
+    const activeTxn = qqOwnershipTransfer
+      ? readMigrationTxn(dataRoot, qqOwnershipTransfer.txnId)
+      : (activeTxns[0] || null)
+    const candidateTxnId = qqOwnershipTransfer?.txnId || activeTxn?.journal?.txnId || safeGuardTxnId || ''
+    const txnId = candidateTxnId && isValidMigrationTxnId(candidateTxnId) ? candidateTxnId : ''
+    const rawBuf = txnId
+      ? qqOwnership.bufferStatus(txnId)
+      : { txnId: '', overflow: null, corrupt: false, corruptFiles: [], entries: [] }
+    const buf = guardInvalid
+      ? {
+          ...rawBuf,
+          corrupt: true,
+          corruptFiles: [...new Set([
+            ...(rawBuf.corruptFiles || []),
+            ...(txnIdInvalid ? ['guard-invalid'] : []),
+            ...(phaseInvalid ? ['guard-phase-invalid'] : []),
+            ...(epochCorrupt ? ['data-epoch-corrupt'] : []),
+            ...(backupJournalCorrupt ? ['backup-journal-corrupt'] : []),
+          ])],
+        }
+      : rawBuf
+    const rawEntries = Array.isArray(buf.entries) ? buf.entries : []
+    const entries = rawEntries.map(formatBufferEntryForView)
+    let pendingCount = 0
+    let dispatchingCount = 0
+    let acceptedCount = 0
+    let filteredCount = 0
+    let uncertainCount = 0
+    for (const e of entries) {
+      if (e.status === 'pending') pendingCount++
+      else if (e.status === 'dispatching') dispatchingCount++
+      else if (e.status === 'accepted') acceptedCount++
+      else if (e.status === 'filtered') filteredCount++
+      else if (e.status === 'uncertain') uncertainCount++
+    }
+    const overflowCount = Number(buf.overflow?.count) || 0
+    const corruptCount = Array.isArray(buf.corruptFiles) ? buf.corruptFiles.length : 0
+    const pausedNow = isQqRecoveryPaused()
+    const rawPhase = qqOwnershipTransfer
+      ? qqOwnershipTransfer.phase
+      : pausedNow
+        ? ((guard.phase && guard.phase !== 'idle') ? guard.phase : (activeTxn?.journal?.phase || 'recovering'))
+        : (activeTxn?.journal?.phase && !TERMINAL_TXN_PHASES.has(activeTxn.journal.phase))
+          ? activeTxn.journal.phase
+          : 'idle'
+    const phase = guardInvalid && (rawPhase === 'idle' || rawPhase === 'recovering') ? 'migration-ambiguous' : rawPhase
+    const phaseLabel = formatMigrationPhaseLabel(phase, {
+      invalid: guardInvalid,
+      corrupt: Boolean(guard?.corrupt || epochCorrupt || backupJournalCorrupt),
+    })
+    const guardPhaseLabel = formatMigrationPhaseLabel(guard?.phase, {
+      invalid: guardInvalid,
+      corrupt: Boolean(guard?.corrupt || epochCorrupt || backupJournalCorrupt),
+    })
+    const hasRecoveryAttention = Boolean(
+      pausedNow
+      || (qqOwnershipTransfer && !qqOwnershipTransfer.inFlight)
+      || (guard.phase && guard.phase !== 'idle')
+      || entries.length > 0
+      || buf.corrupt
+      || buf.overflow?.overflowed,
+    )
+    const canRollbackToSnapshot = Boolean(activeTxn?.preSnapshot && verifyRawQqSnapshot(activeTxn.preSnapshot))
+    const hasPendingBackup = Boolean(pendingRestore() || (backupJournalObj && !backupJournalObj.corrupt))
+    const curTargetPlat = cfg.platforms?.[defaultPlatform] && typeof cfg.platforms[defaultPlatform] === 'object' && !Array.isArray(cfg.platforms[defaultPlatform])
+      ? cfg.platforms[defaultPlatform]
+      : {}
+    const legacyTarget = endpoint()
+    const legacyTargetEndpoint = Boolean(legacyTarget.wsUrl || legacyTarget.httpUrl)
+    const suggestedWsUrl = String(curTargetPlat.wsUrl || legacyTarget.wsUrl || '')
+    const suggestedHttpUrl = String(curTargetPlat.httpUrl || legacyTarget.httpUrl || '')
+    // normalizePlatforms 会把旧 snowluma 字段换算成一份 platforms.qq。
+    // 当前仍是旧版托管、且换算后的目标地址与原直连端点一致时，按“旧版直连带入”展示。
+    const legacyDerivedTarget = Boolean(
+      cfg.legacyQqEnabled
+      && legacyTargetEndpoint
+      && targetMatchesLegacyEndpoint({ wsUrl: suggestedWsUrl, httpUrl: suggestedHttpUrl }),
+    )
+    const inheritedLegacyCredentials = legacyTargetEndpoint
+      && (legacyDerivedTarget || !curTargetPlat.wsUrl && !curTargetPlat.httpUrl)
+      && targetMatchesLegacyEndpoint({ wsUrl: suggestedWsUrl, httpUrl: suggestedHttpUrl })
+    const targetPlatform = {
+      backend: String(curTargetPlat.backend || (cfg.gateway === 'onebot' ? 'onebot' : 'snowluma')),
+      wsUrl: suggestedWsUrl,
+      httpUrl: suggestedHttpUrl,
+      source: legacyDerivedTarget ? 'legacy-direct' : (curTargetPlat.wsUrl || curTargetPlat.httpUrl) ? 'platforms.qq' : 'manual',
+      wsTokenSet: Boolean(curTargetPlat.wsToken || curTargetPlat.token || (inheritedLegacyCredentials && legacyTarget.wsToken)),
+      httpTokenSet: Boolean(curTargetPlat.httpToken || curTargetPlat.token || (inheritedLegacyCredentials && legacyTarget.httpToken)),
+      legacyCredentialsAvailable: Boolean(legacyTarget.wsToken || legacyTarget.httpToken || legacyTarget.token),
+      inheritLegacyCredentials: Boolean(inheritedLegacyCredentials && (legacyTarget.wsToken || legacyTarget.httpToken || legacyTarget.token)),
+    }
+    const busy = Boolean(qqOwnershipTransfer?.inFlight || qqRecoveryActionInFlight)
+    const recommendedActions = []
+    if (!busy && !hasPendingBackup && !backupJournalCorrupt) {
+      if (guardInvalid) {
+        recommendedActions.push('rollback')
+      } else if (hasRecoveryAttention) {
+        if ((activeTxn?.journal?.committed === true || qqOwnershipTransfer?.phase === 'committed') && !buf.corrupt && !buf.overflow?.overflowed) {
+          recommendedActions.push('retry')
+        }
+        if (legacyQqOwnsConnection() || activeTxn?.journal?.committed === true || qqOwnershipTransfer?.phase === 'committed') {
+          recommendedActions.push('discard-uncertain')
+        }
+        if (!legacyQqOwnsConnection() || canRollbackToSnapshot || Boolean(qqOwnershipTransfer)) {
+          recommendedActions.push('rollback')
+        }
+      } else {
+        recommendedActions.push(legacyQqOwnsConnection() ? 'start' : 'rollback')
+      }
+    }
+    return {
+      ok: true,
+      revision: qqOwnershipRevision,
+      legacyQqEnabled: legacyQqOwnsConnection(),
+      ownerMode: legacyQqOwnsConnection() ? 'legacy' : 'gateway',
+      txnId,
+      phase,
+      phaseLabel,
+      paused: pausedNow,
+      pausePending: pausedNow && qqPausePending,
+      pauseHeld: pausedNow && qqPauseHeld,
+      recoveryWaitingForStop: pausedNow && qqRecoveryWaitingForStop(),
+      stopAttemptSince: pausedNow ? platformGateway?.stopAttemptSince?.(defaultPlatform) ?? null : null,
+      pauseReason: pausedNow ? qqPauseReason : '',
+      pauseStartedAt: pausedNow ? qqPauseStartedAt : 0,
+      pauseAttempts: pausedNow ? qqPauseAttempts : 0,
+      busy,
+      guard,
+      guardPhaseLabel,
+      guardInvalid,
+      backupJournalCorrupt,
+      backupRecovery: backupJournalCorrupt ? {
+        journalPath: join(dataRoot, BACKUP_JOURNAL_FILE),
+        canQuarantine: Boolean(inspectBackupRestoreState(dataRoot).canQuarantine),
+      } : null,
+      lastResolution: guard.lastResolution || null,
+      lastFailedResolution: guard.lastFailedResolution || null,
+      targetPlatform,
+      canRollbackToSnapshot,
+      recommendedActions,
+      buffer: {
+        totalCount: entries.length,
+        pendingCount,
+        dispatchingCount,
+        acceptedCount,
+        filteredCount,
+        uncertainCount,
+        overflowCount,
+        overflowed: Boolean(buf.overflow?.overflowed),
+        corruptCount,
+        corrupt: Boolean(buf.corrupt),
+        corruptFiles: buf.corruptFiles || [],
+        overflow: buf.overflow || null,
+        entries,
+      },
+    }
+  }
+
+  const qqMigrationSummary = (mig = qqMigrationView()) => ({
+    txnId: mig.txnId,
+    phase: mig.phase,
+    paused: mig.paused,
+    pausePending: mig.pausePending,
+    pauseHeld: mig.pauseHeld,
+    ownerMode: mig.ownerMode,
+    bufferTotal: mig.buffer.totalCount,
+    uncertainCount: mig.buffer.uncertainCount,
+    overflowCount: mig.buffer.overflowCount,
+    corruptCount: mig.buffer.corruptCount,
+    recommendedActions: mig.recommendedActions,
+  })
+
+  const legacyQqInstance = (mig = qqMigrationView()) => ({
+    instance: defaultPlatform || 'qq',
+    platform: defaultPlatform || 'qq',
+    name: defaultPlatform || 'qq',
+    enabled: legacyQqActive(),
+    legacy: true,
+    state: legacyQqActive() ? onebotState : 'stopped',
+    detail: isQqRecoveryPaused()
+      ? `${qqRecoveryPausedMessage}${mig.guard?.reason ? `（${mig.guard.reason}）` : ''}`
+      : qqOwnershipTransfer
+        ? qqTransferMessage
+        : !cfg.enabled ? '总开关关闭' : '旧版直连 QQ（由连接页管理）',
+    self: cfg.botQQ ? { account: String(cfg.botQQ), name: '' } : null,
+    caps: null,
+    settings: [],
+    migration: qqMigrationSummary(mig),
+  })
+  const platformInstancesSummary = () => {
+    if (platformGateway) return knownPlatformInstances()
+    const list = []
+    if (legacyQqOwnsConnection()) list.push(legacyQqInstance())
+    for (const [instance, p] of Object.entries(gatewayPlatforms())) {
+      if (!p || typeof p !== 'object') continue
+      if (instance === defaultPlatform && legacyQqOwnsConnection()) continue
+      list.push({
+        instance,
+        platform: String(p.platform || instance).split('#')[0] || instance,
+        name: String(p.name || instance),
+        enabled: p.enabled !== false,
+        legacy: false,
+        state: 'stopped',
+      })
+    }
+    return list
+  }
+
+  function overviewMood() {
+    const { history: _history, ...summary } = use('mood')?.state?.() ?? { value: 0, label: '心情模块关着', reason: '' }
+    return summary
+  }
+  const overviewPersona = () => ({ current: cfg.persona.current, dataOwner: dataOwner(cfg), claimPending: claimPending(cfg) })
+
   async function overview() {
     const inst = snowluma.detect()
     const running = inst.installed ? await snowluma.running() : false
     let login = null
-    if (onebotState === 'connected') {
+    if (legacyQqActive() && onebotState === 'connected') {
       try {
         const info = await onebot.call('get_login_info', {}, { timeoutMs: 5000 })
         login = { uin: String(info?.user_id ?? ''), nickname: info?.nickname || '' }
@@ -1367,21 +4453,21 @@ export function apply(ctx) {
     }
     const diary = use('diary')
     const memory = use('memory')
-    const moodState = use('mood')?.state?.() ?? { value: 0, label: '心情模块关着', reason: '', history: [] }
-    const { history: _moodHistory, ...moodSummary } = moodState
     return {
       ok: true,
       version: VERSION,
       startedAt: STARTED_AT,
       apiVersion: API_VERSION,
       config: publicConfig(cfg),
+      dshCookieCleanupManaged: isDshCookieCleanupManaged(),
+      platforms: platformInstancesSummary(),
       onebot: { state: onebotState, login, endpoint: { httpUrl: endpoint().httpUrl, wsUrl: endpoint().wsUrl }, problem: onebotState === 'connected' && loginOk ? '' : await connectionProblem(), warmup: gatewayWarmSince ? { since: gatewayWarmSince, seconds: Math.max(0, Math.round((Date.now() - gatewayWarmSince) / 1000)), phase: warmupPhase.phase || '', label: warmupPhase.label || '' } : null },
       outbox: outbox.status(),
       snowluma: { ...inst, compat: snowluma.compat(), running, consented: await consented(running), owns: snowluma.ownsProcess, lastAttach: snowluma.lastAttach, downloadPage: DOWNLOAD_PAGE, webui: snowluma.webuiUrl() },
       stats: hub.stats(),
       // 模块关着时给个空壳，面板照常显示
-      mood: moodSummary,
-      stickers: { count: stickers.library().items.length },
+      mood: overviewMood(),
+      stickers: { count: stickers.library().items.length, canQqSync: core.stickerSync.ready() },
       diary: diary ? { next: diary.nextTime(), last: diary.history()[0] || null } : { next: 0, last: null },
       qzoneSocial: use('qzone-social')?.state?.() ?? null,
       // P3：今日次数改读目的引擎（主动搭话已并入 purpose；speakup 策略源不再注册）
@@ -1397,7 +4483,7 @@ export function apply(ctx) {
       workspaceDir: workspaceDirOf(cfg),
       workspaceReal: realWorkspace(workspaceDirOf(cfg)),
       personas: listPersonas(),
-      persona: { current: cfg.persona.current, dataOwner: dataOwner(cfg), claimPending: claimPending(cfg) },
+      persona: overviewPersona(),
       modules: mods.status(),
       bridge: { dshTools: cfg.bridge.dshTools, http: cfg.bridge.http, hasToken: Boolean(cfg.bridge.token), tools: bridge.deniedTools(), toolsService: Boolean(ctx.get?.('tools')) },
     }
@@ -1426,7 +4512,7 @@ export function apply(ctx) {
     const quiet = quietWindowOf(awakeFrom, awakeTo)
     return {
       available: typeof pu?.status === 'function',
-      enabled: ext.enabled !== false, // P1/Q1 默认开：键缺省=开，显式 false 才算关（与 purposeConfig 同口径）
+      enabled: (ext.enabled ?? sp.enabled ?? true) !== false, // P1/Q1 默认开：缺省兼容旧 speakUp.enabled，显式设置优先（与 purposeConfig 同口径）
       status: pu?.status?.() ?? null,
       count: pu?.state?.().count ?? 0,
       carrier: ext.carrier === 'pet' ? 'pet' : 'qq',
@@ -1437,6 +4523,7 @@ export function apply(ctx) {
         : null,
       quietStart: quiet.quietStart,
       quietEnd: quiet.quietEnd,
+      // 面板回显必须等于引擎生效值：purposeConfig 读 ext.maxPerDay ?? su.maxPerDay（覆写位，见 PURPOSE_MODULE_API §5），这里同序读。
       dailyMax: Number.isFinite(ext.maxPerDay) ? ext.maxPerDay : (Number.isFinite(sp.maxPerDay) ? sp.maxPerDay : null),
       awakeFrom,
       awakeTo,
@@ -1444,11 +4531,59 @@ export function apply(ctx) {
   }
   const petStatus = () => redactTokens(use('pet')?.status?.() ?? null)
 
-  route('/state', async () => overview())
+  // 默认概览只取卡片需要的本地数据。连接快照沿用 bootstrap/pulse 的缓存。
+  route('/panel/overview', async (req, res) => {
+    if (bootstrapping(res)) return
+    if (!responseWritable(res)) return
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revision = configRevision()
+      let sessions
+      try { sessions = await hub.panelSessionSummary() }
+      catch (error) {
+        if (!responseWritable(res)) return
+        if (revision !== configRevision()) continue
+        throw error
+      }
+      // 会话摘要仍可给其它请求共用，已断开的响应无需再读取其余卡片或编码。
+      if (!responseWritable(res)) return
+      if (revision !== configRevision()) continue
+      return {
+        ok: true, bootId, configRevision: revision, startedAt: STARTED_AT,
+        stats: hub.stats(),
+        mood: overviewMood(),
+        stickers: { count: stickers.library().items.length },
+        diary: { next: use('diary')?.nextTime() ?? 0 },
+        personas: listPersonas(),
+        persona: overviewPersona(),
+        outbox: { count: outbox.status().count },
+        avatar: avatarInfo(),
+        ...sessions,
+      }
+    }
+    return { ok: false, message: '配置正在变更，请重新读取概览' }
+  }, { panelTiming: true })
+
+  let pendingOverview = null
+  route('/state', async () => {
+    const revision = configRevision()
+    if (pendingOverview?.revision === revision) return pendingOverview.result
+    const entry = { revision, result: overview().finally(() => {
+      if (pendingOverview === entry) pendingOverview = null
+    }) }
+    pendingOverview = entry
+    return entry.result
+  })
   // token 用量与花费：今日 / 昨日 / 近 7 天 / 近 30 天，各带模块明细
   // ?range=today|yesterday|7|30|all —— 面板点哪张指标卡就按哪个区间出明细
   const getUsageFx = createUsageFx()
-  route('/usage', async (req) => ({ ok: true, fx: await getUsageFx(query(req).fx === 'refresh'), ...usageReport({ range: query(req).range || '7' }) }))
+  route('/usage', async (req) => {
+    const { range, fx: fxAction } = query(req)
+    const [fx, report] = await Promise.all([
+      getUsageFx(fxAction === 'refresh'),
+      usageReportAsync({ range }),
+    ])
+    return { ok: true, fx, ...report }
+  })
 
   // JSON Pointer（RFC 6901）小工具：保存回执按 /voice/enabled 这类路径逐字段确认（方案 §2.2）。
   const pointerGet = (obj, pointer) => String(pointer || '').split('/').slice(1)
@@ -1467,6 +4602,7 @@ export function apply(ctx) {
 
   route('/save', async (req) => {
     const body = await readBody(req)
+    const compact = req.headers?.['x-aurabot-save-view'] === 'compact'
     // 面板草稿可能早于 QQ 的 /quiet /chatty；拒绝覆盖期间改过的群设置。
     // 只检查新版面板显式附带的基线，旧版和模块的局部保存维持原约定。
     if (body?.memory && Object.hasOwn(body.memory, 'passiveGroups')) {
@@ -1493,6 +4629,8 @@ export function apply(ctx) {
       (Object.hasOwn(expected, 'groupExtraction') && !isDeepStrictEqual(expected.groupExtraction, cfg.memory.groupExtraction || {})) ||
       (Object.hasOwn(expected, 'passiveGroups') && !isDeepStrictEqual(expected.passiveGroups, cfg.memory.passiveGroups))
     )) return saveEnvelope({ ok: false, code: 'group_settings_conflict', message: '群设置已在别处修改，本次没有保存。请记下要保留的改动，再点「读取最新设置」放弃草稿。' })
+    const binding = body?._qqNoticeBinding
+    if (body) delete body._qqNoticeBinding
     const before = cfg
     // ---- 保存回执（方案 §2.2）：按提交前后（归一化后）的实际结果逐字段确认。 ----
     // body 此时已剥掉 _groupSettingsBase 与 snowluma.webuiPassword（密码走单独通道，不算普通配置字段）。
@@ -1501,7 +4639,19 @@ export function apply(ctx) {
     // 控制台密码不能只改配置（SnowLuma 那边还是旧的）：拿出来单独去 SnowLuma 改
     const newPw = typeof body?.snowluma?.webuiPassword === 'string' ? body.snowluma.webuiPassword : ''
     if (body?.snowluma) delete body.snowluma.webuiPassword
-    setConfig(mergeFromPanel(cfg, body))
+
+    const order = validateOwnerFallbackOrder(identity.owner(), body?.ownerPrimary?.fallbackOrder)
+    if (!order.ok) return saveEnvelope({ ok: false, message: order.message })
+    const mergedNext = mergeFromPanel(before, body)
+    if (binding != null) {
+      const field = binding.type === 'group' ? 'groupOpenId' : 'openId'
+      const target = body?.qqDisconnectNotice?.channels?.qqbot?.[field]
+      if (typeof target !== 'string' || !qqBindingManager.matches(binding.id, binding.type, target, mergedNext.qqDisconnectNotice?.channels?.qqbot)) {
+        return saveEnvelope({ ok: false, message: '机器人身份或绑定结果已变化，未保存；请重新绑定。' })
+      }
+    }
+    mergedNext.ownerPrimary = { ...mergedNext.ownerPrimary, fallbackOrder: order.list }
+    setConfig(mergedNext, '/save')
     // committed/unchanged 分类必须在提交之后：commitConfig 返回新的归一化对象（变化时），
     // 逐字段对比 before（提交前）与 cfg（提交后）——真写了的进 committedPaths，
     // 显式提交但值相同（含 mergeFromPanel 归一化后等值）的进 unchangedPaths（草稿别一直标脏）。
@@ -1511,10 +4661,17 @@ export function apply(ctx) {
       if (isDeepStrictEqual(pointerGet(cfg, p), pointerGet(before, p))) unchangedPaths.push(p)
       else committedPaths.push(p)
     }
-    // 本次请求的回执（定义在提交之后、使用之前，避免 pw 失败分支的 TDZ）：
-    // 版本 = 本次请求触发的全部同步提交后的最高版本（如 SnowLuma 密码自动保存会再提交一次）；
-    // 异步回执不得借用别的请求版本，所以在这里闭包当场取值。
-    const saveReceipt = () => ({ bootId, configRevision: configRevision(), committedPaths, unchangedPaths })
+    const saveResponse = async (result) => {
+      // 紧凑回执的快照和版本在同一段同步代码中读取。
+      const view = compact
+        ? {
+            ok: true,
+            config: publicConfig(cfg),
+            ...(body?.modules || Object.hasOwn(body || {}, 'safeMode') ? { modules: mods.status() } : {}),
+          }
+        : await overview()
+      return { ...view, bootId, configRevision: configRevision(), committedPaths, unchangedPaths, ...result }
+    }
     let pw = null
     if (newPw && newPw !== before.snowluma.webuiPassword) pw = await snowluma.setPassword(newPw)
     const changedConn = before.gateway !== cfg.gateway || ['httpUrl', 'wsUrl', 'httpToken', 'wsToken', 'dir'].some((k) => before.snowluma[k] !== cfg.snowluma[k])
@@ -1522,14 +4679,16 @@ export function apply(ctx) {
     const changedModel = before.model.provider !== cfg.model.provider || before.model.model !== cfg.model.model
     if (changedModel) { clearReasoningCache(); clearVisionCache() }
     if (changedConn || before.botQQ !== cfg.botQQ) wrongAccount = ''
-    if (changedConn && onebot.state !== 'stopped') onebot.restart()
+    if (changedConn && legacyQqActive() && onebot.state !== 'stopped') onebot.restart()
     if (!before.enabled && cfg.enabled) setTimeout(safe(watchdog, '看门狗'), 100)
     if (before.enabled && !cfg.enabled) onebot.stop()
     log.info(`设置已保存｜总开关 ${cfg.enabled ? '开' : '关'}｜试运行 ${cfg.dryRun && !cfg.debug ? '开' : '关'}｜调试 ${cfg.debug ? '开' : '关'}`)
-    await mods.sync().catch(() => {})
-    // 模块启停 / 生图开关变化后工具清单可能变了：已挂载的会话重新挂一遍
-    try { hub.remountAll?.('设置已保存') } catch (error) { log.debug('重挂工具失败：', error.message) }
-    if (pw && !pw.ok) return { ...(await overview()), ...saveReceipt(), ok: false, message: '其他设置保存了，但控制台密码没改：' + pw.message }
+    if (before !== cfg) {
+      await mods.sync().catch(() => {})
+      // 真正修改配置后仍刷新已挂载工具，避免旧会话继续用已停用的模块。
+      try { hub.remountAll?.('设置已保存') } catch (error) { log.debug('重挂工具失败：', error.message) }
+    }
+    if (pw && !pw.ok) return saveResponse({ ok: false, message: '其他设置保存了，但控制台密码没改：' + pw.message })
     let debugNote = ''
     if (cfg.debug) {
       try {
@@ -1539,7 +4698,7 @@ export function apply(ctx) {
         log.debug('建调试会话失败：', error.message)
       }
     }
-    return { ...(await overview()), ...saveReceipt(), message: '保存好了' + (pw ? '，' + pw.message : '') + debugNote }
+    return saveResponse({ message: '保存好了' + (pw ? '，' + pw.message : '') + debugNote })
   })
 
   // 面板「发送测试」：使用当前草稿配置直接发一条测试通知，不要求先保存；绕过总开关和渠道 enabled。
@@ -1593,6 +4752,11 @@ export function apply(ctx) {
     let id = ''
     try { id = new URL(req.url, 'http://x').searchParams.get('id') || '' } catch (error) {}
     return qqBindingManager.status(id)
+  })
+
+  route('/panel/qq-bind/confirm', async (req) => {
+    const body = await readBody(req)
+    return qqBindingManager.confirm(body.id, body.candidateOpenId)
   })
 
   route('/panel/qq-bind/cancel', async (req) => {
@@ -1660,8 +4824,7 @@ export function apply(ctx) {
     const b = await readBody(req)
     const kind = b.kind === 'question' ? 'question' : 'approval'
     const value = b.value !== false
-    const c = loadConfig()
-    const notice = { ...(c.notice || {}) }
+    const notice = { ...cfg.notice }
     notice.workspaces = { ...(notice.workspaces || {}) }
     const ws = String(b.workspace || '').trim()
     if (ws) {
@@ -2206,14 +5369,17 @@ export function apply(ctx) {
   })
 
   // SnowLuma
-  route('/snowluma/start', async () => snowluma.start())
-  route('/snowluma/stop', async () => snowluma.stop())
+  route('/snowluma/start', async () => qqOwnershipTransfer ? { ok: false, message: qqTransferMessage } : isQqRecoveryPaused() ? { ok: false, message: qqRecoveryPausedMessage } : snowluma.start())
+  route('/snowluma/stop', async () => qqOwnershipTransfer ? { ok: false, message: qqTransferMessage } : isQqRecoveryPaused() ? { ok: false, message: qqRecoveryPausedMessage } : snowluma.stop())
   route('/snowluma/attach', async () => {
+    if (qqOwnershipTransfer) return { ok: false, message: qqTransferMessage }
+    if (isQqRecoveryPaused()) return { ok: false, message: qqRecoveryPausedMessage }
+    if (!legacyQqOwnsConnection()) return { ok: false, message: gatewayQqMessage }
     wrongAccount = ''
     snowluma.clearRejected()
     const r = await snowluma.attachBot()
     // 刚注入完 OneBot 会话可能还没起：立刻再试一次 WS，比等 3 秒轮询更快
-    if (cfg.enabled && r.ok && onebotState !== 'connected') {
+    if (legacyQqActive() && r.ok && onebotState !== 'connected') {
       if (onebot.state === 'stopped') onebot.start()
       else onebot.restart()
     }
@@ -2224,7 +5390,7 @@ export function apply(ctx) {
   route('/permissions/subject', async (req) => {
     if (req.method !== 'POST' || !/^application\/json(?:\s*;|$)/i.test(String(req.headers?.['content-type'] || ''))) return { ok: false, message: '权限修改需要 POST JSON 请求' }
     const body = await readBody(req)
-    const result = changePermissions(cfg, body || {}, mods.commands())
+    const result = changePermissions(cfg, body || {}, mods.commands(), identity)
     if (!result.ok) return result
     setConfig(result.config)
     return { ok: true }
@@ -2232,7 +5398,7 @@ export function apply(ctx) {
   route('/permissions/private-batch', async (req) => {
     if (req.method !== 'POST' || !/^application\/json(?:\s*;|$)/i.test(String(req.headers?.['content-type'] || ''))) return { ok: false, message: '私聊名单修改需要 POST JSON 请求' }
     const body = await readBody(req)
-    const result = changePrivateWhitelist(cfg, body || {})
+    const result = changePrivateWhitelist(cfg, body || {}, identity)
     if (!result.ok) return result
     if (result.config) setConfig(result.config)
     return {
@@ -2243,12 +5409,20 @@ export function apply(ctx) {
     }
   })
   route('/permissions/friends', async () => {
+    if (qqOwnershipTransfer) return { ok: false, message: qqTransferMessage }
     try {
-      const result = await onebot.call('get_friend_list', {}, { timeoutMs: 8000 })
+      if (!legacyQqOwnsConnection() && !platformGateway) return { ok: false, message: '默认 QQ 网关未就绪' }
+      const result = legacyQqOwnsConnection()
+        ? await onebot.call('get_friend_list', {}, { timeoutMs: 8000 })
+        : await platformGateway.fetch(defaultPlatform, { kind: 'contacts' })
       const friends = Array.isArray(result) ? result : (result?.friends || [])
       return { ok: true, friends: friends.map((friend) => ({ id: String(friend.user_id || ''), name: String(friend.remark || friend.nickname || '') })).filter(({ id }) => /^\d{5,12}$/.test(id)) }
     } catch (error) {
-      return { ok: false, message: `读取 QQ 好友失败：${error.message || String(error)}` }
+      return {
+        ok: false,
+        ...(error?.code === 'contacts-unavailable' ? { code: 'FEATURE_UNAVAILABLE' } : {}),
+        message: `读取 QQ 好友失败：${error.message || String(error)}`,
+      }
     }
   })
   // 更新：检查 GitHub 上有没有新版本；这次更新了什么
@@ -2320,9 +5494,20 @@ export function apply(ctx) {
   })
   route('/setup/done', async (req) => {
     const body = await readBody(req)
-    if (!cfg.botQQ || !cfg.ownerQQ || cfg.botQQ === cfg.ownerQQ) return { ok: false, message: '先填好不同的机器人 QQ 和你的 QQ' }
+    const ownerId = identity.owner()
+    if (!ownerId) return { ok: false, message: '先认领主人身份' }
+    if (body.platformOnly) {
+      if (!hasAnyPlatform()) return { ok: false, message: '还没有启用的平台' }
+      setConfig({ ...cfg, ownerPersonId: ownerId, setupDone: true })
+      log.info('首次使用向导完成（仅平台）')
+      return { ...(await overview()), message: '设置完成，可以从平台页继续' }
+    }
+    const qqOwner = defaultPlatform ? identity.accountOn(ownerId, defaultPlatform) : ''
+    if ((body.existingConnection || !hasAnyPlatform()) && (!cfg.botQQ || !qqOwner || cfg.botQQ === qqOwner)) {
+      return { ok: false, message: '先填好不同的机器人 QQ 和你的 QQ' }
+    }
     if (body.existingConnection && !(cfg.enabled && onebotState === 'connected' && loginOk)) return { ok: false, message: 'QQ 网关还没通过机器人号核对，请先连接并核对后再进入面板' }
-    setConfig({ ...cfg, setupDone: true })
+    setConfig({ ...cfg, ownerPersonId: ownerId, setupDone: true })
     log.info('首次使用向导完成')
     return { ...(await overview()), message: '设置完成，大肥鱼可以上线啦' }
   })
@@ -2333,6 +5518,47 @@ export function apply(ctx) {
       try { others = (await snowluma.oldQqProcesses()).filter((p) => !list.some((x) => x.pid === p.pid)) } catch (error) {}
       return { ok: true, list, others }
     } catch (error) { return { ok: false, message: error.message, list: [], others: [] } }
+  })
+  // SnowLuma 原生 statusCommand（不是 Aurabot 自己实现的命令）。
+  const snowlumaStatusCommand = (value = {}) => ({
+    enabled: value?.enabled !== false,
+    trigger: String(value?.trigger || '#sl').trim().slice(0, 32) || '#sl',
+  })
+  route('/snowluma/status-command', async () => {
+    try {
+      const config = await snowluma.readOneBotConfig(cfg.botQQ)
+      if (!config) return { ok: false, message: 'SnowLuma 没有返回 OneBot 配置' }
+      return { ok: true, statusCommand: snowlumaStatusCommand(config.statusCommand) }
+    } catch (error) {
+      return { ok: false, message: `读取 SnowLuma 配置失败：${error?.message || error}` }
+    }
+  })
+  route('/snowluma/status-command/save', async (req) => {
+    const b = await readBody(req)
+    const trigger = String(b.trigger ?? '').trim()
+    if (!trigger || trigger.length > 32 || /[\r\n]/.test(trigger)) {
+      return { ok: false, message: '触发词必须非空、单行，且不超过 32 个字符' }
+    }
+    const enabled = b.enabled === true
+    try {
+      const config = await snowluma.readOneBotConfig(cfg.botQQ)
+      if (!config) return { ok: false, message: 'SnowLuma 没有返回 OneBot 配置' }
+      const previous = config.statusCommand && typeof config.statusCommand === 'object' ? config.statusCommand : {}
+      const next = {
+        enabled,
+        trigger,
+        swallow: enabled ? true : previous.swallow === true,
+        cooldownSeconds: Number.isInteger(previous.cooldownSeconds) ? previous.cooldownSeconds : 5,
+      }
+      const result = await snowluma.writeOneBotConfig({ ...config, statusCommand: next }, cfg.botQQ)
+      return {
+        ok: true,
+        statusCommand: snowlumaStatusCommand(next),
+        message: result?.message || (enabled ? '已开启，SnowLuma 会自己回复状态' : '已关闭'),
+      }
+    } catch (error) {
+      return { ok: false, message: `保存 SnowLuma 配置失败：${error?.message || error}` }
+    }
   })
   /** 一键诊断：把「连不上 QQ」卡在哪一步逐项列出来，用户发截图就能定位。 */
   route('/snowluma/diagnose', async () => {
@@ -2381,7 +5607,10 @@ export function apply(ctx) {
   })
   /** 连不上 QQ 网关时，按顺序找卡在哪一步，给一句人话。 */
   async function connectionProblem() {
+    if (isQqRecoveryPaused()) return qqRecoveryPausedMessage
+    if (qqOwnershipTransfer) return qqTransferMessage
     if (!cfg.enabled) return '总开关关着（右上角），打开后才会连'
+    if (!legacyQqOwnsConnection()) return gatewayQqMessage
     if (!cfg.botQQ) return '还没填机器人 QQ 号'
     if (cfg.gateway === 'onebot') {
       const ep = endpoint()
@@ -2410,15 +5639,31 @@ export function apply(ctx) {
     return `连 ${ep.wsUrl || ep.httpUrl} 没连上：确认机器人号的 QQ 开着、已经登录，并且 SnowLuma 控制台里这个号显示已接入`
   }
   route('/onebot/reconnect', async () => {
-    if (!cfg.enabled) return { ok: false, message: await connectionProblem() }
+    if (!legacyQqActive()) return { ok: false, message: await connectionProblem() }
     wrongAccount = ''
-    onebot.restart()
+    if (onebot.state !== 'stopped') await onebot.stopAndWait()
+    if (!legacyQqActive()) return { ok: false, message: await connectionProblem() }
+    onebot.start()
     // 等几秒看结果，别只回一句「正在重连」
-    for (let i = 0; i < 16 && !(onebotState === 'connected' && loginOk); i++) await new Promise((r) => setTimeout(r, 500))
+    for (let i = 0; i < 20 && legacyQqActive() && !(onebotState === 'connected' && loginOk); i++) {
+      if (i > 0 && onebotState === 'disconnected' && !wrongAccount) {
+        await onebot.stopAndWait()
+        if (legacyQqActive()) onebot.start()
+      }
+      await new Promise((r) => setTimeout(r, 500))
+    }
     if (onebotState === 'connected' && loginOk) return { ok: true, message: '连上了' }
     return { ok: false, message: '没连上：' + (await connectionProblem()) }
   })
   route('/onebot/test', async () => {
+    if (qqOwnershipTransfer) return { ok: false, message: qqTransferMessage }
+    if (!legacyQqOwnsConnection()) {
+      const status = gatewayQqStatus()
+      const account = status?.self?.account
+      if (status?.state !== 'connected' || !account) return { ok: false, message: status?.detail || '默认 QQ 网关未就绪' }
+      const ok = account === cfg.botQQ
+      return { ok, message: ok ? `连上了：${status.self.name || account}（${account}）` : `网关登录的账号与配置的机器人号不一致（${account}）` }
+    }
     try {
       const info = await onebot.call('get_login_info', {}, { timeoutMs: 8000 })
       const uin = String(info?.user_id ?? '')
@@ -2430,8 +5675,25 @@ export function apply(ctx) {
   route('/test-send', async () => {
     if (!cfg.enabled) return { ok: false, message: '先打开总开关' }
     if (cfg.dryRun) return { ok: false, message: '现在是试运行，先关掉试运行再测' }
-    const r = await hub.sendText(`private:${cfg.ownerQQ}`, '【Aurabot 自测】大肥鱼到此一游～')
-    return r ? { ok: true, message: '发给主人了，去 QQ 看看' } : { ok: false, message: '没发出去（看日志）' }
+    if (!identity.owner()) return { ok: false, message: '还没配置主人身份' }
+    const route = resolveOwnerRoute({ purpose: 'notice' })
+    if (route.blocked || !route.chatId) {
+      return {
+        ok: false,
+        blocked: Boolean(route.blocked),
+        reason: route.reason,
+        message: route.blocked
+          ? `主账号当前不可用（${route.reason}），且已关闭离线回退`
+          : '当前联系不上主人',
+      }
+    }
+    const r = await hub.sendText(route.chatId, '【Aurabot 自测】大肥鱼到此一游～')
+    const targetDesc = route.target?.platform
+      ? `${platformLabel(route.target.platform)}${route.target.account ? `（${route.target.account}）` : ''}`
+      : route.chatId
+    return r
+      ? { ok: true, target: route.target, fallbackUsed: route.fallbackUsed, message: `已发给主人（${targetDesc}），查看一下消息吧` }
+      : { ok: false, target: route.target, fallbackUsed: route.fallbackUsed, message: '没发出去（看日志）' }
   })
 
   route('/sessions/reset', async () => {
@@ -2514,6 +5776,8 @@ export function apply(ctx) {
       use('memory')?.closePersona?.(id)
       try { rmSync(dir, { recursive: true, force: true }) } catch (error) {
         return { ok: false, list: listPersonas(), message: '人格删掉了，但它的数据没删干净：' + error.message }
+      } finally {
+        hub.invalidateSessionIndex?.()
       }
     }
     return { ok: true, list: listPersonas() }
@@ -2591,7 +5855,36 @@ export function apply(ctx) {
     if (req.method !== 'POST' || req.headers?.['x-aurabot-backup'] !== '1') return { ok: false, message: '请从面板发起操作' }
     return run(req)
   }
-  route('/backup/state', async () => ({ ok: true, job: backupJob, list: listBackups(), pending: pendingRestore(), modules: pendingModules(), dir: dataDir('backups') }))
+  route('/backup/state', async () => ({
+    ok: true,
+    job: backupJob,
+    list: listBackups(),
+    pending: pendingRestore(),
+    modules: pendingModules(),
+    dir: dataDir('backups'),
+    guard: readRecoveryGuard(dataRoot),
+    backupState: inspectBackupRestoreState(dataRoot),
+  }))
+  route('/backup/recovery', async (req) => {
+    if (req.method !== 'GET') return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 GET' }
+    const { state, corrupt, canQuarantine } = inspectBackupRestoreState(dataRoot)
+    return { ok: true, backupState: { state, corrupt: Boolean(corrupt), canQuarantine: Boolean(canQuarantine) } }
+  })
+  route('/backup/recovery/open', backupAction(async () => {
+    if (!isBackupJournalCorrupt()) return { ok: false, message: '当前没有损坏的备份恢复日志' }
+    return openFolder(dataRoot)
+  }))
+  route('/backup/recovery/quarantine', backupAction(async (req) => {
+    const body = await readBody(req)
+    if (body?.confirmed !== true) return { ok: false, code: 'CONFIRMATION_REQUIRED', message: '请确认保留并隔离损坏的备份恢复日志' }
+    if (qqOwnershipTransfer?.inFlight || qqRecoveryActionInFlight) return { ok: false, code: 'MIGRATION_BUSY', message: '默认 QQ 正在切换，请等待事务完成' }
+    try {
+      const savedName = quarantineCorruptBackupJournal(dataRoot)
+      return { ok: true, savedName, message: '损坏日志已保留到备份文件夹。可以回滚恢复默认 QQ。' }
+    } catch (error) {
+      return { ok: false, code: error?.code || 'BACKUP_JOURNAL_QUARANTINE_FAILED', message: error?.message || String(error) }
+    }
+  }))
   route('/backup/create', backupAction(async () => {
     if (backupJob?.running) return { ok: false, message: '上一个备份还在打包' }
     backupJob = { running: true, done: 0, total: 0 }
@@ -2756,8 +6049,12 @@ export function apply(ctx) {
 
   // 模块（面板「扩展」页）
   route('/modules', async () => ({ ok: true, dir: mods.dir(), safeMode: cfg.safeMode, apiVersion: API_VERSION, list: mods.status(), prompt: mods.promptFor('') }))
+  // view=panel 读取当前快照并返回后台刷新状态。旧调用未指定 view 时仍等待索引，
+  // 单次索引请求限时 20 秒，网络错误可重试一次，下载统计最多再等待 6 秒。
   route('/modules/community', async (req) => {
-    try { return { ok: true, ...(await community.list({ force: query(req).force === '1' })) } } catch (error) { return { ok: false, message: error.message, list: [] } }
+    const { force, view } = query(req)
+    try { return { ok: true, ...(await community.list({ force: force === '1', background: view === 'panel' })) } }
+    catch (error) { return { ok: false, message: error.message, list: [] } }
   })
   route('/modules/tutorial', async () => {
     try { return { ok: true, text: readFileSync(join(ROOT, 'docs', 'MODULE-TUTORIAL.md'), 'utf8') } } catch (error) { return { ok: false, message: '教程文件不见了' } }
@@ -2803,6 +6100,1047 @@ export function apply(ctx) {
       ],
     }
   })
+  // U1：平台页。instances() 已包含平台端声明的 settings，前端按模块表单的写法渲染。
+  function knownPlatformInstances(mig = qqMigrationView()) {
+    if (!platformGateway) ensureGateway()
+    const migMeta = qqMigrationSummary(mig)
+    // 旧版直连 QQ 的实例由宿主管理，网关里即使有同名 idle 记录也不显示，
+    // 下面单独合成一张 legacy 卡片，避免出现「已停用 / 未连接」的假状态。
+    const list = (platformGateway?.instances?.() || [])
+      .filter((x) => !(x.instance === defaultPlatform && legacyQqOwnsConnection()))
+      .map((x) => {
+        if (x.instance !== defaultPlatform) return x
+        if (isQqRecoveryPaused()) {
+          return {
+            ...x,
+            enabled: false,
+            state: 'stopped',
+            detail: `${qqRecoveryPausedMessage}${mig.guard?.reason ? `（${mig.guard.reason}）` : ''}`,
+            migration: migMeta,
+          }
+        }
+        return { ...x, migration: migMeta }
+      })
+    // 旧版直连 QQ 没有网关实例，但面板仍要能看到这张卡；它由「QQ 网关」页管理，
+    // 这里只读展示，不能通过平台页开关（否则会以为关了，实际直连还在跑）。
+    if (legacyQqOwnsConnection()) list.unshift(legacyQqInstance(mig))
+    return list
+  }
+  const platformView = () => {
+    const mig = qqMigrationView()
+    const list = knownPlatformInstances(mig)
+    const pubPlats = publicConfig(getConfig()).platforms || {}
+    return {
+      ok: true,
+      owner: identity.owner(),
+      instances: list,
+      catalog: platformGateway?.catalog?.() || [],
+      authMethods: platformAuth.listMethods(),
+      candidates: [...platformCandidates.values()].sort((a, b) => b.at - a.at).slice(0, 10),
+      configs: Object.fromEntries(list.map((x) => [x.instance, pubPlats[x.instance] || {}])),
+      ui: { platformsCollapsed: getConfig().ui?.platformsCollapsed || {} },
+      multiPrivate: hub?.sharedStatus(),
+      qqMigration: mig,
+    }
+  }
+  route('/platforms', async () => {
+    if (!qqOwnershipTransfer && isQqRecoveryPaused()) await lastPausePromise
+    return platformView()
+  })
+
+  async function executeQqMigrationSwitch(body = {}) {
+    const targetLegacy = body.targetLegacyQqEnabled === true
+    const hasCustomTxnId = body.txnId !== undefined && body.txnId !== null && body.txnId !== ''
+    const txnId = hasCustomTxnId ? String(body.txnId) : `qq-mig-${randomUUID().slice(0, 8)}`
+    if (!isValidMigrationTxnId(txnId)) {
+      return {
+        ok: false,
+        code: 'INVALID_TXN_ID',
+        message: `非法迁移事务 ID：${txnId}`,
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+    const targetPlat = targetLegacy ? undefined : resolveTargetGatewayPlatform(body.platform, body)
+    const pre = await qqOwnership.preflight({
+      sessionId: String(body.sessionId || ''),
+      targetLegacyQqEnabled: targetLegacy,
+      platform: targetPlat,
+    })
+    if (!pre.ok) {
+      return {
+        ok: false,
+        reason: pre.reason,
+        message: `迁移前置检查未通过：${pre.reason}`,
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+    const expectedRevision = body.expectedRevision !== undefined ? Number(body.expectedRevision) : qqOwnership.status().revision
+    const timeoutMs = Math.max(500, Number(body.timeoutMs) || Number(opts?.migrationTimeoutMs) || 6000)
+
+    let tx
+    try {
+      tx = qqOwnership.begin({ txnId, expectedRevision, legacyQqEnabled: targetLegacy, platform: targetPlat })
+    } catch (error) {
+      return {
+        ok: false,
+        code: error?.code || 'BEGIN_FAILED',
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+    try {
+      await tx.prepare({ timeoutMs })
+    } catch (error) {
+      await tx.abort().catch(() => {})
+      await lastPausePromise.catch(() => {})
+      return {
+        ok: false,
+        code: error?.code || 'PREPARE_FAILED',
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+    try {
+      tx.commit({ txnId, expectedRevision })
+    } catch (error) {
+      await lastPausePromise.catch(() => {})
+      return {
+        ok: false,
+        code: error?.code || 'COMMIT_FAILED',
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+    try {
+      await tx.finish({ timeoutMs })
+    } catch (error) {
+      await lastPausePromise.catch(() => {})
+      return {
+        ok: false,
+        code: error?.code || 'FINISH_FAILED',
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+    return {
+      ok: true,
+      txnId,
+      message: targetLegacy ? '已切回旧版直连 QQ' : '默认 QQ 已切换到多平台网关托管',
+      view: qqMigrationView(),
+      platforms: platformView(),
+    }
+  }
+
+  const requirePost = (req) => String(req?.method || 'GET').toUpperCase() === 'POST'
+  const rejectInvalidRouteTxnId = (body) => {
+    const raw = body?.txnId
+    if (raw === undefined || raw === null || raw === '') return null
+    const id = String(raw)
+    if (isValidMigrationTxnId(id)) return null
+    return {
+      ok: false,
+      code: 'INVALID_TXN_ID',
+      message: `非法迁移事务 ID：${id}`,
+      view: qqMigrationView(),
+      platforms: platformView(),
+    }
+  }
+
+  route('/platforms/qq-migration', async (req) => {
+    if (String(req?.method || 'GET').toUpperCase() !== 'GET') {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 GET', view: qqMigrationView() }
+    }
+    return {
+      ...qqMigrationView(),
+      platforms: platformView(),
+    }
+  })
+  route('/platforms/qq-migration/preflight', async (req) => {
+    const method = String(req?.method || 'GET').toUpperCase()
+    if (method !== 'GET' && method !== 'POST') {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 GET 或 POST', view: qqMigrationView() }
+    }
+    const q = query(req)
+    const b = method === 'POST' ? await readBody(req) : {}
+    const sessionId = String(b.sessionId || q.sessionId || '')
+    const res = await qqOwnership.preflight({
+      sessionId,
+      platform: b.platform,
+      targetLegacyQqEnabled: b.targetLegacyQqEnabled,
+      targetWsUrl: b.targetWsUrl ?? q.targetWsUrl,
+      targetHttpUrl: b.targetHttpUrl ?? q.targetHttpUrl,
+      wsUrl: b.wsUrl ?? q.wsUrl,
+      httpUrl: b.httpUrl ?? q.httpUrl,
+      backend: b.backend ?? q.backend,
+    })
+    return {
+      ...res,
+      message: res.ok
+        ? '迁移前置检查通过'
+        : res.reason === 'missing-target-ws-url'
+          ? '前置检查未通过：目标网关 QQ 必须填写 OneBot WS URL（仅填 HTTP URL 无法完成连接与迁移验号）'
+          : `前置检查未通过：${res.reason}`,
+      view: qqMigrationView(),
+    }
+  })
+  route('/platforms/qq-migration/start', async (req) => {
+    if (!requirePost(req)) {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 POST', view: qqMigrationView() }
+    }
+    const b = await readBody(req)
+    return executeQqMigrationSwitch(b)
+  })
+  route('/platforms/qq-migration/retry', async (req) => {
+    if (!requirePost(req)) {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 POST', view: qqMigrationView() }
+    }
+    const b = await readBody(req)
+    try {
+      const res = await qqOwnership.resolveRecovery({ txnId: String(b.txnId || ''), action: 'retry', retryStopPending: b.retryStopPending === true })
+      return {
+        ...res,
+        message: res.ok ? '已重试并完成默认 QQ 迁移恢复' : '重试恢复尚未完成，默认 QQ 仍保持暂停保护',
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        ...(error?.code ? { code: error.code } : {}),
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+  })
+  route('/platforms/qq-migration/discard-uncertain', async (req) => {
+    if (!requirePost(req)) {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 POST', view: qqMigrationView() }
+    }
+    const b = await readBody(req)
+    try {
+      const res = await qqOwnership.resolveRecovery({
+        txnId: String(b.txnId || ''),
+        action: 'discard-uncertain',
+        operator: String(b.operator || 'panel-admin'),
+        reason: String(b.reason || ''),
+      })
+      return {
+        ...res,
+        message: res.ok ? '已确认并清理未决/溢出缓冲，恢复默认 QQ 运行' : '默认 QQ 仍保持暂停保护',
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        ...(error?.code ? { code: error.code } : {}),
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+  })
+  route('/platforms/qq-migration/rollback', async (req) => {
+    if (!requirePost(req)) {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 POST', view: qqMigrationView() }
+    }
+    const b = await readBody(req)
+    const badTxn = rejectInvalidRouteTxnId(b)
+    if (badTxn) return badTxn
+    const viewNow = qqMigrationView()
+    const hasPendingRecovery = Boolean(
+      isQqRecoveryPaused()
+      || viewNow.guardInvalid
+      || (qqOwnershipTransfer && !qqOwnershipTransfer.inFlight)
+      || (viewNow.guard?.phase && viewNow.guard.phase !== 'idle')
+      || findActiveMigrationTxns(dataRoot).length > 0,
+    )
+    if (hasPendingRecovery) {
+      try {
+        const res = await qqOwnership.resolveRecovery({
+          txnId: String(b.txnId || ''),
+          action: 'rollback',
+          retryStopPending: b.retryStopPending === true,
+          operator: String(b.operator || 'panel-admin'),
+          reason: String(b.reason || ''),
+        })
+        return {
+          ...res,
+          message: res.ok ? '已回滚并清理恢复状态，默认 QQ 已恢复运行' : '回滚后默认 QQ 仍保持暂停保护',
+          view: qqMigrationView(),
+          platforms: platformView(),
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          ...(error?.code ? { code: error.code } : {}),
+          message: error?.message || String(error),
+          view: qqMigrationView(),
+          platforms: platformView(),
+        }
+      }
+    }
+    if (!legacyQqOwnsConnection()) {
+      return executeQqMigrationSwitch({ ...b, targetLegacyQqEnabled: true })
+    }
+    return {
+      ok: false,
+      message: '当前已在旧版直连 QQ 模式，且没有待回滚的迁移事务',
+      view: viewNow,
+      platforms: platformView(),
+    }
+  })
+  route('/platforms/qq-migration/buffer/action', async (req) => {
+    if (!requirePost(req)) {
+      return { ok: false, code: 'METHOD_NOT_ALLOWED', message: '只支持 POST', view: qqMigrationView() }
+    }
+    const b = await readBody(req)
+    const badTxn = rejectInvalidRouteTxnId(b)
+    if (badTxn) return badTxn
+    const action = String(b.action || '').trim()
+    if (!['retry', 'discard-uncertain', 'acknowledge', 'rollback'].includes(action)) {
+      return { ok: false, message: `未知缓冲恢复动作：${action || '(空)'}`, view: qqMigrationView() }
+    }
+    try {
+      const res = await qqOwnership.resolveRecovery({
+        txnId: String(b.txnId || ''),
+        action,
+        operator: String(b.operator || 'panel-admin'),
+        reason: String(b.reason || ''),
+      })
+      return {
+        ...res,
+        message: res.ok ? `已执行恢复动作（${action}）` : '恢复动作尚未解除暂停',
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        ...(error?.code ? { code: error.code } : {}),
+        message: error?.message || String(error),
+        view: qqMigrationView(),
+        platforms: platformView(),
+      }
+    }
+  })
+  route('/platforms/multi-private', async req => {
+    if (req.method === 'GET') return { ok: true, ...await hub.preflightSharedRecovery() }
+    if (req.method !== 'POST') return { ok: false, message: '仅支持 GET 或 POST' }
+    const body = await readBody(req)
+    if (typeof body.enabled !== 'boolean') return { ok: false, message: 'enabled 必须是布尔值' }
+    const state = hub.sharedStatus()
+    if (body.enabled && !state.available) {
+      const message = state.reason === 'gateway-required'
+        ? '共享私聊需要经多平台网关接入的主账号。旧版直连 QQ 使用普通会话。'
+        : '请先确认 DSH 宿主支持，并绑定唯一的主人主账号'
+      return { ok: false, ...state, message }
+    }
+    setConfig({ ...getConfig(), multiPlatformPrivateSession: body.enabled })
+    return { ok: true, ...hub.sharedStatus(), message: body.enabled ? '已开启多平台私聊' : '已切回普通会话' }
+  })
+  route('/platforms/multi-private/settings', async req => {
+    if (req.method !== 'POST') return { ok: false, message: '仅支持 POST' }
+    const { steerEnabled, steerMaxPerTurn, replyOnSteer, replyOnSteerMode } = await readBody(req)
+    if (typeof steerEnabled !== 'boolean') return { ok: false, message: '允许插入消息必须是布尔值' }
+    if (!Number.isInteger(steerMaxPerTurn) || steerMaxPerTurn < 0 || steerMaxPerTurn > 100) {
+      return { ok: false, message: '每轮最多插入数必须是 0–100 的整数' }
+    }
+    if (replyOnSteer !== undefined && typeof replyOnSteer !== 'boolean') {
+      return { ok: false, message: '插入时先发已生成回复必须是布尔值' }
+    }
+    if (replyOnSteerMode !== undefined && replyOnSteerMode !== 'all' && replyOnSteerMode !== 'first') {
+      return { ok: false, message: '补发范围必须是 all 或 first' }
+    }
+    const nextReplyOnSteer = replyOnSteer === undefined ? (getConfig().sharedReplyOnSteer === true) : replyOnSteer
+    const nextReplyOnSteerMode = replyOnSteerMode === undefined
+      ? (getConfig().sharedReplyOnSteerMode === 'first' ? 'first' : 'all')
+      : replyOnSteerMode
+    setConfig({
+      ...getConfig(),
+      sharedSteerEnabled: steerEnabled,
+      sharedSteerMaxPerTurn: steerMaxPerTurn,
+      sharedReplyOnSteer: nextReplyOnSteer,
+      sharedReplyOnSteerMode: nextReplyOnSteerMode,
+    })
+    return { ok: true, ...hub.sharedStatus(), message: '已保存共享私聊插入设置' }
+  })
+  for (const action of ['prepare', 'confirm']) {
+    route('/platforms/multi-private/legacy/' + action, async req => {
+      if (req.method !== 'POST') return { ok: false, message: '仅支持 POST' }
+      const { mode, token, confirmed } = await readBody(req)
+      if (mode !== 'live' && mode !== 'debug') return { ok: false, message: '请选择正式或调试会话' }
+      try {
+        if (action === 'prepare') return await hub.prepareLegacyHistory(mode)
+        if (confirmed !== true || typeof token !== 'string') return { ok: false, message: '请先核对旧会话并确认归属' }
+        const result = await hub.confirmLegacyHistory(mode, token)
+        return { ...hub.sharedStatus(), ...result }
+      } catch (error) {
+        logger.child('chat').debug('旧共享历史核对失败：', error.message)
+        return { ok: false, message: '暂时无法核对旧会话，请检查 DSH 中的原会话后重试' }
+      }
+    })
+  }
+  route('/platforms/multi-private/recover', async req => {
+    if (req.method !== 'POST') return { ok: false, message: '仅支持 POST' }
+    const { mode, recoverKey } = await readBody(req)
+    if (mode !== 'live' && mode !== 'debug') return { ok: false, message: '请选择正式或调试会话' }
+    const status = hub.sharedStatus(mode)
+    let result
+    if (!status.recoverable) result = { ok: false, reason: status.recoverReason }
+    else if (recoverKey !== undefined && recoverKey !== status.recoverKey) result = { ok: false, reason: 'obsolete' }
+    else result = await hub.recoverSharedFromCheckpoint(mode)
+    const messages = {
+      busy: '共享会话正在处理，请稍后重试',
+      'session-deleted': '原共享会话已删除',
+      'session-unavailable': '暂时无法读取或保存共享会话',
+      'workspace-unavailable': '原共享工作区不可用',
+      'authorization-changed': '主人绑定或授权已变化',
+      'checkpoint-invalid': '当前核验点未指向已保存的轮次',
+      'recover-fork-unavailable': '当前 DSH 无法从该核验点分叉',
+      obsolete: '恢复期间共享会话设置已变化',
+    }
+    return {
+      ...hub.sharedStatus(mode),
+      ok: result.ok,
+      ...(result.ok ? { sessionId: result.sessionId, checkpoint: result.checkpoint } : { recoverReason: result.reason }),
+      message: result.ok ? '已从最近核验点恢复共享会话'
+        : messages[result.reason] || '未能从当前核验点恢复共享会话',
+    }
+  })
+  for (const [action, policy] of [['reset', 'empty'], ['inherit', 'inherit']]) {
+    route('/platforms/multi-private/' + action, async req => {
+      if (req.method !== 'POST') return { ok: false, message: '仅支持 POST' }
+      const { mode } = await readBody(req)
+      if (mode !== 'live' && mode !== 'debug') return { ok: false, message: '请选择正式或调试会话' }
+      if (policy === 'inherit') {
+        const status = hub.sharedStatus(mode)
+        if (!status.available) return { ok: false, message: '当前主账号或宿主不可用' }
+        if (status.sourceAuthorizationChanged) return { ok: false, message: '原会话的主人授权已变化，请从空会话开始' }
+      }
+      hub.resetShared([mode], policy)
+      return { ok: true, ...hub.sharedStatus(), message: policy === 'empty' ? '下一轮将使用空会话' : '下一轮将重新继承主账号历史' }
+    })
+  }
+  const toolsView = async () => ({ ...(await listTools(getConfig)), jobs: toolJobs(), tunnel: tunnelState() })
+  // 外置工具页：检测、手动路径；FFmpeg/Python/uv 支持后台安装/修复。
+  route('/tools', async () => toolsView())
+  route('/tools/refresh', async () => ({ ...(await listTools(getConfig, { fresh: true })), jobs: toolJobs(), tunnel: tunnelState() }))
+  route('/tunnel/start', async () => {
+    const all = await listTools(getConfig, { fresh: true })
+    const exe = all.tools.find((t) => t.id === 'cloudflared')?.path || ''
+    return startQuickTunnel({ port: webPortOf(), exe })
+  })
+  route('/tunnel/stop', async () => stopQuickTunnel())
+  route('/tunnel/status', async () => ({ ok: true, ...tunnelState() }))
+  const toolIds = new Set(['ffmpeg', 'ffprobe', 'python', 'uv', 'git', 'cloudflared'])
+  route('/tools/install', async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!['ffmpeg', 'python', 'uv'].includes(id)) return { ok: false, message: '这个工具不支持自动安装' }
+    const before = toolJobs()[id]
+    if (before && ['starting', 'downloading', 'extracting', 'installing'].includes(before.state)) {
+      return { ok: false, message: '这个工具正在安装，请稍后刷新' }
+    }
+    const savePaths = (paths) => {
+      if (!paths) return
+      const next = getConfig()
+      if (!next.tools || typeof next.tools !== 'object') next.tools = {}
+      if (id === 'ffmpeg' && paths.ffmpeg) {
+        next.tools.ffmpeg = { ...(next.tools.ffmpeg || {}), path: paths.ffmpeg }
+        if (paths.ffprobe) next.tools.ffprobe = { ...(next.tools.ffprobe || {}), path: paths.ffprobe }
+      } else if (id === 'python' && paths.python) {
+        next.tools.python = { ...(next.tools.python || {}), path: paths.python }
+      } else if (id === 'uv' && paths.uv) {
+        next.tools.uv = { ...(next.tools.uv || {}), path: paths.uv }
+      }
+      setConfig(next)
+      clearToolsCache()
+    }
+    runToolInstall(id, { log: logger }).then((result) => {
+      if (result?.ok) savePaths(result)
+    }).catch((error) => logger.warn(`外置工具 ${id} 后台安装异常：${error.message}`))
+    return { ok: true, message: '安装任务已开始，页面会自动刷新状态', jobs: toolJobs() }
+  })
+  route('/tools/test', async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!toolIds.has(id)) return { ok: false, message: '这个工具不能手动指定路径' }
+    const result = await probeTool(id, body.path)
+    return { ...result, id }
+  })
+  route('/tools/path', async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!toolIds.has(id)) return { ok: false, message: '这个工具不能手动指定路径' }
+    const result = await probeTool(id, body.path)
+    if (!result.ok) return { ok: false, message: result.message || '路径不可用', ...result, id }
+    const next = getConfig()
+    if (!next.tools || typeof next.tools !== 'object') next.tools = {}
+    next.tools[id] = { ...(next.tools[id] || {}), path: result.path }
+    setConfig(next)
+    return { ok: true, message: '路径已保存，测试通过', ...result, id, tools: (await listTools(getConfig, { fresh: true })).tools }
+  })
+  route('/tools/reset', async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!toolIds.has(id)) return { ok: false, message: '这个工具不能恢复自动' }
+    const next = getConfig()
+    if (!next.tools || typeof next.tools !== 'object') next.tools = {}
+    next.tools[id] = { ...(next.tools[id] || {}), path: '' }
+    setConfig(next)
+    return { ok: true, message: '已恢复自动查找', tools: (await listTools(getConfig, { fresh: true })).tools }
+  })
+  route('/platforms/add', async (req) => {
+    const b = await readBody(req)
+    const platform = String(b.platform || '').trim()
+    if (!platform) return { ok: false, message: '先选要添加的平台' }
+    if (!platformGateway) ensureGateway()
+    const entry = (platformGateway?.catalog?.() || []).find((x) => x.id === platform)
+    if (!entry) return { ok: false, message: '这个平台端没有注册' }
+    const current = getConfig().platforms || {}
+    if (current[platform]) return { ...platformView(), ok: true, message: '这个平台已经添加过了' }
+    const defaults = { enabled: b.enabled !== false }
+    for (const setting of entry.settings || []) {
+      if (setting.default !== undefined) defaults[setting.key] = setting.default
+    }
+    setConfig(mergeFromPanel(getConfig(), { platforms: { [platform]: defaults } }))
+    try { await platformGateway?.sync?.() } catch (error) { log.warn('添加平台后同步失败：', error.message) }
+    return { ...platformView(), ok: true, message: '平台已添加，请填凭证' }
+  })
+  route('/platforms/toggle', async (req) => {
+    const b = await readBody(req)
+    const instance = String(b.instance || '').trim()
+    const current = getConfig().platforms || {}
+    if (!instance || !current[instance]) return { ok: false, message: '没有这个平台实例' }
+    const enabled = b.enabled !== false
+    setConfig(mergeFromPanel(getConfig(), { platforms: { [instance]: { ...(current[instance] || {}), enabled } } }))
+    try { await platformGateway?.sync?.() } catch (error) { log.warn('切换平台后同步失败：', error.message) }
+    return { ...platformView(), message: enabled ? '平台已启用' : '平台已停用' }
+  })
+  route('/platforms/remove', async (req) => {
+    const b = await readBody(req)
+    const instance = String(b.instance || '').trim()
+    const current = getConfig().platforms || {}
+    if (!instance || !current[instance]) return { ok: false, message: '没有这个平台实例' }
+    const view = await platformView()
+    const inst = (view.instances || []).find((x) => x.instance === instance)
+    if (!inst) return { ok: false, message: '没有这个平台实例' }
+    if (inst.legacy) return { ok: false, message: '旧版直连平台不能从这里移除' }
+    if (inst.enabled) return { ok: false, message: '先停用这个平台，再移除' }
+    if (inst.state === 'connected' || inst.state === 'connecting') {
+      return { ok: false, message: '平台仍然连接中，先停用并等待断开后再移除' }
+    }
+    const next = getConfig()
+    if (!next.platforms || typeof next.platforms !== 'object') return { ok: false, message: '平台配置不存在' }
+    delete next.platforms[instance]
+    setConfig(next)
+    try { await platformGateway?.sync?.() } catch (error) { log.warn('移除平台后同步失败：', error.message) }
+    return { ...(await platformView()), ok: true, message: '平台已移除' }
+  })
+  // 平台卡片折叠是纯面板 UI 状态：写顶层 ui，不碰 platforms，避免触发网关重启。
+  route('/platforms/collapsed', async (req) => {
+    const b = await readBody(req)
+    const instance = String(b.instance || '').trim()
+    const current = getConfig()
+    if (!instance || (!current.platforms?.[instance] && !(instance === defaultPlatform && legacyQqOwnsConnection()))) {
+      return { ok: false, message: '没有这个平台实例' }
+    }
+    const collapsed = b.collapsed === true
+    const next = { ...(current.ui?.platformsCollapsed || {}), [instance]: collapsed }
+    setConfig(mergeFromPanel(current, { ui: { platformsCollapsed: next } }))
+    return { ok: true, ui: { platformsCollapsed: getConfig().ui?.platformsCollapsed || {} } }
+  })
+  route('/platforms/settings', async (req) => {
+    const b = await readBody(req)
+    const instance = String(b.instance || '').trim()
+    const current = getConfig().platforms || {}
+    if (!instance || !current[instance]) return { ok: false, message: '没有这个平台实例' }
+    const patch = b.patch && typeof b.patch === 'object' ? b.patch : {}
+    const entry = (platformGateway?.catalog?.() || []).find((x) => x.id === (current[instance]?.platform || instance))
+    const specs = new Map((entry?.settings || []).map((s) => [s.key, s]))
+    const next = { ...(current[instance] || {}) }
+    for (const [key, raw] of Object.entries(patch)) {
+      if (key === 'enabled') continue
+      const spec = specs.get(key)
+      let value = raw
+      if (spec?.type === 'boolean') value = raw === true || raw === 'true'
+      else if (spec?.type === 'number') value = Number(raw)
+      next[key] = value
+    }
+    setConfig(mergeFromPanel(getConfig(), { platforms: { [instance]: next } }))
+    try { await platformGateway?.sync?.() } catch (error) { log.warn('保存平台设置后同步失败：', error.message) }
+    return { ...platformView(), message: '平台设置已保存' }
+  })
+  route('/platforms/auth/start', async (req) => {
+    const b = await readBody(req)
+    const platform = String(b.platform || '').trim()
+    const method = String(b.method || '').trim()
+    const instance = b.instance !== undefined ? String(b.instance || '').trim() : ''
+    const params = b.params && typeof b.params === 'object' && !Array.isArray(b.params) ? b.params : {}
+    try {
+      const view = await platformAuth.start({
+        platform,
+        ...(instance ? { instance } : {}),
+        method,
+        params,
+      })
+      return { ok: true, ...view }
+    } catch (error) {
+      const detail = error instanceof AuthError
+        ? error.toDetail(redact)
+        : {
+          code: String(error?.code || 'auth-start-failed'),
+          stage: 'auth.begin',
+          message: redact(error?.message || '启动认证失败'),
+          retryable: true,
+          ...(platform ? { platform } : {}),
+        }
+      return { ok: false, state: 'error', error: detail, message: detail.message }
+    }
+  })
+  route('/platforms/auth/poll', async (req) => {
+    const b = await readBody(req)
+    const sessionId = String(b.sessionId || '').trim()
+    try {
+      const view = await platformAuth.poll({ sessionId })
+      if (view.state === 'succeeded') {
+        return { ...platformView(), ...view, ok: true }
+      }
+      if (view.state === 'error') {
+        return {
+          ...(view.error?.stage === 'auth.verify' ? platformView() : {}),
+          ...view,
+          ok: false,
+          message: view.error?.message || view.message,
+        }
+      }
+      return { ...view, ok: true }
+    } catch (error) {
+      const detail = error instanceof AuthError
+        ? error.toDetail(redact)
+        : {
+          code: String(error?.code || 'auth-poll-failed'),
+          stage: 'auth.poll',
+          message: redact(error?.message || '轮询认证状态失败'),
+          retryable: true,
+        }
+      const state = detail.stage === 'auth.qr.expire' ? 'expired' : 'error'
+      return { ok: false, sessionId, state, error: detail, message: detail.message }
+    }
+  })
+  route('/platforms/auth/cancel', async (req) => {
+    const b = await readBody(req)
+    const sessionId = String(b.sessionId || '').trim()
+    const reason = String(b.reason || 'user-cancelled').trim()
+    const view = await platformAuth.cancel({ sessionId, reason })
+    return { ok: true, ...view }
+  })
+  // 向后兼容旧版微信 ClawBot 扫码路由（底层统一委托给 platformAuth）
+  route('/platforms/wechat-clawbot/qr/start', async (req) => {
+    const b = await readBody(req)
+    const instance = String(b.instance || 'wechat-clawbot').trim() || 'wechat-clawbot'
+    try {
+      const view = await platformAuth.start({
+        platform: 'wechat-clawbot',
+        instance,
+        method: 'qr-link',
+        params: {
+          ...(b.baseUrl ? { baseUrl: b.baseUrl } : {}),
+          ...(b.routeTag !== undefined ? { routeTag: b.routeTag } : {}),
+          ...(b.botType ? { botType: b.botType } : {}),
+        },
+      })
+      return {
+        ok: true,
+        sessionId: view.sessionId,
+        instance: view.instance,
+        qrDataUri: view.qrDataUri || '',
+        qrcodeUrl: view.verificationUrl || '',
+        state: 'wait',
+        message: view.message || '请用手机微信扫描二维码，并点击确认登录',
+      }
+    } catch (error) {
+      return { ok: false, message: redact(error?.message || '获取微信登录二维码失败') }
+    }
+  })
+  route('/platforms/wechat-clawbot/qr/status', async (req) => {
+    const b = await readBody(req)
+    const sessionId = String(b.sessionId || '').trim()
+    try {
+      const view = await platformAuth.poll({ sessionId })
+      if (view.state === 'succeeded') {
+        return {
+          ...platformView(),
+          ok: true,
+          state: 'confirmed',
+          botId: String(view.meta?.botId || view.self?.account || ''),
+          baseUrl: String(view.meta?.baseUrl || ''),
+          userId: String(view.meta?.userId || ''),
+          message: view.message || '微信扫码登录成功，已保存凭证并启动连接',
+        }
+      }
+      if (view.state === 'expired') {
+        return { ok: true, state: 'expired', message: view.message || '二维码已过期，请重新生成' }
+      }
+      if (view.state === 'cancelled') {
+        return { ok: false, state: 'expired', message: view.message || '扫码会话已取消，请重新生成二维码' }
+      }
+      if (view.state === 'error') {
+        return { ok: false, message: view.error?.message || view.message || '查询微信扫码状态失败' }
+      }
+      if (view.scanned === true) {
+        return { ok: true, state: 'scaned', message: view.message || '已扫码，请在手机微信上点击确认登录' }
+      }
+      return { ok: true, state: 'wait', message: view.message || '等待手机微信扫码…' }
+    } catch (error) {
+      if (error?.code === 'session-not-found') {
+        return { ok: false, state: 'expired', message: '扫码会话不存在或已过期，请重新生成二维码' }
+      }
+      return { ok: false, message: redact(error?.message || '查询微信扫码状态失败') }
+    }
+  })
+  route('/platforms/claim', async (req) => {
+    const b = await readBody(req)
+    if (identity.owner()) return { ok: false, message: '已经有主人了' }
+    let platform = String(b.platform || '').trim()
+    let account = String(b.account || '').trim()
+    let candidate = null
+    if (!platform || !account) {
+      const latest = [...platformCandidates.values()].sort((a, b) => b.at - a.at)[0]
+      if (!latest) return { ok: false, message: '先让要当主人的账号给机器人发一条私聊' }
+      platform = latest.platform
+      account = latest.account
+      candidate = latest
+    } else {
+      candidate = platformCandidates.get(`${platform}:${account}`) || null
+    }
+    if (!platform || !account) return { ok: false, message: '这个账号还不完整，先让它发一条私聊' }
+    const prevOwner = identity.owner() || ''
+    const prevAccounts = prevOwner ? (identity.accountsOf(prevOwner) || []) : []
+    const person = identity.claimOwner(platform, account)
+    if (candidate?.instance) {
+      try { platformGateway?.routing?.noteAccountInstance?.(candidate.instance, platform, account, Date.now()) } catch {}
+    }
+    syncOwnerPersonId()
+    syncOwnerFallbackOnAccountChange({
+      prevOwner,
+      prevAccounts,
+      allowAutoAppend: true,
+      preferredInstanceByKey: candidate?.instance ? new Map([[`${platform}\0${account}`, candidate.instance]]) : null,
+    })
+    return { ...platformView(), ok: true, person, message: '已把这个账号认成主人' }
+  })
+
+  function validateOwnerFallbackOrder(owner, rawList) {
+    const saved = getConfig().ownerPrimary.fallbackOrder
+    if (rawList === undefined) return { ok: true, list: saved }
+    if (!Array.isArray(rawList)) return { ok: false, message: 'fallbackOrder 必须是数组' }
+    if (rawList.some((item) => !normalizeFallbackOrderList([item]).length)) {
+      return { ok: false, message: '接收优先级包含缺少平台或账号的条目，请修正后再保存' }
+    }
+    const list = normalizeFallbackOrderList(rawList)
+    // 兼容仍会提交完整配置的面板。只有变动后的非空顺位需要校验当前账号归属。
+    if (!list.length || isDeepStrictEqual(list, saved)) return { ok: true, list }
+    if (!owner) return { ok: false, message: '尚未认领主人身份，无法设置接收账号优先级' }
+    const ownerAccounts = identity.accountsOf(owner) || []
+    const allInsts = [...knownPlatformInstances(), ...configuredSelfInstances(getConfig())]
+    for (const item of list) {
+      const exactInst = allInsts.find((x) => x.instance === item.instance)
+      const checkInsts = exactInst ? [exactInst] : allInsts.filter((x) => x.platform === item.platform)
+      if (checkInsts.some((inst) => inst?.self?.account && String(inst.self.account) === item.account)) {
+        return { ok: false, message: '不能把机器人自身账号放入接收优先级列表' }
+      }
+      const owned = ownerAccounts.some((a) => a && a.platform === item.platform && String(a.account) === item.account)
+      if (!owned) {
+        return { ok: false, message: '接收优先级中有账号已解绑或不属于当前主人，请确认后再保存' }
+      }
+    }
+    return { ok: true, list }
+  }
+
+  const buildOwnerAccountOptions = (owner) => {
+    if (!owner) return []
+    const instances = knownPlatformInstances()
+    const options = []
+    for (const acc of identity.accountsOf(owner) || []) {
+      if (!acc?.platform || !acc?.account) continue
+      const matched = instances.filter((x) => x.platform === acc.platform)
+      const knownInstances = platformGateway?.routing?.instancesForAccount?.(acc.platform, acc.account) || []
+      if (!matched.length) {
+        options.push({
+          key: `${acc.platform}:${acc.platform}:${acc.account}`,
+          platform: acc.platform,
+          instance: acc.platform,
+          account: String(acc.account),
+          state: 'stopped',
+          enabled: false,
+          canProactive: true,
+          proactive: null,
+          legacy: false,
+          multiInstance: false,
+          hasInstance: false,
+          observed: knownInstances.includes(acc.platform),
+          knownInstances: [...knownInstances],
+          unlinkedOnInstance: true,
+          selectable: false,
+        })
+        continue
+      }
+      const multiInstance = matched.length > 1
+      for (const inst of matched) {
+        const canProactive = inst.legacy ? true : (!inst.caps || inst.caps.proactive !== 'none')
+        const observed = inst.legacy ? true : knownInstances.includes(inst.instance)
+        const isSelf = Boolean(inst.self?.account && String(inst.self.account) === String(acc.account))
+        const unlinkedOnInstance = !inst.legacy && (isSelf || (knownInstances.length > 0 ? !observed : multiInstance))
+        const selectable = canProactive && !unlinkedOnInstance
+        options.push({
+          key: `${acc.platform}:${inst.instance}:${acc.account}`,
+          platform: acc.platform,
+          instance: inst.instance,
+          account: String(acc.account),
+          state: inst.enabled === false ? 'stopped' : (inst.state || 'disconnected'),
+          enabled: inst.enabled !== false,
+          canProactive,
+          proactive: inst.legacy ? 'free' : (inst.caps?.proactive ?? null),
+          legacy: Boolean(inst.legacy),
+          multiInstance,
+          hasInstance: true,
+          observed,
+          knownInstances: inst.legacy ? [inst.instance] : [...knownInstances],
+          unlinkedOnInstance,
+          selectable,
+        })
+      }
+    }
+    return options
+  }
+
+  route('/platforms/people', async () => {
+    if (!platformGateway) ensureGateway()
+    const mem = use('memory')
+    let ids = []
+    try { ids = mem?.enumeratePeople?.() || [] } catch (error) { log.debug('枚举人物失败：', error.message) }
+    const owner = identity.owner()
+    const idsSet = new Set([...(owner ? [owner] : []), ...ids])
+    const profiles = new Map((mem?.profiles?.() || []).map((p) => [String(p.qq), p]))
+    const list = [...idsSet].map((person) => {
+      const profile = profiles.get(String(person)) || null
+      return {
+        person,
+        name: profile?.name || profile?.alias || '',
+        accounts: identity.accountsOf(person) || [],
+        owner: identity.isOwner(person),
+        fixed: platformGateway?.routing?.fixedPlatform?.(person) || '',
+      }
+    }).sort((a, b) => Number(b.owner) - Number(a.owner) || String(a.person).localeCompare(String(b.person)))
+    return {
+      ok: true,
+      list,
+      owner,
+      platforms: [...new Set(list.flatMap((x) => x.accounts.map((a) => a.platform)))].sort(),
+      ownerPrimary: getConfig().ownerPrimary,
+      ownerAccountOptions: buildOwnerAccountOptions(owner),
+      resolvedProactiveRoute: resolveOwnerRoute({ purpose: 'proactive', record: false }),
+      resolvedSharedProactiveRoute: hub.resolveSharedProactiveRoute({ record: false }),
+      resolvedNoticeRoute: resolveOwnerRoute({ purpose: 'notice', record: false }),
+      resolvedFallbackPreview: computeFallbackPreview(),
+      lastBlockedRoute,
+    }
+  })
+  route('/platforms/chats', async () => {
+    const dir = dataDir('chatlog')
+    let files = []
+    try { files = readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).sort().slice(-3) } catch {}
+    const map = new Map()
+    for (const file of files) {
+      let lines = []
+      try { lines = readFileSync(join(dir, file), 'utf8').split(/\r?\n/) } catch { continue }
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let row
+        try { row = JSON.parse(line) } catch { continue }
+        const addr = row?.chatId ? parseChatId(row.chatId) : null
+        if (!addr || !['private', 'group'].includes(addr.kind)) continue
+        const old = map.get(row.chatId) || { chatId: row.chatId, platform: addr.platform, kind: addr.kind, name: '', last: 0 }
+        if (Number(row.t) >= old.last) {
+          old.last = Number(row.t) || old.last
+          old.name = row.nick || old.name
+          old.text = String(row.text || '').slice(0, 80)
+        }
+        map.set(row.chatId, old)
+      }
+    }
+    return { ok: true, list: [...map.values()].sort((a, b) => b.last - a.last).slice(0, 100) }
+  })
+  route('/platforms/people/merge', async (req) => {
+    const b = await readBody(req)
+    const from = String(b.from || '').trim()
+    const into = String(b.into || '').trim()
+    if (!from || !into || from === into) return { ok: false, message: '要选两个不同的人' }
+    try {
+      const prevOwner = identity.owner() || ''
+      const prevAccounts = prevOwner ? (identity.accountsOf(prevOwner) || []) : []
+      const r = await mergePerson({ from, into, dryRun: b.dryRun !== false, memory: use('memory'), identity, log })
+      if (r?.ok !== false && b.dryRun === false) {
+        syncOwnerPersonId()
+        syncOwnerFallbackOnAccountChange({ prevOwner, prevAccounts, allowAutoAppend: true })
+      }
+      return { ...r, ok: r?.ok !== false, from, into, dryRun: b.dryRun !== false }
+    } catch (error) { return { ok: false, message: error.message } }
+  })
+  route('/platforms/people/unlink', async (req) => {
+    const b = await readBody(req)
+    const platform = String(b.platform || '').trim()
+    const account = String(b.account || '').trim()
+    if (!platform || !account) return { ok: false, message: '缺少平台或账号' }
+    try {
+      const prevOwner = identity.owner() || ''
+      const prevAccounts = prevOwner ? (identity.accountsOf(prevOwner) || []) : []
+      identity.unlink(platform, account)
+      hub?.invalidateSharedSource(platform, account)
+      syncOwnerPersonId()
+      syncOwnerFallbackOnAccountChange({ prevOwner, prevAccounts, allowAutoAppend: false })
+      return { ...(await platformView()), ok: true, message: '已解绑这个账号' }
+    } catch (error) { return { ok: false, message: error.message } }
+  })
+  route('/platforms/people/fixed', async (req) => {
+    const b = await readBody(req)
+    const person = String(b.person || '').trim()
+    if (!platformGateway) ensureGateway()
+    if (person && identity.isOwner(person)) {
+      return { ok: false, message: '主人的主动消息接收账号请到「权限 → 主人」设置主账号' }
+    }
+    if (!person || !platformGateway?.routing?.setFixed) return { ok: false, message: '平台网关还没启动' }
+    platformGateway.routing.setFixed(person, String(b.platform || '').trim())
+    return { ok: true, message: b.platform ? '已固定平台' : '已取消固定平台' }
+  })
+  route('/platforms/owner/primary', async (req) => {
+    const b = await readBody(req)
+    if (!platformGateway) ensureGateway()
+    const patch = {}
+    if (b.mode !== undefined) {
+      const m = String(b.mode || '').trim()
+      if (m !== 'fixed' && m !== 'recent') {
+        return { ok: false, message: 'mode 只能是 fixed 或 recent' }
+      }
+      patch.mode = m
+    }
+    if (b.platform !== undefined) patch.platform = String(b.platform ?? '').trim()
+    if (b.instance !== undefined) patch.instance = String(b.instance ?? '').trim()
+    if (b.account !== undefined) patch.account = String(b.account ?? '').trim()
+    if (b.fallback !== undefined) {
+      if (typeof b.fallback !== 'boolean') return { ok: false, message: 'fallback 必须是布尔值' }
+      patch.fallback = b.fallback
+    }
+    if (b.noticeFallback !== undefined) {
+      if (typeof b.noticeFallback !== 'boolean') return { ok: false, message: 'noticeFallback 必须是布尔值' }
+      patch.noticeFallback = b.noticeFallback
+    }
+    const owner = identity.owner()
+    const order = validateOwnerFallbackOrder(owner, b.fallbackOrder)
+    if (!order.ok) return { ok: false, message: order.message }
+    patch.fallbackOrder = order.list
+    const merged = mergeFromPanel(getConfig(), { ownerPrimary: patch })
+    const nextPref = merged.ownerPrimary
+    const touchesPrimaryTarget = b.mode !== undefined || b.platform !== undefined || b.instance !== undefined || b.account !== undefined
+    if (touchesPrimaryTarget && nextPref.mode === 'fixed' && (nextPref.platform || nextPref.instance || nextPref.account)) {
+      if (!owner) return { ok: false, message: '尚未认领主人身份，无法设置主账号' }
+      const allInsts = knownPlatformInstances()
+      const selfInsts = [...allInsts, ...configuredSelfInstances(getConfig())]
+      let matchedInst = null
+      if (nextPref.instance) {
+        matchedInst = allInsts.find((x) => x.instance === nextPref.instance) || null
+        if (!matchedInst) return { ok: false, message: `找不到平台实例「${nextPref.instance}」` }
+        if (nextPref.platform && matchedInst.platform !== nextPref.platform) {
+          return { ok: false, message: `实例「${nextPref.instance}」不属于平台「${nextPref.platform}」` }
+        }
+      } else if (nextPref.platform) {
+        const samePlat = allInsts.filter((x) => x.platform === nextPref.platform)
+        if (!samePlat.length) return { ok: false, message: `尚未配置平台「${nextPref.platform}」` }
+        matchedInst = samePlat.find((x) => x.enabled && x.state === 'connected' && (x.legacy || !x.caps || x.caps.proactive !== 'none'))
+          || samePlat.find((x) => x.enabled && x.state === 'connected')
+          || samePlat.find((x) => x.legacy || !x.caps || x.caps.proactive !== 'none')
+          || samePlat[0]
+      } else {
+        return { ok: false, message: '指定账号时必须同时指定平台或实例' }
+      }
+      if (matchedInst && !matchedInst.legacy && matchedInst.caps?.proactive === 'none') {
+        return { ok: false, message: '该平台实例仅支持回复，无法设为接收主动消息的主账号' }
+      }
+      const targetPlatform = matchedInst?.platform || nextPref.platform
+      const platAccounts = (identity.accountsOf(owner) || []).filter((a) => a && a.platform === targetPlatform && a.account)
+      if (!platAccounts.length) {
+        return { ok: false, message: `当前主人在「${platformLabel(targetPlatform)}」下没有已绑定账号` }
+      }
+      const samePlatNonLegacy = allInsts.filter((x) => !x.legacy && x.platform === targetPlatform)
+      if (nextPref.account) {
+        const hitAcc = platAccounts.find((a) => String(a.account) === String(nextPref.account))
+        if (!hitAcc) return { ok: false, message: '该账号未绑定在当前主人名下，无法设为主账号' }
+        const checkSelfInsts = matchedInst
+          ? selfInsts.filter((x) => x.instance === matchedInst.instance || x.platform === targetPlatform)
+          : selfInsts.filter((x) => x.platform === targetPlatform)
+        if (checkSelfInsts.some((x) => x?.self?.account && String(x.self.account) === String(nextPref.account))) {
+          return { ok: false, message: '不能把机器人自身账号设为主账号' }
+        }
+        if (matchedInst && !matchedInst.legacy) {
+          const knownInsts = platformGateway?.routing?.instancesForAccount?.(targetPlatform, nextPref.account) || []
+          if ((knownInsts.length > 0 || samePlatNonLegacy.length > 1) && !knownInsts.includes(matchedInst.instance)) {
+            return { ok: false, message: `尚未在实例「${matchedInst.instance}」观测到该账号，请先从该实例发一条私聊` }
+          }
+        }
+      } else if (matchedInst && !matchedInst.legacy && samePlatNonLegacy.length > 1) {
+        const hasObservedAcc = platAccounts.some((a) => {
+          if (matchedInst.self?.account && String(matchedInst.self.account) === String(a.account)) return false
+          const knownInsts = platformGateway?.routing?.instancesForAccount?.(targetPlatform, a.account) || []
+          return knownInsts.includes(matchedInst.instance)
+        })
+        if (!hasObservedAcc) {
+          return { ok: false, message: `尚未在实例「${matchedInst.instance}」观测到主人账号，请先从该实例发一条私聊` }
+        }
+      }
+    }
+    setConfig(merged, '/platforms/owner/primary')
+    const afterOwner = identity.owner()
+    return {
+      ok: true,
+      ownerPrimary: getConfig().ownerPrimary,
+      ownerAccountOptions: buildOwnerAccountOptions(afterOwner),
+      config: publicConfig(getConfig()),
+      resolvedProactiveRoute: resolveOwnerRoute({ purpose: 'proactive', record: false }),
+      resolvedSharedProactiveRoute: hub.resolveSharedProactiveRoute({ record: false }),
+      resolvedNoticeRoute: resolveOwnerRoute({ purpose: 'notice', record: false }),
+      resolvedFallbackPreview: computeFallbackPreview(),
+      lastBlockedRoute,
+      message: '已更新大肥鱼的主账号设置',
+    }
+  })
+  route('/platforms/import/preview', async (req) => {
+    const b = await readBody(req)
+    const source = String(b.source || '').trim()
+    if (!source) return { ok: false, message: '先选 QQ 版数据目录' }
+    try { return { ...(await importFromQQ({ source, dryRun: true, log })), ok: true } } catch (error) { return { ok: false, message: error.message } }
+  })
+  route('/platforms/import', async (req) => {
+    const b = await readBody(req)
+    const source = String(b.source || '').trim()
+    if (!source) return { ok: false, message: '先选 QQ 版数据目录' }
+    try {
+      return { ...(await importFromQQ({ source, dryRun: false, log })), ok: true }
+    } catch (error) {
+      return { ok: false, message: error.message }
+    } finally {
+      hub.invalidateSessionIndex?.()
+    }
+  })
+
   route('/modules/reload', async (req) => {
     const id = String((await readBody(req)).id || '')
     if (!id) { await mods.sync(); return { ok: true, message: '检查过了', list: mods.status() } }
@@ -2830,10 +7168,22 @@ export function apply(ctx) {
   // （模块直接调 api.onebot(...) 的操作不在此列，是真的会执行的）
   const simChat = (b) => {
     const owner = b.as !== 'other'
-    const userId = owner ? cfg.ownerQQ : '10001'
+    const ownerCid = simOwnerChatId()
+    const addr = ownerCid ? parseChatId(ownerCid) : null
+    const requested = String(b.platform || '').trim()
+    const plat = requested || (owner && addr?.platform ? addr.platform : defaultPlatform)
+    const canonical = Boolean(requested) || (plat && plat !== defaultPlatform)
+    const account = owner ? (identity.accountOn(identity.owner(), plat) || addr?.id || String(identity.owner() || 'owner')) : '10001'
+    const userId = account
     const group = b.kind === 'group'
     const groupId = String(b.groupId || cfg.allow.groups[0] || '10002')
-    return { owner, userId, chat: group ? { chatId: `group:${groupId}`, kind: 'group', groupId, userId } : { chatId: `private:${userId}`, kind: 'private', userId } }
+    return {
+      owner,
+      userId,
+      chat: group
+        ? { chatId: canonical ? `${plat}:group:${groupId}` : `group:${groupId}`, ...(plat ? { platform: plat } : {}), kind: 'group', groupId, userId }
+        : { chatId: canonical ? `${plat}:private:${account}` : `private:${account}`, ...(plat ? { platform: plat } : {}), kind: 'private', userId },
+    }
   }
   // 没有文字的（语音条、表情、图片）显示发送备注，比如「[语音·edge] 早呀」
   const sentLines = (sent) => sent.map((s) => ({ chatId: s.chatId, note: s.note, text: s.message.some((seg) => seg.type === 'text') ? s.message.map((seg) => (seg.type === 'text' ? seg.data.text : seg.type === 'reply' ? '' : `[${seg.type}]`)).join('') : s.note }))
@@ -2842,10 +7192,14 @@ export function apply(ctx) {
     const { owner, userId, chat } = simChat(b)
     const text = String(b.text || '')
     const steps = []
-    const msg = { ...chat, nickname: owner ? cfg.ownerName || '主人' : '路人', role: '', messageId: 'sim', text, mentioned: Boolean(b.mentioned), replyId: '', images: [], stickers: [], records: [], forwards: [], raw: { simulated: true } }
+    const msg = { ...chat, sender: { person: owner ? identity.owner() : null, isOwner: owner }, nickname: owner ? cfg.ownerName || '主人' : '路人', role: '', messageId: 'sim', text, mentioned: Boolean(b.mentioned), replyId: '', images: [], stickers: [], records: [], forwards: [], raw: { simulated: true } }
     const { sent } = await hub.capture(async () => {
       if (text) {
-        const cmd = (owner || chat.kind === 'private') && /^\s*[/／]/.test(text) ? parseCommand(text, mods.commands()) : null
+        const simPlat = chat.platform || parseChatId(chat.chatId)?.platform || 'qq'
+        const hidden = simPlat !== 'qq' ? new Set(['diary']) : null
+        const cmd = (owner || chat.kind === 'private') && /^\s*[/／]/.test(text)
+          ? parseCommand(text, mods.commands({ platform: chat.platform, chatId: chat.chatId }), { hidden })
+          : null
         if (cmd && !owner && !canUseDelegatedCommand(cfg, msg, delegatedCommandKey(cmd))) {
           steps.push('这个私聊对象没有使用该命令的权限')
         } else if (cmd && cmd.ext) {
@@ -2877,7 +7231,9 @@ export function apply(ctx) {
     const b = await readBody(req)
     const { owner, userId, chat } = simChat(b)
     const level = owner && chat.kind === 'private' ? 'full' : 'social'
-    const tool = mods.buildTools({ chat, level, sessionId: 'sim' }).find((t) => t.name === b.name)
+    const tool = typeof mods.resolveTool === 'function'
+      ? mods.resolveTool({ chat, level, sessionId: 'sim' }, b.name)
+      : mods.buildTools({ chat, level, sessionId: 'sim' }).find((t) => t.name === b.name)
     if (!tool) return { ok: false, message: `这个场合没有 ${b.name} 这个工具` }
     hub.simulateTurn('sim', [userId])
     const { result, sent } = await hub.capture(() => tool.execute(b.args && typeof b.args === 'object' ? b.args : {}, {}), { simulate: true })
@@ -2911,7 +7267,7 @@ export function apply(ctx) {
     // 先用内置整表（329 条）打底：网关取不到目录时，面板也不会只剩 65 个常用表情
     let byId = new Map(FACE_TABLE.map((f) => [String(f.id), f.name]))
     try {
-      const r = await onebot.call('fetch_sys_faces', {}, { timeoutMs: 8000 })
+      const r = await legacyOnebot()?.call('fetch_sys_faces', {}, { timeoutMs: 8000 })
       const built = buildFaceIndex(r?.packs ? r : r?.data)
       if (built.byId.size) byId = new Map([...byId, ...built.byId])
     } catch (error) {
@@ -2989,9 +7345,11 @@ export function apply(ctx) {
     return { ok: true, message: '恢复成默认头像了', avatar: avatarInfo() }
   })
   route('/avatar/sync-qq', async () => {
+    const client = legacyOnebot()
+    if (!client) return { ok: false, message: qqOwnershipTransfer ? qqTransferMessage : '当前 QQ 网关不支持通过连接页同步头像' }
     const buf = existsSync(AVATAR()) ? readFileSync(AVATAR()) : readFileSync(join(ROOT, 'assets', 'dafeiyu.jpg'))
     try {
-      await onebot.call('set_qq_avatar', { file: 'base64://' + buf.toString('base64') })
+      await client.call('set_qq_avatar', { file: 'base64://' + buf.toString('base64') })
       return { ok: true, message: '已经设成机器人号的 QQ 头像' }
     } catch (error) {
       return { ok: false, message: 'QQ 头像没换成：' + error.message }
@@ -3002,7 +7360,10 @@ export function apply(ctx) {
   log.info(`Aurabot v${VERSION} 已加载｜总开关 ${cfg.enabled ? '开' : '关'}｜试运行 ${cfg.dryRun ? '开' : '关'}｜工作区 ${workspaceDirOf(cfg)}`)
 
   return {
-    hub, onebot, snowluma, getConfig, setConfig, logger, modules: mods, bridge, ready: booted,
+    hub, qqOwnership, snowluma, getConfig, setConfig, logger, modules: mods, bridge, resolveOwnerRoute, routeOwner, proactHealth: () => lastBlockedRoute, ready,
+    get onebot() { return legacyOnebot() },
+    get gateway() { return platformGateway },
+    platformAuth,
     get stickers() { return use('stickers') },
     get qzone() { return use('diary') },
     get mood() { return use('mood') },

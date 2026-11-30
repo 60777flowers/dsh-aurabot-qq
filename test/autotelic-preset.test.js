@@ -40,7 +40,7 @@ function setup(t, { presetIdOverride = false } = {}) {
     fake.dispose()
     if (oldDir === undefined) delete process.env.AURABOT_DATA_DIR
     else process.env.AURABOT_DATA_DIR = oldDir
-    rmSync(root, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
   const run = (opts = {}) => hub.runSystemTurn('autotelic', '自驱测试', '想一想', { timeoutMs: 60_000, ...opts })
   const end = (agent, text = '好了') => {

@@ -15,24 +15,100 @@ window.__ModuleLoader__.load({
     const API = '/aurabot/api'
 
     // ---------------- 小工具 ----------------
-    const get = (p) => fetch(API + p, { cache: 'no-store' }).then((r) => r.json()).catch((e) => ({ ok: false, message: '连不上插件：' + e.message }))
-    // 面板 tab 缓存：GET 结果 30 秒内复用，切 tab 不重复拉；任何 POST 成功或上传后清空。
+    const get = (p, { signal, timeout = 20000 } = {}) => {
+      if (typeof AbortController !== 'function' || typeof setTimeout !== 'function') {
+        return fetch(API + p, { cache: 'no-store', signal }).then(r => r.json())
+          .catch(error => ({ ok: false, message: '连不上插件：' + error.message }))
+      }
+      const ctl = new AbortController()
+      const abort = () => ctl.abort()
+      if (signal?.aborted) abort()
+      else signal?.addEventListener('abort', abort, { once: true })
+      const timer = setTimeout(abort, timeout)
+      return fetch(API + p, { cache: 'no-store', signal: ctl.signal })
+        .then((r) => r.json())
+        .catch((error) => ({ ok: false, message: ctl.signal.aborted ? '读取已取消或超时' : '连不上插件：' + error.message }))
+        .finally(() => {
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', abort)
+        })
+    }
+    // 缓存只留少量近期页面，保存后的旧请求不能重新填充缓存。
     const getCache = new Map()
     const CACHE_TTL = 30000
-    const bustCache = () => getCache.clear()
+    const CACHE_CAPACITY = 40
+    let cacheGeneration = 0
+    const bustCache = () => { cacheGeneration++; getCache.clear() }
     const getCached = (p, force = false) => {
+      const now = Date.now()
+      for (const [key, entry] of getCache) if (now - entry.at >= CACHE_TTL) getCache.delete(key)
       const hit = getCache.get(p)
-      if (!force && hit && Date.now() - hit.at < CACHE_TTL) return Promise.resolve(hit.data)
+      if (!force && hit) {
+        getCache.delete(p)
+        getCache.set(p, hit)
+        return Promise.resolve(hit.data)
+      }
+      const generation = cacheGeneration
       return get(p).then((data) => {
-        if (!data || data.ok !== false) getCache.set(p, { at: Date.now(), data })
+        if (generation === cacheGeneration && data && data.ok !== false) {
+          getCache.set(p, { at: Date.now(), data })
+          while (getCache.size > CACHE_CAPACITY) getCache.delete(getCache.keys().next().value)
+        }
         return data
       })
     }
-    const post = (p, body) =>
-      fetch(API + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
+    const post = (p, body, headers) =>
+      fetch(API + p, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(p === '/save' ? { 'x-aurabot-save-view': 'compact' } : {}), ...headers },
+        body: JSON.stringify(body || {}),
+      })
         .then((r) => r.json())
         .then((data) => { if (!data || data.ok !== false) bustCache(); return data })
         .catch((e) => ({ ok: false, message: '连不上插件：' + e.message }))
+    function pollPanel(task, interval) {
+      const doc = typeof document === 'object' ? document : null
+      let controller = null
+      let pending = false
+      let stopped = false
+      const tick = () => {
+        if (stopped || pending || doc?.visibilityState === 'hidden') return
+        controller = typeof AbortController === 'function' ? new AbortController() : null
+        const signal = controller?.signal
+        pending = true
+        Promise.resolve().then(() => {
+          if (!stopped && !signal?.aborted && doc?.visibilityState !== 'hidden') return task(signal)
+        }).catch(() => {}).finally(() => {
+          controller = null
+          pending = false
+        })
+      }
+      const visibility = () => {
+        if (doc?.visibilityState === 'hidden') controller?.abort()
+        else tick()
+      }
+      tick()
+      const timer = interval ? setInterval(tick, interval) : null
+      doc?.addEventListener?.('visibilitychange', visibility)
+      return () => {
+        stopped = true
+        if (timer != null) clearInterval(timer)
+        doc?.removeEventListener?.('visibilitychange', visibility)
+        controller?.abort()
+      }
+    }
+
+    function afterPanelPaint(task) {
+      if (typeof requestAnimationFrame !== 'function' || typeof cancelAnimationFrame !== 'function') {
+        const timer = setTimeout(task, 0)
+        return () => clearTimeout(timer)
+      }
+      let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(task) })
+      return () => cancelAnimationFrame(frame)
+    }
+
+    const confirmBackupJournalQuarantine = () => window.confirm('将损坏的备份恢复日志移到备份文件夹以保留排查副本？')
+    const quarantineBackupJournal = () => post('/backup/recovery/quarantine', { confirmed: true }, { 'x-aurabot-backup': '1' })
     const clone = (o) => JSON.parse(JSON.stringify(o))
     // 把 publicConfig 的 *Set 标志对应的 secret 字段清空（保留「已设置」状态）。
     // 保存回执的基线只能带脱敏后的 secret 值，否则会把明文长期留在草稿里，
@@ -67,46 +143,380 @@ window.__ModuleLoader__.load({
     // ---------------- 面板轻量读取层（首屏提速，2026-11-16） ----------------
     // 同 URL 在途合并：相同地址只放行一个在途请求，周期轮询重叠时复用同一个 Promise，防止连环打。
     const inflight = new Map()
-    const sharedGet = (p) => {
-      if (inflight.has(p)) return inflight.get(p)
-      const pr = get(p).finally(() => inflight.delete(p))
-      inflight.set(p, pr)
-      return pr
-    }
-    // 轻量 GET（/panel/bootstrap、/panel/pulse、/panel/config）：3 秒截止（AbortController），
-    // 失败按可识别原因归类（超时/启动中/连不上/权限受限），退避节奏由调用方（根组件）控制。
-    // 旧 /state 与各诊断接口不经过这里，保持原有行为。
+    // 请求有逻辑截止时间，AbortSignal 负责尽力取消底层工作。
     const PANEL_READ_TIMEOUT = 3000
-    const panelGet = (p, opts) => {
-      const timeout = (opts && opts.timeout) || PANEL_READ_TIMEOUT
-      const registry = opts && opts.registry
-      const ctl = new AbortController()
-      if (registry) registry.add(ctl)
-      const done = (v) => { clearTimeout(timer); if (registry) registry.delete(ctl); return v }
-      const timer = setTimeout(() => ctl.abort(), timeout)
-      return fetch(API + p, { cache: 'no-store', signal: ctl.signal })
-        .then(async (r) => {
-          const data = await r.json().catch(() => null)
-          if (!data) return done({ ok: false, code: 'CONNECT', message: '暂时连不上插件：响应不是合法 JSON' })
-          if (r.status === 503 && data.code === 'BOOTSTRAPPING') return done({ ok: false, code: 'BOOTSTRAPPING', bootId: data.bootId, message: '插件正在启动' })
-          if (r.status === 401 || r.status === 403) return done({ ok: false, code: 'AUTH', message: '权限受限：当前身份没有打开面板的权限' })
-          if (!r.ok) return done({ ok: false, code: 'CONNECT', message: '暂时连不上插件（HTTP ' + r.status + '）' })
-          return done(data)
-        })
-        .catch((e) => {
-          if (e && e.name === 'AbortError') return done({ ok: false, code: 'TIMEOUT', message: '读取超时（' + Math.round(timeout / 1000) + ' 秒），插件还没有应答' })
-          return done({ ok: false, code: 'CONNECT', message: '暂时连不上插件：' + (e && e.message ? e.message : e) })
-        })
+    const panelNow = () => typeof performance === 'object' && performance && typeof performance.now === 'function'
+      ? performance.now() : Date.now()
+    const panelError = (code, message, extra) => ({ ok: false, code, message, ...extra })
+    const panelTimingRoutes = new Set(['/panel/bootstrap', '/panel/config', '/panel/overview'])
+    const panelTimingErrors = new Set(['AUTH', 'BOOTSTRAPPING', 'CANCELED', 'CONNECT', 'TIMEOUT'])
+    let panelTimingPrefix
+    let panelTimingSequence = 0
+    function panelTimingEnabled() {
+      try { return localStorage.getItem('aurabot.panel-timing') === '1' } catch { return false }
     }
+    function beginPanelTiming(path, startupCycle) {
+      const route = path.split('?', 1)[0]
+      if (!panelTimingRoutes.has(route) || !panelTimingEnabled()) return null
+      panelTimingPrefix ??= Math.random().toString(36).slice(2, 14).padEnd(12, '0')
+      const id = panelTimingPrefix + (++panelTimingSequence).toString(36)
+      const started = panelNow()
+      const record = (event, fields) => {
+        try {
+          console.info('[aurabot:panel-timing]', {
+            traceId: id, path: route, event, at: Date.now(), elapsedMs: Math.round((panelNow() - started) * 10) / 10,
+            ...(startupCycle == null ? {} : { startupCycle }),
+            ...fields,
+          })
+        } catch {}
+      }
+      return { id, path: path + (path.includes('?') ? '&' : '?') + 'trace=' + id, record }
+    }
+    const panelGet = (p, opts) => new Promise((resolve) => {
+      const timeout = (opts && opts.timeout) || PANEL_READ_TIMEOUT
+      const deadline = panelNow() + timeout
+      const registry = opts && opts.registry
+      const ctl = opts?.controller || new AbortController()
+      let settled = false
+      let readingBody = false
+      let timer
+      let trace
+      const done = (result) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        ctl.signal.removeEventListener('abort', canceled)
+        registry?.delete(ctl)
+        if (trace) {
+          const code = panelTimingErrors.has(result?.code) ? result.code : undefined
+          const event = code === 'CANCELED' ? 'cancel' : code === 'TIMEOUT' ? 'timeout' : result?.ok === false ? 'failed' : 'complete'
+          trace.record(event, { stage: readingBody ? 'body' : 'response', ...(code ? { code } : {}) })
+        }
+        resolve(result)
+      }
+      const canceled = () => done(panelError('CANCELED', '已取消读取'))
+      const expire = () => {
+        if (settled) return
+        done(panelError('TIMEOUT', readingBody ? '读取响应正文超时' : '等待插件应答超时', {
+          stage: readingBody ? 'body' : 'response', retryable: true,
+        }))
+        ctl.abort()
+      }
+      const expired = () => {
+        if (panelNow() < deadline) return false
+        expire()
+        return true
+      }
+      if (ctl.signal.aborted) { canceled(); return }
+      if (registry) registry.add(ctl)
+      ctl.signal.addEventListener('abort', canceled, { once: true })
+      trace = beginPanelTiming(p, opts?.startupCycle)
+      timer = setTimeout(expire, timeout)
+      // 在当前任务里发起 fetch，避免极短的打开已经结束后才派发请求。
+      void (async () => {
+        try {
+          trace?.record('dispatch', { timeoutMs: timeout })
+          const r = await fetch(API + (trace?.path ?? p), { cache: 'no-store', signal: ctl.signal })
+          if (settled) return
+          trace?.record('headers', { status: r.status, matched: r.headers?.get?.('X-Aurabot-Trace-Id') === trace.id })
+          if (r.status === 401 || r.status === 403) {
+            done(panelError('AUTH', '权限受限：当前身份没有打开面板的权限'))
+            return
+          }
+          if (expired()) return
+          readingBody = true
+          const transient = [408, 429, 500, 502, 503, 504].includes(r.status)
+          let data
+          try { data = await r.json() }
+          catch (error) {
+            if (settled || expired()) return
+            const malformed = error?.name === 'SyntaxError'
+            done(panelError('CONNECT', malformed ? '插件响应不是合法 JSON' : '读取插件响应正文失败', {
+              stage: 'body', retryable: transient || (r.ok && !malformed),
+            }))
+            return
+          }
+          if (settled || expired()) return
+          if (r.status === 503 && data?.code === 'BOOTSTRAPPING') {
+            done(panelError('BOOTSTRAPPING', '插件正在启动', { bootId: data.bootId, retryable: true }))
+          } else if (!r.ok) {
+            done(panelError('CONNECT', '暂时连不上插件（HTTP ' + r.status + '）', { retryable: transient }))
+          } else if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            done(panelError('CONNECT', '插件响应不是有效对象'))
+          } else done(data)
+        } catch (error) {
+          if (settled || expired()) return
+          done(panelError('CONNECT', '暂时连不上插件：' + (error?.message || error), { retryable: true }))
+        }
+      })()
+    })
     // 轻量 GET 也走在途合并（同一地址同时只有一个在途请求）
     const sharedPanelGet = (p, opts) => {
-      const key = 'panel:' + p
-      if (inflight.has(key)) return inflight.get(key)
-      const pr = panelGet(p, opts).finally(() => inflight.delete(key))
-      inflight.set(key, pr)
+      const jobs = opts?.jobs || inflight
+      if (jobs.has(p)) return jobs.get(p)
+      const pr = panelGet(p, opts).finally(() => {
+        if (jobs.get(p) === pr) jobs.delete(p)
+      })
+      jobs.set(p, pr)
       return pr
     }
-    const bustPanelGet = (p) => { inflight.delete('panel:' + p) }
+    const bustPanelGet = (p, jobs = inflight) => { jobs.delete(p) }
+    const PANEL_STARTUP_HANDOFF_MS = 800
+    const PANEL_STARTUP_SLOW_MS = 1000
+    const PANEL_STARTUP_BUDGET_MS = 5500
+    const PANEL_STARTUP_RETRY_TIMEOUT = 2000
+    const PANEL_FIRST_RECOVERY_MS = 7000
+    const PANEL_RECOVERY_INTERVAL_MS = 15_000
+    const PANEL_INITIAL_PULSE_DELAY_MS = 500
+    const validStartupStamp = (r) => r?.ok === true && typeof r.bootId === 'string' && Boolean(r.bootId)
+      && Number.isInteger(r.configRevision) && r.configRevision >= 0
+    const validStartupConfig = (config) => config && typeof config === 'object' && !Array.isArray(config)
+      && typeof config.setupDone === 'boolean'
+    let panelStartup = null
+    let startupTimingSequence = 0
+    function recordStartupTiming(startupCycle, event, fields) {
+      if (startupCycle == null) return
+      try { console.info('[aurabot:panel-startup]', { startupCycle, event, at: Date.now(), ...fields }) } catch {}
+    }
+
+    function discardPanelStartup() { panelStartup?.dispose() }
+
+    // 保留整个正在进行的初始化周期，重挂载接手请求、退避与原截止时间。
+    function acquirePanelStartup({ onUpdate }) {
+      const reader = { onUpdate, cycle: null }
+      const cycle = panelStartup || (panelStartup = createPanelStartup())
+      cycle.attach(reader)
+      return { release: () => reader.cycle?.release(reader), retry: () => reader.cycle?.retry() }
+    }
+
+    function createPanelStartup() {
+      const started = panelNow()
+      const startupCycle = panelTimingEnabled() ? ++startupTimingSequence : null
+      let mounts = 0
+      let deadline = started + PANEL_STARTUP_BUDGET_MS
+      const readers = new Set()
+      let request = null, failure = null
+      let boot = null, config = null
+      let error = null, invalidated = 0, ready = false, terminal = false, disposed = false
+      let retryUsed = false, scheduled = null, lastRequestAt = -Infinity
+      let recovering = false, recoveryAt = null
+      let retryTimer, idleTimer, slowTimer, deadlineTimer
+      const cycle = { attach, release, retry, dispose }
+      const visible = () => readers.size > 0 && document.visibilityState !== 'hidden'
+      const snapshot = () => ({
+        boot, config, error, ready, terminal, invalidated, recovering, startupCycle,
+        inFlight: Boolean(request), slow: panelNow() >= started + PANEL_STARTUP_SLOW_MS,
+      })
+      const emit = () => { for (const reader of [...readers]) if (readers.has(reader)) reader.onUpdate(snapshot()) }
+      const cancelRequest = () => {
+        request?.abort()
+        request = null
+      }
+      const cleanup = (keepHandoff = false) => {
+        clearTimeout(retryTimer)
+        if (!keepHandoff) clearTimeout(idleTimer)
+        clearTimeout(slowTimer)
+        clearTimeout(deadlineTimer)
+        document.removeEventListener('visibilitychange', onVisibility)
+        cancelRequest()
+      }
+      function dispose() {
+        if (disposed) return
+        disposed = true
+        recordStartupTiming(startupCycle, 'dispose')
+        if (panelStartup === cycle) panelStartup = null
+        cleanup()
+        for (const reader of readers) reader.cycle = null
+        readers.clear()
+      }
+      function finish(result) {
+        terminal = true
+        ready = !result
+        error = result
+        scheduled = null
+        recovering = false
+        recoveryAt = null
+        if (result?.code === 'AUTH') { boot = config = null; invalidated++ }
+        if (ready || result?.code === 'AUTH') {
+          if (panelStartup === cycle) panelStartup = null
+          if (readers.size === 0) { dispose(); return }
+        }
+        cleanup(readers.size === 0 && panelStartup === cycle)
+        emit()
+      }
+      function waitForRecovery(result) {
+        clearTimeout(deadlineTimer)
+        cancelRequest()
+        error = result
+        scheduled = null
+        config = null
+        failure = null
+        retryUsed = true
+        const now = panelNow()
+        recoveryAt = recovering ? now + PANEL_RECOVERY_INTERVAL_MS : Math.max(started + PANEL_FIRST_RECOVERY_MS, now + 250)
+        recordStartupTiming(startupCycle, 'recovery-wait', { waitMs: Math.round(recoveryAt - now) })
+        recovering = true
+        advance()
+      }
+      function expireBudget() {
+        waitForRecovery(panelError('TIMEOUT', '首屏读取超时', { retryable: true }))
+      }
+      function acceptResponse(stage, result) {
+        if (!validStartupStamp(result)) return false
+        if (stage === 'config') {
+          if (!validStartupConfig(result.config)) return false
+          if (readers.size > 0) config = result
+          return true
+        }
+        if (typeof result.setupDone !== 'boolean') return false
+        if (!Object.hasOwn(result, 'config')) {
+          // 旧宿主仍返回原摘要，后续顺序补读配置。
+          boot = result
+          return true
+        }
+        const { config: snapshot, overviewStats, ...summary } = result
+        if (!validStartupConfig(snapshot) || snapshot.setupDone !== summary.setupDone) return false
+        if (readers.size === 0) { dispose(); return true }
+        boot = summary
+        config = { ok: true, bootId: summary.bootId, configRevision: summary.configRevision, config: snapshot, overviewStats }
+        return true
+      }
+      function startRequest(stage, retryRequest = false) {
+        if (!visible() || request || disposed || terminal) return
+        const now = panelNow()
+        if (now >= deadline) return
+        const timeout = Math.min(retryRequest ? PANEL_STARTUP_RETRY_TIMEOUT : PANEL_READ_TIMEOUT, deadline - now)
+        const controller = new AbortController()
+        request = controller
+        lastRequestAt = now
+        const path = stage === 'bootstrap' ? '/panel/bootstrap?config=1' : '/panel/config'
+        recordStartupTiming(startupCycle, 'attempt', { stage, retry: retryRequest, recovering, timeoutMs: Math.round(timeout) })
+        panelGet(path, { controller, timeout, startupCycle }).then((result) => {
+          if (disposed || terminal || request !== controller) return
+          request = null
+          if (result?.code === 'AUTH') { finish(result); return }
+          if (panelNow() >= deadline) { expireBudget(); return }
+          if (!acceptResponse(stage, result)) {
+            failure = {
+              stage, at: panelNow(),
+              error: result?.ok === false ? result : panelError('CONNECT', '首屏接口返回了无效的数据'),
+            }
+          }
+          advance()
+        })
+      }
+      function failStage() {
+        if (!failure.error.retryable) { finish(failure.error); return }
+        if (retryUsed) { waitForRecovery(failure.error); return }
+        retryUsed = true
+        error = failure.error
+        scheduled = { stage: failure.stage, at: failure.at + (error.code === 'BOOTSTRAPPING' ? 500 : 250) }
+        recordStartupTiming(startupCycle, 'retry-wait', { stage: scheduled.stage, waitMs: Math.round(scheduled.at - panelNow()) })
+        advance()
+      }
+      function advance() {
+        if (disposed || terminal) return
+        clearTimeout(retryTimer)
+        const now = panelNow()
+        // 结束首屏等待后，只在面板可见时串行恢复。错过的间隔不补发。
+        if (recoveryAt !== null) {
+          if (!visible() || now < recoveryAt) {
+            if (visible()) retryTimer = setTimeout(advance, recoveryAt - now)
+            emit()
+            return
+          }
+          recoveryAt = null
+          deadline = now + PANEL_STARTUP_BUDGET_MS
+          deadlineTimer = setTimeout(advance, PANEL_STARTUP_BUDGET_MS)
+        }
+        if (now >= deadline) { expireBudget(); return }
+        if (boot && config) {
+          const sameBoot = boot.bootId === config.bootId
+          const newConfig = config.configRevision >= boot.configRevision
+          const sameSetup = Boolean(config.config.setupDone) === boot.setupDone
+          if (sameBoot && newConfig && sameSetup) { finish(null); return }
+          config = null
+          invalidated++
+          if (!sameBoot || !sameSetup) boot = null
+          failure = {
+            stage: boot ? 'config' : 'bootstrap',
+            error: panelError('REVALIDATE', '插件实例或配置版本已变化，正在重新核验', { retryable: true }),
+            at: now,
+          }
+        }
+        if (!visible()) { emit(); return }
+        if (scheduled) {
+          if (scheduled.at > now) retryTimer = setTimeout(advance, scheduled.at - now)
+          else {
+            const { stage } = scheduled
+            scheduled = null
+            failure = null
+            startRequest(stage, true)
+          }
+        } else if (failure) { failStage(); return }
+        else startRequest(boot ? 'config' : 'bootstrap')
+        emit()
+      }
+      function onVisibility() { advance() }
+      function attach(reader) {
+        clearTimeout(idleTimer)
+        reader.cycle = cycle
+        recordStartupTiming(startupCycle, mounts > 0 && readers.size === 0 ? 'handoff' : 'mount',
+          { mount: ++mounts, remainingMs: Math.max(0, Math.round(deadline - panelNow())) })
+        readers.add(reader)
+        if (terminal) reader.onUpdate(snapshot())
+        else advance()
+      }
+      function release(reader) {
+        readers.delete(reader)
+        reader.cycle = null
+        if (readers.size > 0) return
+        recordStartupTiming(startupCycle, 'release', { inFlight: Boolean(request) })
+        // 已完成的配置授权不跨无订阅者的空档。下一挂载可以接手仍在途的请求。
+        config = null
+        clearTimeout(retryTimer)
+        if (panelStartup === cycle) idleTimer = setTimeout(dispose, PANEL_STARTUP_HANDOFF_MS)
+        else dispose()
+      }
+      function retry() {
+        if (disposed || !visible() || ready || error?.code === 'AUTH' || request) return
+        if (recoveryAt !== null) {
+          if (panelNow() - lastRequestAt < 250) return
+          recoveryAt = panelNow()
+          advance()
+          return
+        }
+        if (scheduled) {
+          scheduled.at = panelNow()
+          advance()
+          return
+        }
+        if (!terminal || panelNow() - lastRequestAt < 250) return
+        const subscribers = [...readers]
+        dispose()
+        const next = panelStartup = createPanelStartup()
+        for (const reader of subscribers) next.attach(reader)
+      }
+      document.addEventListener('visibilitychange', onVisibility)
+      slowTimer = setTimeout(emit, PANEL_STARTUP_SLOW_MS)
+      deadlineTimer = setTimeout(advance, PANEL_STARTUP_BUDGET_MS)
+      return cycle
+    }
+
+    const OVERVIEW_PREVIEW_MS = 15_000
+    const overviewCounts = [
+      ['received', '今天收到', '📥'], ['sent', '今天发出', '📤'],
+      ['voice', '语音条', '🎙️'], ['stickers', '表情包', '😺'],
+    ]
+    function bootstrapOverviewStats(stats) {
+      const entries = overviewCounts.map(([key]) => [key, stats?.[key]])
+      return entries.every(([, count]) => Number.isFinite(count) && count >= 0) ? Object.fromEntries(entries) : null
+    }
+    let recentOverview = null
+    const recentOverviewNow = () => recentOverview && Date.now() - recentOverview.at < OVERVIEW_PREVIEW_MS ? recentOverview : null
+    const previewMatches = (entry, response) => entry && entry === recentOverviewNow()
+      && response?.ok === true && response.bootId === entry.bootId && response.configRevision === entry.revision
+    const discardOverviewPreview = (entry = recentOverview) => { if (recentOverview === entry) recentOverview = null }
     // /save 回执的 committedPaths / unchangedPaths 是 JSON Pointer（如 /voice/enabled）；
     // 草稿内部用点路径（voice.enabled），这里换算（~0/~1 转义按 RFC 6901 还原）。
     const ptrToDots = (ptr) => String(ptr || '').split('/').filter(Boolean)
@@ -254,6 +664,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-deep:#9cc4f5;--ab-sea:#6
 @keyframes ab-skel{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .ab-boot-note{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 18px;border:1px solid var(--ab-line);border-radius:14px;background:var(--ab-card)}
 .ab-boot-note.err{border-color:var(--ab-line-2)}
+.ab-boot-note.err ~ .ab-card .ab-skel{animation:none}
 .ab-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .ab-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;font-size:12px;background:var(--ab-card-2);border:1px solid var(--ab-line);color:var(--ab-sub)}
 .ab-dot{width:7px;height:7px;border-radius:50%;background:var(--ab-dim)}
@@ -372,7 +783,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-deep:#9cc4f5;--ab-sea:#6
 .ab-seg button.on{background:var(--ab-foam-2);color:var(--ab-deep);font-weight:600}
 .ab-seg.off{opacity:.45}
 .ab-seg.off button{cursor:not-allowed}
-.ab-note{padding:10px 12px;border-radius:10px;background:var(--ab-foam);color:var(--ab-text);font-size:12.5px;border:1px solid var(--ab-foam-2)}
+.ab-note{padding:10px 12px;border-radius:10px;background:var(--ab-foam);color:var(--ab-text);font-size:12.5px;border:1px solid var(--ab-foam-2);box-sizing:border-box}
 .ab-note.warn{background:rgba(191,135,0,.08);border-color:rgba(191,135,0,.25)}
 .ab-note.err{background:rgba(207,34,46,.07);border-color:rgba(207,34,46,.25)}
 .ab-steps{counter-reset:s;display:flex;flex-direction:column;gap:10px}
@@ -444,6 +855,21 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-deep:#9cc4f5;--ab-sea:#6
 .ab-pm-search .ab-sel{flex:1 1 100px;min-width:0;max-width:100%}
 .ab-pm-search .ab-sel-pop{box-sizing:border-box;min-width:max(100%,160px);max-width:min(320px,calc(100vw - 32px))}
 .ab-pm-search .ab-sel:last-child .ab-sel-pop{left:auto;right:0}
+.ab-prio-list{display:flex;flex-direction:column;gap:6px;width:100%;box-sizing:border-box}
+.ab-prio-list.dragging-active,.ab-prio-list.dragging-active .ab-prio-item.can-drag{cursor:grabbing}
+.ab-prio-item{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--ab-line);border-radius:10px;background:var(--ab-card-2);box-sizing:border-box;width:100%;transition:border-color .12s,opacity .12s,background .12s}
+.ab-prio-item.can-drag{cursor:grab;user-select:none;-webkit-user-select:none}
+.ab-prio-item.pinned{background:var(--ab-foam-2);border-color:color-mix(in srgb,var(--ab-sea) 45%,var(--ab-line))}
+.ab-prio-item.dragging{opacity:.45}
+.ab-prio-item.over{border-color:var(--ab-sea);background:var(--ab-foam);box-shadow:inset 0 0 0 1px var(--ab-sea)}
+.ab-prio-handle{flex:none;color:var(--ab-dim);font-size:13px;line-height:1;user-select:none;letter-spacing:-1px}
+.ab-prio-handle.touch-drag{touch-action:none;padding:4px 6px;margin:-4px -2px}
+.ab-prio-pin{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;color:var(--ab-sea);background:var(--ab-foam);cursor:default}
+.ab-prio-main{flex:1;min-width:0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ab-prio-actions{flex:none;display:flex;align-items:center;gap:4px}
+.ab-prio-excluded{display:flex;flex-direction:column;gap:6px;width:100%;box-sizing:border-box;padding:8px 10px;border:1px dashed var(--ab-line);border-radius:10px;background:var(--ab-card)}
+.ab-prio-excluded-item{display:flex;align-items:center;gap:8px;padding:4px 0;width:100%;box-sizing:border-box}
+@media (max-width:600px){.ab-prio-item,.ab-prio-excluded-item{flex-wrap:wrap}.ab-prio-actions{margin-left:auto;flex-wrap:wrap}}
 .ab-pm-search .ab-sel-opt .tx{white-space:normal;overflow-wrap:anywhere}
 .ab-pm-rows{overflow-y:auto;min-height:0;padding:4px}
 .ab-pm-row{display:flex;align-items:center;gap:10px;width:100%;padding:8px;border:0;border-radius:10px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
@@ -795,10 +1221,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     function Row({ label, hint, children }) {
       return h('div', { className: 'ab-row' }, h('div', { className: 'ab-label' }, h('b', null, label), hint ? h('small', null, hint) : null), h('div', { className: 'ab-ctl' }, children))
     }
-    function Card({ title, desc, icon, right, children, className, collapsible, defaultOpen = true }) {
-      const [open, setOpen] = useState(!collapsible || defaultOpen)
+    function Card({ title, desc, icon, right, children, className, collapsible, defaultOpen = true, open: controlledOpen, onToggle }) {
+      const [openState, setOpenState] = useState(!collapsible || defaultOpen)
+      const open = controlledOpen === undefined ? openState : Boolean(controlledOpen)
+      const toggle = () => {
+        if (!collapsible) return
+        if (onToggle) onToggle()
+        else setOpenState((v) => !v)
+      }
       const head = title ? h('div', { className: 'ab-flex', style: { marginBottom: (desc && open) ? 0 : 10 } },
-        h('h3', { onClick: collapsible ? () => setOpen((v) => !v) : undefined, style: collapsible ? { cursor: 'pointer', userSelect: 'none' } : undefined },
+        h('h3', { onClick: collapsible ? toggle : undefined, style: collapsible ? { cursor: 'pointer', userSelect: 'none' } : undefined },
           icon || null, title,
           collapsible ? h('span', { className: 'ab-muted', style: { marginLeft: 6, fontSize: 11 } }, open ? '▾ 收起' : '▸ 展开') : null),
         h('div', { className: 'ab-spacer' }), right || null) : null
@@ -970,16 +1402,6 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       return {
         sw: (path, extra) => h(Switch, { on: !!getPath(draft, path), onChange: (v) => setDraft(setPath(draft, path, v)), ...(extra || {}) }),
         text: (path, props) => h('input', { className: cx('ab-input', props && props.size), value: getPath(draft, path) ?? '', placeholder: props && props.placeholder, type: (props && props.type) || 'text', onChange: (e) => setDraft(setPath(draft, path, e.target.value)) }),
-        // 密钥字段：publicConfig 只回传空串 + xxxSet，删空输入框会被 mergeFromPanel 当成「没改」；
-        // 已配置时给一个明确的「清空」按钮，写入 null 才是后端的清除信号。
-        secret: (path, props) => {
-          const value = getPath(draft, path)
-          const isSet = Boolean(getPath(draft, `${path}Set`))
-          const input = h('input', { className: cx('ab-input', props && props.size), value: value ?? '', placeholder: value === null ? '保存后清空' : (props && props.placeholder), type: 'password', onChange: (e) => setDraft(setPath(draft, path, e.target.value)) })
-          if (!isSet) return input
-          return h('div', { className: 'ab-flex' }, input,
-            h(Btn, { small: true, kind: 'ghost', onClick: () => setDraft(setPath(draft, path, value === null ? '' : null)) }, value === null ? '撤销' : '清空'))
-        },
         area: (path, props) => h('textarea', { className: cx('ab-input', props && props.size), rows: (props && props.rows) || 3, spellCheck: false, style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 12, lineHeight: 1.5, resize: 'vertical' }, value: getPath(draft, path) ?? '', placeholder: props && props.placeholder, onChange: (e) => setDraft(setPath(draft, path, e.target.value)) }),
         num: (path, props) => h('input', { className: 'ab-input sm', type: 'number', min: props && props.min, max: props && props.max, step: (props && props.step) || 1, value: getPath(draft, path) ?? '', onChange: (e) => setDraft(setPath(draft, path, e.target.value === '' ? '' : Number(e.target.value))) }),
         percent: (path) => h(Range, { min: 0, max: 100, value: pct(getPath(draft, path)), onChange: (v) => setDraft(setPath(draft, path, v / 100)), fmt: (v) => v + '%' }),
@@ -992,6 +1414,22 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         list: (path, props) => h(ListArea, { value: getPath(draft, path) || [], placeholder: props && props.placeholder, numbers: props && props.numbers, onChange: (v) => setDraft(setPath(draft, path, v)) }),
         select: (path, options, props) => h(Select, { value: getPath(draft, path) ?? '', options, onChange: (v) => setDraft(setPath(draft, path, v)), ...(props || {}) }),
         choices: (path, options) => h(Choices, { value: getPath(draft, path), options, onChange: (v) => setDraft(setPath(draft, path, v)) }),
+        // 密钥输入：publicConfig 只回流 *Set、不回流原文；按后端约定空串=没改（保留旧值），
+        // 只有显式 null=清空。把输入框删空不会触发保存，所以已配置时必须给一个清空按钮。
+        secret: (path, props) => {
+          const value = getPath(draft, path)
+          const isSet = Boolean(getPath(draft, `${path}Set`))
+          const input = h('input', {
+            className: cx('ab-input', props && props.size),
+            type: 'password',
+            value: value ?? '',
+            placeholder: value === null ? '保存后清空' : (props && props.placeholder),
+            onChange: (e) => setDraft(setPath(draft, path, e.target.value)),
+          })
+          if (!isSet) return input
+          return h('div', { className: 'ab-flex' }, input,
+            h(Btn, { small: true, kind: 'ghost', onClick: () => setDraft(setPath(draft, path, value === null ? '' : null)) }, value === null ? '撤销' : '清空'))
+        },
       }
     }
 
@@ -999,7 +1437,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     const TABS = [
       { id: 'overview', label: '概览' },
       { id: 'manage', label: '管理功能' },
-      { id: 'connect', label: '连接' },
+      { id: 'platforms', label: '通讯平台' },
       { id: 'character', label: '人格' },
       { id: 'access', label: '权限' },
       { id: 'group', label: '聊天', flag: 'group' },
@@ -1018,6 +1456,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       { id: 'content', label: '内容平台' },
       { id: 'local', label: '本地接口' },
       { id: 'browser', label: '浏览器' },
+      { id: 'tools', label: '外置工具' },
       { id: 'security', label: '安全防护' },
       { id: 'market', label: '模块市场' },
       { id: 'modules', label: '已安装' },
@@ -1036,7 +1475,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       { id: 'self', label: '人设', icon: 'M12 12.5a4.25 4.25 0 1 0 0-8.5 4.25 4.25 0 0 0 0 8.5zM4.5 20.5c.9-3.6 3.9-5.5 7.5-5.5s6.6 1.9 7.5 5.5', tabs: ['character', 'group', 'speakup', 'autotelic', 'mood', 'memory'] },
       { id: 'express', label: '表达', icon: 'M20.5 11.5a8 8 0 0 1-11.7 7.1L4 20l1.4-4.4A8 8 0 1 1 20.5 11.5zM9 13.2s1.1 1.5 3 1.5 3-1.5 3-1.5M9.5 9.6h.01M14.5 9.6h.01', tabs: ['voice', 'stickers', 'imagegen', 'video', 'song', 'pet'] },
       { id: 'platform', label: '平台', icon: 'M3.5 6.5h17v11h-17zM10.5 9.8v4.4l3.8-2.2z', tabs: ['diary', 'content'] },
-      { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['connect', 'model', 'access', 'browser', 'security', 'backup', 'about', 'logs'] },
+      { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['platforms', 'model', 'access', 'browser', 'tools', 'security', 'backup', 'about', 'logs'] },
       { id: 'market', label: '模块', icon: 'M4 9.5 5.5 4h13L20 9.5M4 9.5a2.7 2.7 0 0 0 5.3 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.3 0M5.5 12.5V20h13v-7.5M10 20v-4.5h4V20', tabs: ['market', 'modules', 'local'] },
     ]
     // 自己写的模块：名字像逛平台的放「平台」，其余放「系统」（排在「日志」前面）
@@ -1044,9 +1483,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     const navGroupById = (id) => NAV_GROUPS.find((group) => group.id === id)
     const navGroupOf = (t) => NAV_GROUPS.find((g) => g.tabs.includes(t.id)) || navGroupById(t.navGroup) ||
       (t.ext && PLATFORM_EXT.test(t.label) ? NAV_GROUPS[3] : NAV_GROUPS[4])
-    const navOrder = (g, t) => { const i = g.tabs.indexOf(t.id); return i >= 0 ? i : g.tabs.length - (g.tabs.includes('logs') ? 1.5 : 0) }
+    const navOrder = (g, t) => { if (t.id === 'connect') return 0.5; const i = g.tabs.indexOf(t.id); return i >= 0 ? i : g.tabs.length - (g.tabs.includes('logs') ? 1.5 : 0) }
     const NAV_ALIAS = {
-      overview: '首页 状态', manage: '管理功能 开关 启用 停用 可选功能', connect: 'qq 网关 snowluma onebot 登录 工作区', character: '人设 性格 设定 头像', access: '主人 白名单 权限 群管 改资料',
+      overview: '首页 状态', manage: '管理功能 开关 启用 停用 可选功能', platforms: '通讯平台 平台 QQ 飞书 微信 企业微信 钉钉 桥接 登录 扫码 共享会话', connect: 'qq 网关 snowluma onebot 登录 工作区', tools: '外置工具 ffmpeg python uv git edge-tts', character: '人设 性格 设定 头像', access: '主人 白名单 权限 群管 改资料',
       group: '群聊 发言 白名单 仅模块 主动 窗口 插话 旁听 静默 合并 不回应 不理 屏蔽 黑名单 通用设置 继续回应 回复方式 权限与限制', model: 'ai 大模型 视觉 思考强度', voice: '语音 tts 说话 音色 edge 语音识别 听语音 转文字 asr 语音转文本', stickers: '表情 小黄脸 gif 商城表情',
       imagegen: '画图 图片', video: '视频 生视频 拍视频', diary: '空间 说说 日记', speakup: '搭话 主动 目的引擎 目的 素材 立目标 小闹钟 追问', autotelic: '自驱 自主 后台 账本 审计 做梦 立项', mood: '心情', memory: '记忆 星图 联想 翻一翻 向量 重排 人物 画像 小档案 群印象 梗概 时间轴 相处经验 说话方式', song: '唱歌 翻唱 rvc 点歌',
       content: '内容平台 抖音 b站 bilibili 小黑盒 短视频 私信 刷视频', pet: '桌宠 宠物 悬浮窗 气泡 electron', local: '本地 接口 sd sovits', browser: '浏览器 侧边 侧边栏 ego 共享 独立窗口', security: '安全 防护 ssrf 内网 图片 下载', modules: '扩展 自己写 模板 安全模式', market: '模块 市场 插件 社区 下载 安装 桌宠 抖音 小黑盒 群管', logs: '日志 报错', about: '关于 关于我们 版本 许可 鸣谢 开源', backup: '备份 恢复 换电脑 迁移 导入 导出',
@@ -1054,12 +1493,19 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     const navIcon = (d) => h('svg', { viewBox: '0 0 24 24', 'aria-hidden': true }, h('path', { d }))
     // connections 是平台连接快照数组（平台/实例/连接阶段）；推不出 QQ 网关状态时返回 null、保留旧值不动。
     // 字段按契约语义取 platform/stage；契约未细化的字段形状不猜，推不出来就不改界面状态。
+    const isLegacyConnection = (row) => row?.platform === 'qq' && row.instanceId === 'onebot'
+    const LIGHT_PANEL_TABS = new Set(['overview', 'manage', 'platforms', 'tools', 'group', 'model', 'logs', 'market'])
+    const connectionStage = (stage) => stage === 'verifying' ? 'connecting' : stage === 'disabled' ? 'stopped' : stage
+    const panelPlatforms = (rows) => rows.map(row => {
+      const legacy = isLegacyConnection(row)
+      return { ...row, legacy, instance: legacy ? 'qq' : row.instanceId, state: connectionStage(row.stage) }
+    })
     const connectionsToOnebot = (connections, fallback) => {
       if (!Array.isArray(connections)) return null
-      const qq = connections.find((c) => c && (c.platform === 'qq' || c.platform === 'onebot' || c.id === 'onebot' || c.instanceId === 'onebot'))
+      const qq = connections.find((c) => c && (c.instanceId === 'onebot' || c.id === 'onebot' || c.platform === 'onebot'))
       if (!qq || qq.stage == null) return null
-      const state = { connected: 'connected', connecting: 'connecting', disconnected: 'disconnected', stopped: 'stopped', unconfigured: 'unconfigured' }[qq.stage]
-      return state ? { ...fallback, state } : null
+      const state = { connected: 'connected', verifying: 'connecting', connecting: 'connecting', disconnected: 'disconnected', disabled: 'stopped', stopped: 'stopped', unconfigured: 'unconfigured' }[qq.stage]
+      return state ? { ...fallback, state, ...(qq.login !== undefined ? { login: qq.login } : {}) } : null
     }
 
     function NavBar({ tabs, cur, go, mark, dirtyOf, subRef }) {
@@ -1071,14 +1517,18 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         .map((g) => ({ ...g, list: tabs.filter((t) => navGroupOf(t).id === g.id).sort((a, b) => navOrder(g, a) - navOrder(g, b)) }))
         .filter((g) => g.list.length)
       const curGroup = groups.find((g) => g.list.some((t) => t.id === cur.id)) || groups[0]
-      // 记住每组最后看的那页：点分组时回到那页
+      // 记住每组最后看的那页：点分组时回到那页。临时 QQ详细设置不写入分组记忆。
       useEffect(() => {
-        if (!curGroup || last[curGroup.id] === cur.id) return
+        if (!curGroup || cur.id === 'connect' || last[curGroup.id] === cur.id) return
         const next = { ...last, [curGroup.id]: cur.id }
         setLast(next)
         try { localStorage.setItem('aurabot.navlast', JSON.stringify(next)) } catch (e) {}
       }, [cur.id])
-      const openGroup = (g) => go((g.list.find((t) => t.id === last[g.id]) || g.list[0]).id)
+      const openGroup = (g) => {
+        const remembered = last[g.id] === 'connect' ? '' : last[g.id]
+        const target = g.list.find((t) => t.id === remembered) || g.list.find((t) => t.id !== 'connect') || g.list[0]
+        if (target) go(target.id)
+      }
       const toggleFind = () => { setFind((f) => (f === null ? '' : null)); setHi(0) }
       useEffect(() => {
         const onKey = (e) => {
@@ -1158,7 +1608,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h('div', { style: { marginTop: 6 } }, compat.message),
         h('div', { className: 'ab-flex', style: { marginTop: 8, gap: 8, flexWrap: 'wrap' } },
           h(Btn, { small: true, kind: 'primary', onClick: () => window.open(st.snowluma.downloadPage, '_blank') }, '打开下载页 ↗'),
-          h(Btn, { small: true, onClick: () => go('connect') }, '去连接页看看')))
+          h(Btn, { small: true, onClick: () => go('platforms') }, '去通讯平台看看')))
     }
 
     /** 更新提示：GitHub 上有新版本时给「跟当前系统/形态对应」的命令、链接和更新按钮；刚更新完显示一次这次更新了什么。 */
@@ -1168,12 +1618,18 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [busy, setBusy] = useState(false)
       const [result, setResult] = useState(null)
       useEffect(() => {
-        get('/update/check').then(setUpd).catch(() => {})
+        const controller = new AbortController()
+        const { signal } = controller
+        get('/update/check', { signal }).then((r) => { if (!signal.aborted) setUpd(r) })
         let seen = null
         try { seen = localStorage.getItem('aurabot.seenVersion') } catch (e) {}
-        if (seen && seen !== st.version) get('/changelog').then((r) => r.notes && setNotes(r.notes))
-        // 第一次打开（新安装）不弹更新说明，直接记下当前版本
-        else if (!seen) { try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) {} }
+        if (!seen) {
+          // 第一次打开（新安装）不弹更新说明，直接记下当前版本
+          try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) {}
+        } else if (seen !== st.version) {
+          get('/changelog', { signal }).then((r) => { if (!signal.aborted && r?.notes) setNotes(r.notes) })
+        }
+        return () => controller.abort()
       }, [st.version])
       const dismiss = () => { try { localStorage.setItem('aurabot.seenVersion', st.version) } catch (e) {} setNotes(null) }
       const copy = (text) => { try { navigator.clipboard.writeText(text); toast('复制好了', 'ok') } catch (e) { toast('复制失败，手动选中复制吧', 'err') } }
@@ -1323,14 +1779,31 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               report?.startedAt ? ' 后台用量自 ' + new Date(report.startedAt).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' }) + ' 起记录。' : ''))) : null)
     }
 
-    function Overview({ st, toast, go }) {
+    function overviewStatCards(stats) {
+      return h('div', { className: 'ab-grid ab-g4' }, overviewCounts.map(([key, label, icon]) =>
+        h('div', { key, className: 'ab-card ab-stat' }, h('span', { className: 'ic', 'aria-hidden': true }, icon),
+          h('div', { className: 'n' }, stats?.[key] ?? '—'), h('div', { className: 'l' }, label))))
+    }
+
+    function Overview({ st, toast, go, overviewError, retryOverview }) {
+      const [extrasReady, setExtrasReady] = useState(false)
+      useEffect(() => afterPanelPaint(() => setExtrasReady(true)), [])
       const cfg = st.config
-      const s = st.stats || {}
-      const conn = st.onebot.state === 'connected'
+      const preview = st.overviewPreview && st.overviewPreview === recentOverviewNow() ? st.overviewPreview : null
+      const overviewSettled = !st.partial || st.overviewReady || Boolean(overviewError)
+      const showExtras = extrasReady && (overviewSettled || Boolean(st.overviewStats))
+      const { qqDirectEnabled, qqConnected, mainConnected } = platformConnectionSummary(st)
+      const currentPersona = (st.personas || []).find(p => p.id === cfg.persona?.current)
+      const moodValue = st.mood?.value
+      const sessionCount = st.sessionCount ?? (st.sessions ? Object.keys(st.sessions).filter(k => !k.startsWith('system:')).length : null)
       const quick = (p, body) => async () => { const r = await post(p, body); toast(r.message || (r.ok ? '好了' : '没成功')) }
       return h('div', { className: 'ab-grid' },
-        h(UpdateNotes, { st, toast }),
-        h(ClaimBanner, { st, toast }),
+        showExtras ? h(UpdateNotes, { st, toast }) : null,
+        st.persona?.claimPending && st.personas?.length ? h(ClaimBanner, { st, toast }) : null,
+        st.partial && (!st.overviewReady || overviewError) ? h('div', { className: 'ab-note', role: overviewError ? 'alert' : 'status' },
+          overviewError && (st.overviewReady || preview) ? '概览刷新失败，仍显示上次数据。' + overviewError
+            : overviewError || (preview ? '显示上次概览，正在同步…' : '正在读取概览数据…'),
+          overviewError ? h(Btn, { small: true, onClick: retryOverview }, '重试') : null) : null,
         !cfg.enabled ? h('div', { className: 'ab-note warn' }, '总开关是关着的：大肥鱼现在不会收也不会发任何 QQ 消息。准备好了就在右上角打开。') : null,
         cfg.enabled && cfg.debug ? h('div', { className: 'ab-note warn' },
           '现在是调试：她会照常思考回复，但既不发到 QQ，也不写任何记忆和聊天流水 —— 只出现在日志里。调试期间的对话不会被明天的记忆整理吸收，也不会影响正式上线后的她。',
@@ -1340,21 +1813,21 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         cfg.enabled && cfg.debug ? h(Card, { title: '调试对话', desc: '在这里直接跟她说话：走她的人格和工具，但不经过 QQ、不写记忆。和左侧栏那个调试会话是同一个会话。' }, h(DebugChat, { toast })) : null,
         cfg.enabled && !cfg.debug && cfg.dryRun ? h('div', { className: 'ab-note' }, '现在是试运行：她会照常思考回复，但只写进日志，不会真的发到 QQ。注意试运行**会照常写记忆**；只想试人格、不想留痕迹请切到「调试」。') : null,
         st.outbox && st.outbox.count ? h('div', { className: 'ab-note warn' }, `网关还没就绪：已有 ${st.outbox.count} 条消息排队，连接后会自动补发。`) : null,
-        cfg.enabled && !conn ? h('div', { className: 'ab-note err' }, '还没连上 QQ 网关' + (st.onebot.problem ? '：' + st.onebot.problem + '。' : '。去「连接」标签看看 SnowLuma 有没有装好、启动没有。') + ' ', h('a', { href: '#', onClick: (e) => { e.preventDefault(); go('connect') } }, '去连接 →')) : null,
+        cfg.enabled && qqDirectEnabled && !qqConnected ? h('div', { className: 'ab-note err' }, '还没连上 QQ' + (st.onebot && st.onebot.problem ? '：' + st.onebot.problem + '。' : '。') + ' 去通讯平台检查 QQ 直连配置。', ' ', h('a', { href: '#', onClick: (e) => { e.preventDefault(); go('platforms') } }, '去通讯平台 →')) : null,
+        cfg.enabled && !qqDirectEnabled && !mainConnected ? h('div', { className: 'ab-note err' }, '还没有已连接的通讯平台，当前无法收发消息。', ' ', h('a', { href: '#', onClick: (e) => { e.preventDefault(); go('platforms') } }, '去通讯平台 →')) : null,
         st.outbox && st.outbox.count ? h('div', { className: 'ab-note warn' }, `网关还没就绪：已有 ${st.outbox.count} 条消息排队，连接后会自动补发。`) : null,
-        h('div', { className: 'ab-grid ab-g4' },
-          [['今天收到', s.received, '📥'], ['今天发出', s.sent, '📤'], ['语音条', s.voice, '🎙️'], ['表情包', s.stickers, '😺']].map(([l, n, ic]) => h('div', { key: l, className: 'ab-card ab-stat' }, h('span', { className: 'ic', 'aria-hidden': true }, ic), h('div', { className: 'n' }, n || 0), h('div', { className: 'l' }, l))),
-        ),
-        h(UsageSummary, { sessions: st.sessions }),
+        overviewStatCards(st.stats || st.overviewStats || preview?.stats),
+        showExtras ? h(UsageSummary, { sessions: st.sessions || st.sessionTitles }) : null,
         h('div', { className: 'ab-grid ab-g2' },
           h(Card, { title: 'ta现在', desc: '心情会随聊天起伏，过一阵子慢慢回到平常。' },
-            h('div', { className: 'ab-flex', style: { marginBottom: 8 } }, h('b', null, st.mood.label), h('span', { className: 'ab-muted' }, st.mood.value + ' / 100')),
-            h('div', { className: 'ab-mood' }, h('i', { style: { width: Math.max(4, st.mood.value) + '%' } })),
+            h('div', { className: 'ab-flex', style: { marginBottom: 8 } }, h('b', null, st.mood?.label || '—'),
+              Number.isFinite(moodValue) ? h('span', { className: 'ab-muted' }, moodValue + ' / 100') : null),
+            Number.isFinite(moodValue) ? h('div', { className: 'ab-mood' }, h('i', { style: { width: Math.max(4, moodValue) + '%' } })) : null,
             h('div', { className: 'ab-kv', style: { marginTop: 14 } },
-              h('span', null, '表情库'), h('span', null, st.stickers.count + ' 张'),
-              h('span', null, '下一篇日记'), h('span', null, cfg.diary.enabled ? (st.diary.next || '今天写完了') : '没开'),
-              h('span', null, '人格'), h('span', null, (st.personas.find((p) => p.id === cfg.persona.current) || {}).name || cfg.persona.current),
-              h('span', null, 'QQ 会话'), h('span', null, Object.keys(st.sessions || {}).filter((k) => !k.startsWith('system:')).length + ' 个（在侧栏「Aurabot · QQ」工作区里）'),
+              h('span', null, '表情库'), h('span', null, st.stickers?.count == null ? '—' : st.stickers.count + ' 张'),
+              h('span', null, '下一篇日记'), h('span', null, cfg.diary?.enabled ? (st.diary ? (st.diary.next || '今天写完了') : '—') : '没开'),
+              h('span', null, '人格'), h('span', null, currentPersona?.name || cfg.persona?.current || '—'),
+              h('span', null, 'QQ 会话'), h('span', null, sessionCount == null ? '—' : sessionCount + ' 个（在侧栏「Aurabot · QQ」工作区里）'),
             ),
           ),
           h(Card, { title: '快捷操作', desc: '试一试ta是不是活着。这些操作会真的发到 QQ（试运行时只写日志）。' },
@@ -1368,7 +1841,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               h(Btn, { small: true, kind: 'ghost', onClick: async () => { if (!confirm('把现在所有 QQ 会话归档、让ta从头开始聊？（旧会话在侧栏的归档里还能找到）')) return; const r = await post('/sessions/reset'); toast(r.message) } }, '重新开始所有 QQ 会话')),
           ),
         ),
-        h(RecentLogs, { go }),
+        h(RecentLogs, { go, active: extrasReady }),
       )
     }
 
@@ -1385,7 +1858,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       { key: 'song', label: '翻唱', desc: '用 RVC 翻唱一段发给你。', tab: 'song', flag: 'song.enabled', cli: 'song' },
       { key: 'pet', label: '桌宠', desc: '桌面上的悬浮窗形象，和 QQ 里是同一个她。', tab: 'pet', cli: 'pet' },
       { key: 'diary', label: '空间日记', desc: '自己写日记、发到空间说说。', tab: 'diary', flag: 'diary.enabled', cli: 'diary' },
-      { key: 'platform', label: '内容平台', desc: '逛 B站 / 抖音 / 小黑盒，看内容也能互动。', tab: 'bili', cli: ['bili', 'douyin', 'heybox'] },
+      { key: 'platform', label: '内容平台', desc: '逛 B站 / 抖音 / 小黑盒，看内容也能互动。', tab: 'content', cli: ['bili', 'douyin', 'heybox'] },
       { key: 'purpose', label: '目的引擎', desc: '像人一样主动找你说话：攒素材 → 立目标 → 到点来找你。', tab: 'speakup', flag: 'ext.purpose.enabled', cli: 'purpose' },
       { key: 'autotelic', label: '自驱引擎（实验）', desc: '观察→回味→决策→行动→沉淀，v5 重写，实验性功能。', tab: 'autotelic', flag: 'ext.autotelic.enabled', cli: 'autotelic' },
     ]
@@ -1409,9 +1882,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         const userOff = ms.length ? ms.every((m) => m.enabled === false) : false
         const absent = !ms.length || ms.every((m) => m.availability === 'unloaded')
         // 平台受限：模块声明了 platforms，但当前连接里没有它支持的平台
-        const plats = ms.flatMap((m) => m.platforms || [])
+        const plats = [...new Set(ms.flatMap((m) => m.platforms || []).map((p) => String(p).trim()).filter(Boolean))]
         const conns = ((boot && boot.connections) || []).map((c) => String(c.platform || '').toLowerCase())
-        const limited = plats.length > 0 && conns.length > 0 && !plats.some((p) => conns.includes(String(p).toLowerCase()))
+        const limited = plats.length > 0 && conns.length > 0 && !plats.some((p) => p === '*' || conns.includes(p.toLowerCase()))
         let kind = 'ok'
         let reason = ''
         if (absent) { kind = 'absent' }
@@ -1534,18 +2007,33 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
-    function RecentLogs({ go }) {
+    function RecentLogs({ go, active }) {
       const [items, setItems] = useState(null)
+      const region = useRef(null)
       useEffect(() => {
-        let alive = true
-        const load = () => get('/logs?limit=8&level=info').then((r) => alive && setItems(r.entries || []))
-        load()
-        const t = setInterval(load, 5000)
-        return () => { alive = false; clearInterval(t) }
-      }, [])
-      return h(Card, { title: '最近动态', right: h(Btn, { kind: 'ghost', small: true, onClick: () => go('logs') }, '全部日志 →') },
-        items === null ? h(Empty, { icon: '⏳', text: '加载中…' }) : items.length === 0 ? h(Empty, { text: '还没有动静' }) :
-          h('div', { className: 'ab-logs', style: { maxHeight: 240 } }, items.slice().reverse().map((e, i) => h(LogLine, { key: i, e }))))
+        if (!active) return undefined
+        const start = () => pollPanel(signal => get('/logs?limit=8&level=info', { signal }).then(r => {
+          if (!signal?.aborted && r.ok !== false) setItems(r.entries || [])
+        }), 5000)
+        if (typeof IntersectionObserver !== 'function' || !region.current) return start()
+        let stopped = false
+        let stopPolling
+        const observer = new IntersectionObserver(([entry]) => {
+          if (stopped) return
+          if (entry?.isIntersecting) stopPolling ??= start()
+          else { stopPolling?.(); stopPolling = null }
+        })
+        observer.observe(region.current)
+        return () => {
+          stopped = true
+          observer.disconnect()
+          stopPolling?.()
+        }
+      }, [active])
+      return h('div', { ref: region },
+        h(Card, { title: '最近动态', right: h(Btn, { kind: 'ghost', small: true, onClick: () => go('logs') }, '全部日志 →') },
+          items === null ? h(Empty, { icon: '⏳', text: '加载中…' }) : items.length === 0 ? h(Empty, { text: '还没有动静' }) :
+            h('div', { className: 'ab-logs', style: { maxHeight: 240 } }, items.slice().reverse().map((e, i) => h(LogLine, { key: i, e })))))
     }
 
     function LogLine({ e }) {
@@ -1614,7 +2102,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     function OneBotFields({ draft, f }) {
       return h(Fragment, null,
         h(Row, { label: 'WebSocket 地址', hint: '正向 WebSocket（OneBot v11），收消息靠它，必填。DSH 在 Docker 里的话，要填 DSH 容器能访问到的地址' }, f.text('snowluma.wsUrl', { size: 'wide', placeholder: 'ws://127.0.0.1:3001' })),
-        h(Row, { label: 'WebSocket 令牌', hint: '对方设了 access_token 就填，没设留空' }, f.text('snowluma.wsToken', { type: 'password', placeholder: draft.snowluma.wsTokenSet ? '已保存' : '没有就留空' })),
+        h(Row, { label: 'WebSocket 令牌', hint: '对方设了 access_token 就填，没设留空' }, f.secret('snowluma.wsToken', { placeholder: draft.snowluma.wsTokenSet ? '已保存' : '没有就留空' })),
         h(Row, { label: 'HTTP 地址', hint: '可选。填了就用 HTTP 调接口，不填就都走 WebSocket' }, f.text('snowluma.httpUrl', { size: 'wide', placeholder: 'http://127.0.0.1:3000' })),
         h(Row, { label: 'HTTP 令牌' }, f.text('snowluma.httpToken', { type: 'password', placeholder: draft.snowluma.httpTokenSet ? '已保存' : '没有就留空' })))
     }
@@ -1639,11 +2127,18 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       })
       const [testState, setTestState] = useState({ channel: '', text: '', kind: '' })
       const [qqBind, setQqBind] = useState({ type: '', id: '', status: '', message: '', code: '' })
-      const qqBindTimer = useRef(null)
-      const stopQqBindPolling = () => {
-        if (qqBindTimer.current) { clearInterval(qqBindTimer.current); qqBindTimer.current = null }
+      const qqBindSession = useRef(null)
+      const qqBindLatest = useRef(null)
+      qqBindLatest.current = { channel: ch('qqbot'), saveChannel }
+      const cancelSession = () => {
+        const session = qqBindSession.current
+        qqBindSession.current = null
+        if (!session) return
+        clearTimeout(session.timer)
+        session.controller.abort()
+        if (session.id) void post('/panel/qq-bind/cancel', { id: session.id })
       }
-      useEffect(() => () => stopQqBindPolling(), [])
+      useEffect(() => cancelSession, [])
       const current = NOTICE_CHANNELS.find((c) => c.id === activeChannel) || NOTICE_CHANNELS[0]
       const saveActive = async () => {
         if (typeof saveChannel === 'function') await saveChannel(current.id)
@@ -1661,49 +2156,91 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setTestState({ channel: name, text: '测试通知发送失败：' + (error?.message || error), kind: 'err' })
         }
       }
-      const cancelQqBind = async () => {
-        if (!qqBind.id) return
-        await post('/panel/qq-bind/cancel', { id: qqBind.id })
-        stopQqBindPolling()
-        setQqBind((v) => ({ ...v, status: 'cancelled', message: '已取消绑定' }))
+      const bindingIdentity = ['appId', 'clientSecret', 'apiBase', 'tokenUrl']
+      const cancelQqBind = () => {
+        cancelSession()
+        setQqBind(v => ({ ...v, status: 'cancelled', message: '已取消绑定' }))
+      }
+      const showBinding = (session, binding) => {
+        setQqBind({ type: session.type, id: session.id, status: binding.status, message: binding.message || '',
+          candidateOpenId: binding.candidateOpenId || '' })
+      }
+      const applyBinding = async (session, binding) => {
+        const { channel, saveChannel: saveBoundChannel } = qqBindLatest.current
+        const { type, id, field, initial } = session
+        if ([...bindingIdentity, field].some(key => channel[key] !== initial[key])) {
+          qqBindSession.current = null
+          showBinding(session, { status: 'error', message: '绑定期间机器人配置或目标已更改，未保存；请重新绑定。' })
+          return
+        }
+        showBinding(session, { status: 'saving', message: '正在保存绑定结果…' })
+        let saved = false
+        try { saved = await saveBoundChannel?.('qqbot', { [field]: binding.openId }, { id, type }) === true }
+        catch { /* show failure below */ }
+        if (qqBindSession.current !== session) return
+        qqBindSession.current = null
+        showBinding(session, { status: saved ? 'success' : 'error', message: saved ? '绑定成功，已保存' : '未保存绑定。请先确认配置，再重新绑定。' })
+      }
+      const confirmQqBind = async () => {
+        const session = qqBindSession.current
+        if (!session?.candidate || session.confirming) return
+        session.confirming = true
+        const r = await post('/panel/qq-bind/confirm', { id: session.id, candidateOpenId: session.candidate })
+        if (qqBindSession.current !== session) return
+        if (!r?.ok || !r.binding?.openId) {
+          session.confirming = false
+          showBinding(session, { status: 'candidate', candidateOpenId: session.candidate, message: r?.message || '确认失败，请重试或重新绑定' })
+          return
+        }
+        await applyBinding(session, r.binding)
       }
       const startQqBind = async (type) => {
-        if (qqBind.id && (qqBind.status === 'starting' || qqBind.status === 'waiting')) {
-          await cancelQqBind()
+        if (qqBindSession.current) {
+          if (qqBindSession.current.type === type || qqBindSession.current.confirming || qqBind.status === 'saving') return
+          cancelSession()
+        }
+        const field = type === 'group' ? 'groupOpenId' : 'openId'
+        const initial = clone(qqBindLatest.current.channel)
+        const session = { type, field, initial, controller: new AbortController(), id: '', timer: null }
+        qqBindSession.current = session
+        showBinding(session, { status: 'starting', message: '正在连接 QQ 网关…' })
+        const r = await post('/panel/qq-bind/start', { type, config: initial })
+        if (qqBindSession.current !== session) {
+          if (r?.id) void post('/panel/qq-bind/cancel', { id: r.id })
           return
         }
-        const channel = ch('qqbot')
-        const r = await post('/panel/qq-bind/start', { type, config: channel })
-        if (!r?.ok) {
-          setQqBind({ type, id: '', status: 'error', message: r?.message || '绑定失败' })
+        if (!r?.ok || !r.id) {
+          qqBindSession.current = null
+          showBinding(session, { status: 'error', message: r?.message || '绑定失败' })
           return
         }
-        setQqBind({ type, id: r.id, status: 'starting', message: '正在连接 QQ 网关…', code: '' })
-        stopQqBindPolling()
-        qqBindTimer.current = setInterval(async () => {
-          const s = await get('/panel/qq-bind/status?id=' + encodeURIComponent(r.id))
-          const b = s?.binding
-          if (!b) {
-            stopQqBindPolling()
-            setQqBind({ type, id: r.id, status: 'error', message: s?.message || '绑定流程已失效', code: '' })
+        session.id = r.id
+        const poll = async () => {
+          const s = await get('/panel/qq-bind/status?id=' + encodeURIComponent(session.id), { signal: session.controller.signal, timeout: 5000 })
+          if (qqBindSession.current !== session) return
+          const result = s?.binding
+          if (!result) {
+            cancelSession()
+            showBinding(session, { status: 'error', message: s?.message || '绑定流程已失效' })
             return
           }
-          setQqBind({ type, id: r.id, status: b.status, message: b.message, code: b.code || '' })
-          if (b.status === 'success') {
-            stopQqBindPolling()
-            const field = type === 'group' ? 'groupOpenId' : 'openId'
-            setDraft(setPath(draft, p('qqbot', field), b.openId))
-            const saved = typeof saveChannel === 'function'
-              ? await saveChannel('qqbot', { [field]: b.openId })
-              : false
-            setQqBind({ type, id: r.id, status: 'success', message: saved === false ? '绑定成功，请点击「保存本渠道」' : '绑定成功，已保存', code: '' })
-          } else if (b.status === 'error' || b.status === 'cancelled') {
-            stopQqBindPolling()
-          }
-        }, 1000)
+          if (result.status === 'success' && result.openId) { await applyBinding(session, result); return }
+          showBinding(session, result)
+          if (result.status === 'starting' || result.status === 'waiting') session.timer = setTimeout(poll, 1000)
+          else if (result.status === 'candidate') session.candidate = result.candidateOpenId
+          else qqBindSession.current = null
+        }
+        session.timer = setTimeout(poll, 1000)
+      }
+      const bindingButton = (type, label) => {
+        const active = qqBind.type === type && ['starting', 'waiting', 'candidate'].includes(qqBind.status)
+        return h(Btn, { small: true, kind: 'ghost', disabled: qqBind.status === 'saving',
+          onClick: active ? cancelQqBind : () => startQqBind(type) }, active ? '取消绑定' : label)
       }
       const qqBindStatus = (type) => qqBind.type === type && qqBind.message
-        ? h('div', { className: cx('ab-note', qqBind.status === 'error' ? 'err' : ''), style: { marginTop: 6 } }, qqBind.message)
+        ? h('div', { className: cx('ab-note', qqBind.status === 'error' ? 'err' : ''), style: { marginTop: 6 } }, qqBind.message,
+          qqBind.status === 'candidate' && qqBind.candidateOpenId ? h('div', { className: 'ab-flex' },
+            h('code', { style: { overflowWrap: 'anywhere' } }, qqBind.candidateOpenId), h(Btn, { small: true, onClick: confirmQqBind }, '确认此群')) : null)
         : null
       const common = (name) => h(Fragment, null,
         h(Row, { label: '超时（毫秒）', hint: '500–60000；单个请求的最长等待时间' }, f.num(p(name, 'timeoutMs'), { min: 500, max: 60000, step: 500 })),
@@ -1724,7 +2261,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '启用断联通知' }, f.sw(`${base}.enabled`)),
           h(Row, { label: '去重窗口（秒）', hint: '同一账号 / 实例的重复断开在窗口内只通知一次' }, f.num(`${base}.dedupeWindowSec`, { min: 1, max: 86400, step: 1 })),
           h(Row, { label: '心跳探测（秒）', hint: '0 = 不主动探测；大于 0 时按周期用 get_login_info 探活，超时按心跳超时通知并重连' }, f.num(`${base}.heartbeatSec`, { min: 0, max: 3600, step: 1 })),
-          h(Row, { label: '全局消息模板', hint: '占位符：{time} {account} {instance} {reason} {detail}' }, f.area(`${base}.template`, { rows: 4 }))),
+          h(Row, { label: '全局消息模板', hint: '占位符：{time} {account} {instance} {reason} {detail}' }, f.area(`${base}.template`, { rows: 4 })),
+          h(Btn, { small: true, onClick: () => saveChannel?.('settings') }, '保存通知设置')),
         h('div', { style: { marginTop: 4 } }, h(Seg, {
           value: current.id,
           options: NOTICE_CHANNELS.map((c) => ({ value: c.id, label: c.name })),
@@ -1744,24 +2282,1681 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         current.id === 'qqbot' ? h(Card, { title: current.name, desc: current.desc, right: switchRow('qqbot') },
           h(Row, { label: 'AppID', hint: 'QQ 开放平台官方 Bot 的 AppID' }, f.text(p('qqbot', 'appId'), { size: 'wide', placeholder: '例如 102xxxxxx' })),
           h(Row, { label: 'AppSecret', hint: 'QQ 开放平台官方 Bot 的 AppSecret；已保存的不会回显' }, f.secret(p('qqbot', 'clientSecret'), { placeholder: ch('qqbot').clientSecretSet ? '已保存，不改就留空' : 'QQ 开放平台 AppSecret' })),
-          h(Row, { label: 'C2C 用户 OpenID', hint: '官方 Bot 的私聊 openid；可点右侧按钮自动绑定，与群 OpenID 至少填一个' },
+          h(Row, { label: 'C2C 用户 OpenID', hint: '至少填写一个目标。绑定成功会保存对应 OpenID 和当前填写的机器人身份设置。' },
             h(Fragment, null,
               h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center' } },
                 f.text(p('qqbot', 'openId'), { size: 'wide', placeholder: '用户 openid' }),
-                h(Btn, { small: true, kind: 'ghost', onClick: () => startQqBind('user') }, qqBind.type === 'user' && (qqBind.status === 'starting' || qqBind.status === 'waiting') ? '取消绑定' : '绑定用户 OpenID')),
+                bindingButton('user', '绑定用户 OpenID')),
               qqBindStatus('user'))),
-          h(Row, { label: '群 OpenID', hint: '官方 Bot 的群 group_openid；可点右侧按钮自动绑定，与用户 OpenID 至少填一个' },
+          h(Row, { label: '群 OpenID', hint: '可在群里 @机器人并发送完整验证码；仅收到入群事件时须核对并确认。' },
             h(Fragment, null,
               h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center' } },
                 f.text(p('qqbot', 'groupOpenId'), { size: 'wide', placeholder: '群 group_openid' }),
-                h(Btn, { small: true, kind: 'ghost', onClick: () => startQqBind('group') }, qqBind.type === 'group' && (qqBind.status === 'starting' || qqBind.status === 'waiting') ? '取消绑定' : '绑定群 OpenID')),
+                bindingButton('group', '绑定群 OpenID')),
               qqBindStatus('group'))),
           h(Row, { label: 'API 地址', hint: '默认 https://api.sgroup.qq.com' }, f.text(p('qqbot', 'apiBase'), { size: 'wide', placeholder: 'https://api.sgroup.qq.com' })),
           h(Row, { label: '消息模板', hint: '留空使用全局消息模板' }, f.area(p('qqbot', 'template'), { rows: 3 })),
           common('qqbot'), saveRow()) : null)
     }
 
-    function Connect({ st, draft, setDraft, toast, reload, openWizard, saveChannel, testChannel }) {
+    const PLATFORM_NAMES = { qq: 'QQ', feishu: '飞书', qqbot: 'QQ 官方机器人', 'wechat-clawbot': '微信 ClawBot', dingtalk: '钉钉', wecom: '企业微信', bridge: '通用桥' }
+    const platformLabel = (name) => PLATFORM_NAMES[name] || name || '平台'
+    const ownerTargetText = (t) => {
+      if (!t) return ''
+      const pLabel = platformLabel(t.platform)
+      const instPart = t.instance && t.instance !== t.platform ? `（${t.instance}）` : ''
+      const accPart = t.account ? ` · ${t.account}` : ''
+      return pLabel + instPart + accPart
+    }
+    const ownerPrimaryLabel = (pref) => {
+      const p = pref || {}
+      if (p.mode === 'recent') return '跟随最近私聊平台（recent）'
+      if (!p.platform && !p.instance) return '未单独指定（有 QQ 时优先 QQ，否则跟随最近平台）'
+      const basePlat = p.platform || String(p.instance || '').split('#')[0]
+      return ownerTargetText({ platform: basePlat, instance: p.instance || basePlat, account: p.account })
+    }
+    const isOwnerOptionSelected = (pref, o) => Boolean(
+      pref && o
+      && pref.mode !== 'recent'
+      && pref.platform === o.platform
+      && (o.multiInstance ? pref.instance === o.instance : (!pref.instance || pref.instance === o.instance))
+      && (!pref.account || pref.account === o.account)
+    )
+    const isOwnerOptionSelectable = (o) => {
+      if (!o || o.canProactive === false) return false
+      if (o.hasInstance === false) return false
+      if (o.selectable === false) return false
+      if (o.multiInstance && o.observed === false) return false
+      return true
+    }
+    const ownerOptionKey = (o) => {
+      if (!o || !o.platform || !o.account) return ''
+      const plat = String(o.platform).trim()
+      const inst = String(o.instance || plat).trim() || plat
+      const acc = String(o.account).trim()
+      return `${plat}\0${inst}\0${acc}`
+    }
+    const normalizeOwnerPriorityOrder = (order) => {
+      if (!Array.isArray(order) || !order.length) return []
+      const seen = new Set()
+      const out = []
+      for (const item of order) {
+        const k = ownerOptionKey(item)
+        if (!k || seen.has(k)) continue
+        seen.add(k)
+        const [platform, instance, account] = k.split('\0')
+        out.push({ platform, instance, account })
+      }
+      return out
+    }
+    const splitOwnerPriorityOptions = (options, fallbackOrder, pref = null) => {
+      const opts = Array.isArray(options) ? options.filter((o) => ownerOptionKey(o)) : []
+      const byKey = new Map(opts.map((o) => [ownerOptionKey(o), o]))
+      const saved = normalizeOwnerPriorityOrder(fallbackOrder)
+      const savedKeys = new Set(saved.map(ownerOptionKey))
+      let pinnedOpt = null
+      if (pref && pref.mode !== 'recent' && (pref.platform || pref.instance)) {
+        pinnedOpt = opts.find((o) => isOwnerOptionSelected(pref, o))
+        if (!pinnedOpt) {
+          const pinnedEntry = saved.find((o) => ownerOptionKey(o) === ownerOptionKey(pref))
+            || (pref.instance ? normalizeOwnerPriorityOrder([pref])[0] : null)
+          if (pinnedEntry) pinnedOpt = { ...pinnedEntry, _missingOwnerOption: true, selectable: false }
+        }
+      }
+      const pinnedKey = pinnedOpt ? ownerOptionKey(pinnedOpt) : ''
+      const included = []
+      if (pinnedOpt) {
+        included.push({ ...pinnedOpt, _inSavedOrder: savedKeys.has(pinnedKey), _pinnedPrimary: true })
+      }
+      for (const item of saved) {
+        const k = ownerOptionKey(item)
+        if (k === pinnedKey) continue
+        const option = byKey.get(k) || { ...item, _missingOwnerOption: true, selectable: false }
+        included.push({ ...option, _pinnedPrimary: false })
+      }
+      const excluded = opts.filter((option) => {
+        const key = ownerOptionKey(option)
+        return key !== pinnedKey && !savedKeys.has(key)
+      })
+      return { customActive: saved.length > 0, included, excluded }
+    }
+    const prepareSaveBody = (rawDraft, serverConfig = null) => {
+      const { allow, commandAllow, capabilityAllow, ...body } = rawDraft || {}
+      if (body.ownerPrimary && Array.isArray(body.ownerPrimary.fallbackOrder)) {
+        const normDraftOrder = normalizeOwnerPriorityOrder(body.ownerPrimary.fallbackOrder)
+        const serverOrder = serverConfig?.ownerPrimary?.fallbackOrder
+        if (Array.isArray(serverOrder) && JSON.stringify(normDraftOrder) === JSON.stringify(normalizeOwnerPriorityOrder(serverOrder))) {
+          // 未在面板改动顺位时省略 fallbackOrder，防止覆盖服务端刚自动追加的新绑定账号。
+          const { fallbackOrder: _omit, ...restPrimary } = body.ownerPrimary
+          body.ownerPrimary = restPrimary
+        } else {
+          body.ownerPrimary = { ...body.ownerPrimary, fallbackOrder: normDraftOrder }
+        }
+      }
+      return body
+    }
+    const platformConnectionSummary = (st) => {
+      const cfg = (st && st.config) || {}
+      const conn = Boolean(st && st.onebot && st.onebot.state === 'connected')
+      const rawInsts = Array.isArray(st && st.platforms) && st.platforms.length
+        ? st.platforms
+        : Object.entries(cfg.platforms || {}).map(([k, p]) => ({
+          instance: k,
+          platform: (p && p.platform) || String(k).split('#')[0] || k,
+          enabled: Boolean(p && p.enabled !== false),
+          legacy: k === 'qq' && Boolean(cfg.enabled),
+          state: 'stopped',
+        }))
+      const extEnabled = rawInsts.filter((x) => !x.legacy && x.platform !== 'qq' && x.enabled !== false)
+      const hasExternalPlatform = extEnabled.length > 0
+      const anyExternalConnected = extEnabled.some((x) => x.state === 'connected')
+      const qqRequired = Boolean(cfg.botQQ) || !hasExternalPlatform
+      const qqInsts = rawInsts.filter((x) => x.instance === 'qq')
+      // 默认 QQ 的“直连”包括旧版 legacy onebot 和迁移后的网关 qq；qq#2 不算主 QQ。
+      const qqDirectEnabled = qqInsts.some((x) => x.legacy || x.enabled !== false)
+        || Boolean(cfg.platforms && cfg.platforms.qq && cfg.platforms.qq.enabled !== false)
+      const qqConnected = Boolean((st && st.onebot && st.onebot.state === 'connected')
+        || qqInsts.some((x) => x.enabled !== false && x.state === 'connected'))
+      const qqInstance = qqInsts.find((x) => x.legacy) || qqInsts.find((x) => x.enabled !== false) || null
+      const qqBackend = qqDirectEnabled
+        ? String((qqInstance && qqInstance.legacy ? cfg.gateway : (cfg.platforms && cfg.platforms.qq && cfg.platforms.qq.backend)) || (cfg.gateway === 'onebot' ? 'onebot' : 'snowluma'))
+        : ''
+      const ownerPlatform = cfg.ownerPrimary && cfg.ownerPrimary.platform
+      const preferredExternal = extEnabled.find((x) => x.platform === ownerPlatform) || extEnabled[0] || null
+      const mainPlatform = qqDirectEnabled ? 'qq' : (preferredExternal && preferredExternal.platform) || ''
+      const mainConnected = qqDirectEnabled ? qqConnected : Boolean(preferredExternal && preferredExternal.state === 'connected')
+      return { conn, hasExternalPlatform, anyExternalConnected, qqRequired, qqDirectEnabled, qqConnected, qqBackend, mainPlatform, mainConnected }
+    }
+
+    const TOOL_STATUS = { ready: '已就绪', missing: '未找到', invalid: '不可用' }
+    const TOOL_SOURCE = { auto: '自动检测', legacy: '旧 B 站设置', config: '手动指定', managed: '托管安装' }
+
+    /** U1：外置工具页。检测 + 手动路径 + 测试 + 恢复自动；下载/修复在下一阶段接。 */
+    function Tools({ toast }) {
+      const [data, setData] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [drafts, setDrafts] = useState({})
+      const [feedback, setFeedback] = useState({})
+      const [acting, setActing] = useState('')
+      const [tunnelBusy, setTunnelBusy] = useState(false)
+      const load = (manual = false) => {
+        if (manual) setBusy(true)
+        return get(manual ? '/tools/refresh' : '/tools').then((r) => setData(r)).catch((error) => {
+          if (manual) toast(error.message || '检测失败', 'err')
+        }).finally(() => setBusy(false))
+      }
+      useEffect(() => pollPanel(signal => get('/tools', { signal }).then(r => {
+        if (!signal?.aborted && r.ok !== false) setData(r)
+      }), 5000), [])
+      const tools = (data && data.tools) || []
+      useEffect(() => {
+        setDrafts((prev) => {
+          const next = { ...prev }
+          for (const tool of tools) if (!(tool.id in next)) next[tool.id] = tool.path || ''
+          return next
+        })
+      }, [data])
+      const setDraft = (id, value) => setDrafts((prev) => ({ ...prev, [id]: value }))
+      const say = (id, message, ok) => {
+        setFeedback((prev) => ({ ...prev, [id]: { message, ok } }))
+        if (message) toast(message, ok === false ? 'err' : 'ok')
+      }
+      const test = async (tool) => {
+        setActing('test:' + tool.id)
+        try {
+          const r = await post('/tools/test', { id: tool.id, path: drafts[tool.id] || '' })
+          say(tool.id, r.message || (r.ok ? `测试通过${r.version ? ' · ' + r.version : ''}` : '测试失败'), r.ok)
+        } finally { setActing('') }
+      }
+      const save = async (tool) => {
+        setActing('save:' + tool.id)
+        try {
+          const r = await post('/tools/path', { id: tool.id, path: drafts[tool.id] || '' })
+          if (r.ok) {
+            if (r.tools) setData({ ...(data || {}), tools: r.tools })
+            setDraft(tool.id, r.path || drafts[tool.id] || '')
+          }
+          say(tool.id, r.message || (r.ok ? '路径已保存' : '保存失败'), r.ok)
+        } finally { setActing('') }
+      }
+      const reset = async (tool) => {
+        setActing('reset:' + tool.id)
+        try {
+          const r = await post('/tools/reset', { id: tool.id })
+          if (r.ok) {
+            setDraft(tool.id, '')
+            if (r.tools) setData({ ...(data || {}), tools: r.tools })
+          }
+          say(tool.id, r.message || (r.ok ? '已恢复自动查找' : '恢复失败'), r.ok)
+        } finally { setActing('') }
+      }
+      const install = async (tool) => {
+        setActing('install:' + tool.id)
+        try {
+          const r = await post('/tools/install', { id: tool.id })
+          say(tool.id, r.message || (r.ok ? '安装任务已开始' : '安装失败'), r.ok)
+          if (r.ok) load(true)
+        } finally { setActing('') }
+      }
+      const jobs = (data && data.jobs) || {}
+      const tunnel = (data && data.tunnel) || {}
+      const startTunnel = async () => {
+        setTunnelBusy(true)
+        try {
+          const r = await post('/tunnel/start', {})
+          if (r.ok) {
+            setData((prev) => ({ ...(prev || {}), tunnel: r }))
+            toast('Quick Tunnel 已启动', 'ok')
+          } else toast(r.message || 'Quick Tunnel 启动失败', 'err')
+        } finally { setTunnelBusy(false) }
+      }
+      const stopTunnel = async () => {
+        setTunnelBusy(true)
+        try {
+          const r = await post('/tunnel/stop', {})
+          if (r.ok) setData((prev) => ({ ...(prev || {}), tunnel: r }))
+          toast(r.ok ? 'Quick Tunnel 已停止' : (r.message || '停止失败'), r.ok ? 'ok' : 'err')
+        } finally { setTunnelBusy(false) }
+      }
+      const copyTunnel = async () => {
+        if (!tunnel.callback) return
+        try { await navigator.clipboard.writeText(tunnel.callback); toast('回调地址已复制', 'ok') } catch (error) { toast('复制失败，请手动复制', 'err') }
+      }
+      return h('div', { className: 'ab-grid' },
+        h(Card, { title: '外置工具', desc: '工具被多个功能共用。手动路径会先测试，通过后才保存；FFmpeg/Python/uv 可以后台下载或一键修复。', right: h(Btn, { small: true, disabled: busy, onClick: () => load(true) }, busy ? '检测中…' : '重新检测') },
+          h('div', { className: 'ab-small ab-muted' }, '可以填 exe 完整路径，也可以填安装目录。工具缺失时对应功能会给出明确提示；不影响其他功能。')),
+        h(Card, { title: 'Cloudflare Quick Tunnel', desc: '给 QQ 官方机器人 Webhook 临时生成公网 HTTPS 地址。关闭窗口或停止后地址失效；只建议测试时使用。', right: h('span', { className: cx('ab-badge', tunnel.status === 'running' ? 'ok' : tunnel.status === 'error' ? 'err' : 'warn') }, tunnel.status === 'running' ? '运行中' : tunnel.status === 'starting' ? '启动中' : tunnel.status === 'error' ? '失败' : '未启动') },
+          h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h(Btn, { small: true, kind: 'primary', disabled: tunnelBusy || tunnel.status === 'running', onClick: startTunnel }, tunnelBusy ? '处理中…' : '启动 Quick Tunnel'),
+            h(Btn, { small: true, kind: 'ghost', disabled: tunnelBusy || tunnel.status !== 'running', onClick: stopTunnel }, '停止'),
+            tunnel.callback ? h(Btn, { small: true, onClick: copyTunnel }, '复制回调地址') : null),
+          tunnel.callback ? h('div', { className: 'ab-small', style: { marginTop: 8, wordBreak: 'break-all' } }, h('code', null, tunnel.callback)) : null,
+          tunnel.callback ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 4 } }, '把它填到 QQ 开放平台「开发设置 → 回调配置」。') : null,
+          tunnel.status === 'error' && tunnel.error ? h('div', { className: 'ab-small', style: { marginTop: 6, color: 'var(--ab-err)' } }, tunnel.error) : null,
+          h('div', { className: 'ab-small ab-muted', style: { marginTop: 6 } }, 'Quick Tunnel 会临时暴露整个 DSH 面板，测试完请停止。'),
+        ),
+        tools.map((tool) => {
+          const editable = tool.id !== 'edge-tts'
+          const act = (kind) => acting === `${kind}:${tool.id}`
+          const feedbackForTool = feedback[tool.id]
+          const job = jobs[tool.id]
+          const jobBusy = job && ['starting', 'downloading', 'extracting', 'installing'].includes(job.state)
+          const canInstall = ['ffmpeg', 'python', 'uv'].includes(tool.id)
+          return h(Card, {
+            key: tool.id,
+            title: tool.label,
+            right: h('span', { className: cx('ab-badge', tool.status === 'ready' ? 'ok' : tool.status === 'missing' ? 'err' : 'warn') }, TOOL_STATUS[tool.status] || tool.status),
+          },
+            h(Row, { label: '版本' }, h('span', null, tool.version || '—')),
+            h(Row, { label: '当前路径' }, h('code', { className: 'ab-small', style: { wordBreak: 'break-all' } }, tool.path || '未找到')),
+            h(Row, { label: '来源' }, h('span', null, TOOL_SOURCE[tool.source] || tool.source || '—')),
+            h(Row, { label: '被这些功能使用' }, h('span', { className: 'ab-small' }, (tool.usedBy || []).join(' · ') || '—')),
+            editable ? h('div', { style: { marginTop: 10 } },
+              h('div', { className: 'ab-small ab-muted', style: { marginBottom: 4 } }, '手动指定路径（留空恢复自动）'),
+              h('div', { className: 'ab-flex', style: { gap: 6, flexWrap: 'wrap' } },
+                h('input', {
+                  className: 'ab-input', style: { flex: '1 1 320px', minWidth: 220 },
+                  value: drafts[tool.id] || '', placeholder: tool.path || '例如 C:\\ffmpeg\\bin\\ffmpeg.exe 或 C:\\ffmpeg',
+                  onChange: (e) => setDraft(tool.id, e.target.value),
+                  onKeyDown: (e) => { if (e.key === 'Enter') save(tool) },
+                }),
+                h(Btn, { small: true, disabled: Boolean(acting) || !(drafts[tool.id] || '').trim(), onClick: () => test(tool) }, act('test') ? '测试中…' : '测试'),
+                h(Btn, { small: true, kind: 'primary', disabled: Boolean(acting) || !(drafts[tool.id] || '').trim(), onClick: () => save(tool) }, act('save') ? '保存中…' : '使用此路径'),
+                h(Btn, { small: true, kind: 'ghost', disabled: Boolean(acting) || !String(tool.source === 'config' ? drafts[tool.id] : '').trim(), onClick: () => reset(tool) }, act('reset') ? '恢复中…' : '恢复自动'),
+              ),
+              feedbackForTool ? h('div', { className: 'ab-small', style: { marginTop: 6, color: feedbackForTool.ok === false ? 'var(--ab-err)' : 'var(--ab-sub)' } }, feedbackForTool.message) : null,
+            ) : null,
+            canInstall ? h('div', { style: { marginTop: 10 } },
+              h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                h(Btn, {
+                  small: true, kind: tool.status === 'ready' ? 'ghost' : 'primary',
+                  disabled: Boolean(acting) || jobBusy,
+                  onClick: () => install(tool),
+                }, jobBusy ? '安装中…' : act('install') ? '启动中…' : tool.id === 'ffmpeg' ? (tool.status === 'ready' ? '重新安装 FFmpeg' : '下载安装 FFmpeg') : '一键修复'),
+                job?.message ? h('span', { className: 'ab-small', style: { color: job.state === 'error' ? 'var(--ab-err)' : 'var(--ab-sub)' } }, job.message + (job.progress ? ` · ${job.progress}%` : '')) : null,
+              ),
+            ) : null,
+            tool.detail && tool.status !== 'ready' ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 8, wordBreak: 'break-word' } }, tool.detail) : null,
+          )
+        }),
+        !tools.length ? h(Card, null, h(Empty, { icon: '🧰', text: '正在检测外置工具…' })) : null,
+      )
+    }
+
+    const AUTH_DISPLAY_STATES = ['qr_ready', 'device_code_ready', 'polling', 'slow_down', 'domain_switched']
+
+    /**
+     * 平台认证纯轮询调度器（不依赖 React 状态字段变化，递归 setTimeout 持续驱动并支持断网退避重试）。
+     */
+    function createAuthPollLoop({
+      sessionId,
+      initialDelayMs = 2000,
+      pollFn,
+      onUpdate,
+      onComplete,
+      onError,
+      schedule = setTimeout,
+      cancelSchedule = clearTimeout,
+      maxConsecutiveErrors = 5,
+    } = {}) {
+      let stopped = false
+      let timer = null
+      let currentDelayMs = Math.max(500, Number(initialDelayMs) || 2000)
+      let consecutiveErrors = 0
+
+      const clearTimer = () => {
+        if (timer !== null) {
+          try { cancelSchedule(timer) } catch {}
+          timer = null
+        }
+      }
+
+      const scheduleNext = (delayMs) => {
+        if (stopped) return
+        clearTimer()
+        const waitMs = Math.max(500, Number(delayMs) || currentDelayMs || 2000)
+        timer = schedule(() => {
+          timer = null
+          return tick()
+        }, waitMs)
+      }
+
+      const handleTransientError = (message) => {
+        if (stopped) return
+        consecutiveErrors++
+        if (consecutiveErrors >= Math.max(1, Number(maxConsecutiveErrors) || 5)) {
+          stopped = true
+          clearTimer()
+          onError && onError({
+            ok: false,
+            state: 'error',
+            error: { code: 'network-poll-failed', stage: 'auth.poll', retryable: true, message },
+            message,
+          })
+          return
+        }
+        const backoffMs = Math.min(10_000, currentDelayMs * Math.min(3, consecutiveErrors + 1))
+        onUpdate && onUpdate({
+          transientError: true,
+          message: `网络或宿主暂不可达，将在 ${Math.ceil(backoffMs / 1000)} 秒后重试（${consecutiveErrors}/${maxConsecutiveErrors}）：${message}`,
+        })
+        scheduleNext(backoffMs)
+      }
+
+      async function tick() {
+        if (stopped) return
+        let r
+        try {
+          r = await pollFn(sessionId)
+        } catch (err) {
+          handleTransientError(err?.message || '轮询请求异常')
+          return
+        }
+        if (stopped) return
+        if (!r || typeof r !== 'object') {
+          handleTransientError('轮询返回格式无效')
+          return
+        }
+        // post() 在网络异常时会 resolve `{ ok: false, message: '连不上插件：...' }`（无 state 且无 error），需退避重调而不是静默卡死
+        if (!r.state && r.ok === false && !r.error) {
+          handleTransientError(r.message || '连接插件失败')
+          return
+        }
+        if (r.state === 'succeeded') {
+          stopped = true
+          clearTimer()
+          onComplete && onComplete(r)
+          return
+        }
+        if (r.state === 'expired' || r.state === 'cancelled' || r.state === 'error' || r.ok === false) {
+          stopped = true
+          clearTimer()
+          onError && onError(r)
+          return
+        }
+        consecutiveErrors = 0
+        if (Number.isFinite(Number(r.pollIntervalMs)) && Number(r.pollIntervalMs) > 0) {
+          currentDelayMs = Math.max(500, Number(r.pollIntervalMs))
+        }
+        onUpdate && onUpdate(r)
+        scheduleNext(currentDelayMs)
+      }
+
+      return {
+        start() {
+          if (stopped || !sessionId) return
+          scheduleNext(currentDelayMs)
+        },
+        stop() {
+          if (stopped) return
+          stopped = true
+          clearTimer()
+        },
+        isStopped() {
+          return stopped
+        },
+      }
+    }
+
+    function PlatformAuthQrBox({
+      platform,
+      instance,
+      method = 'qr-link',
+      params = {},
+      hasToken = false,
+      startLabel = '扫码登录',
+      restartLabel = '重新扫码登录',
+      readyHint = '请使用手机扫描二维码或打开授权链接完成认证',
+      savedHint = '已保存凭证（会话过期或换号时可点此重新认证）',
+      alt = '平台登录二维码',
+      toast,
+      onConfirmed,
+      onError,
+    }) {
+      const [session, setSession] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const activeSidRef = useRef('')
+      const unmountedRef = useRef(false)
+      const pollLoopRef = useRef(null)
+      const initialDelayRef = useRef(2000)
+      const callbacksRef = useRef({ toast, onConfirmed, onError })
+      callbacksRef.current = { toast, onConfirmed, onError }
+
+      const stopPollLoop = () => {
+        if (pollLoopRef.current) {
+          pollLoopRef.current.stop()
+          pollLoopRef.current = null
+        }
+      }
+
+      const cancelRemote = useCallback((sid, reason = 'cancelled') => {
+        if (!sid) return Promise.resolve()
+        if (activeSidRef.current === sid) activeSidRef.current = ''
+        return post('/platforms/auth/cancel', { sessionId: sid, reason }).catch(() => {})
+      }, [])
+
+      useEffect(() => {
+        unmountedRef.current = false
+        return () => {
+          unmountedRef.current = true
+          stopPollLoop()
+          const sid = activeSidRef.current
+          if (sid) {
+            activeSidRef.current = ''
+            post('/platforms/auth/cancel', { sessionId: sid, reason: 'unmount' }).catch(() => {})
+          }
+        }
+      }, [])
+
+      const activeSessionId = session?.sessionId && AUTH_DISPLAY_STATES.includes(session.state)
+        ? session.sessionId
+        : ''
+
+      useEffect(() => {
+        stopPollLoop()
+        if (!activeSessionId) return undefined
+        const loop = createAuthPollLoop({
+          sessionId: activeSessionId,
+          initialDelayMs: initialDelayRef.current,
+          pollFn: (sid) => post('/platforms/auth/poll', { sessionId: sid }),
+          onComplete: (r) => {
+            if (unmountedRef.current || activeSidRef.current !== activeSessionId) return
+            activeSidRef.current = ''
+            setSession({
+              sessionId: '',
+              state: 'succeeded',
+              qrDataUri: '',
+              verificationUrl: '',
+              userCode: '',
+              domain: '',
+              pollIntervalMs: Number(r.pollIntervalMs) || 2000,
+              message: r.message || '认证成功，已保存凭证',
+              self: r.self || null,
+              meta: r.meta || null,
+            })
+            callbacksRef.current.toast && callbacksRef.current.toast(r.message || '认证成功，已保存凭证', 'ok')
+            callbacksRef.current.onConfirmed && callbacksRef.current.onConfirmed(r)
+          },
+          onError: (r) => {
+            if (unmountedRef.current || activeSidRef.current !== activeSessionId) return
+            activeSidRef.current = ''
+            setSession((cur) => ({
+              ...(cur || {}),
+              sessionId: '',
+              qrDataUri: '',
+              verificationUrl: '',
+              userCode: '',
+              state: r.state || 'error',
+              error: r.error || null,
+              message: r.message || r.error?.message || '认证已结束，请重新生成',
+            }))
+            if (r.state === 'error' || r.ok === false) {
+              callbacksRef.current.onError && callbacksRef.current.onError(r)
+            }
+          },
+          onUpdate: (r) => {
+            if (unmountedRef.current || activeSidRef.current !== activeSessionId) return
+            if (r.transientError) {
+              setSession((cur) => cur ? { ...cur, message: r.message || cur.message } : cur)
+              return
+            }
+            setSession((cur) => ({
+              ...(cur || {}),
+              sessionId: activeSessionId,
+              state: r.state || 'polling',
+              qrDataUri: r.qrDataUri !== undefined ? r.qrDataUri : (cur?.qrDataUri || ''),
+              verificationUrl: r.verificationUrl !== undefined ? r.verificationUrl : (cur?.verificationUrl || ''),
+              userCode: r.userCode !== undefined ? r.userCode : (cur?.userCode || ''),
+              domain: r.domain !== undefined ? r.domain : (cur?.domain || ''),
+              scanned: typeof r.scanned === 'boolean' ? r.scanned : cur?.scanned,
+              pollIntervalMs: Number(r.pollIntervalMs) || cur?.pollIntervalMs || 2000,
+              expiresAt: Number(r.expiresAt) || cur?.expiresAt || 0,
+              message: r.message || cur?.message || '',
+            }))
+          },
+        })
+        pollLoopRef.current = loop
+        loop.start()
+        return () => {
+          loop.stop()
+          if (pollLoopRef.current === loop) pollLoopRef.current = null
+        }
+      }, [activeSessionId])
+
+      const beginAuth = async () => {
+        if (busy) return
+        setBusy(true)
+        stopPollLoop()
+        const prevSid = activeSidRef.current
+        if (prevSid) {
+          activeSidRef.current = ''
+          await cancelRemote(prevSid, 'restart')
+        }
+        try {
+          const r = await post('/platforms/auth/start', {
+            platform,
+            ...(instance ? { instance } : {}),
+            method,
+            params,
+          })
+          if (unmountedRef.current) {
+            if (r?.sessionId) cancelRemote(r.sessionId, 'unmount-after-start')
+            return
+          }
+          if (r.ok === false || r.state === 'error') {
+            activeSidRef.current = ''
+            const msg = r.message || r.error?.message || '获取登录信息失败'
+            toast && toast(msg, 'err')
+            setSession({
+              sessionId: '',
+              qrDataUri: '',
+              verificationUrl: '',
+              userCode: '',
+              state: 'error',
+              error: r.error || null,
+              message: msg,
+            })
+            onError && onError(r)
+            return
+          }
+          const nextDelay = Math.max(500, Number(r.pollIntervalMs) || 2000)
+          initialDelayRef.current = nextDelay
+          activeSidRef.current = r.sessionId || ''
+          setSession({
+            sessionId: r.sessionId || '',
+            state: r.state || 'qr_ready',
+            qrDataUri: r.qrDataUri || '',
+            verificationUrl: r.verificationUrl || '',
+            userCode: r.userCode || '',
+            domain: r.domain || '',
+            pollIntervalMs: nextDelay,
+            expiresAt: Number(r.expiresAt) || 0,
+            scanned: r.scanned,
+            message: r.message || readyHint,
+          })
+        } finally {
+          if (!unmountedRef.current) setBusy(false)
+        }
+      }
+
+      const cancelAuth = async () => {
+        const sid = activeSidRef.current || session?.sessionId
+        if (!sid) return
+        stopPollLoop()
+        await cancelRemote(sid, 'user-cancelled')
+        if (!unmountedRef.current) {
+          setSession({
+            sessionId: '',
+            qrDataUri: '',
+            verificationUrl: '',
+            userCode: '',
+            state: 'cancelled',
+            message: '已取消本次认证',
+          })
+        }
+      }
+
+      const isActive = Boolean(session?.sessionId && AUTH_DISPLAY_STATES.includes(session.state))
+      const safeLink = isActive && session?.verificationUrl && /^https?:\/\//i.test(session.verificationUrl) ? session.verificationUrl : ''
+      const expiresAtText = isActive && Number(session?.expiresAt) > 0
+        ? new Date(Number(session.expiresAt)).toLocaleTimeString('zh-CN', { hour12: false })
+        : ''
+
+      return h('div', { style: { padding: '10px 12px', marginBottom: 10, borderRadius: 8, border: '1px solid var(--ab-line)', background: 'var(--ab-bg-soft, rgba(0,0,0,0.02))' } },
+        h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h(Btn, { small: true, kind: 'primary', disabled: busy, onClick: beginAuth },
+            busy ? '生成中…' : (isActive ? '重新生成' : (hasToken || session?.state === 'succeeded' ? restartLabel : startLabel))),
+          isActive ? h(Btn, { small: true, disabled: busy, onClick: cancelAuth }, '取消') : null,
+          h('span', { className: 'ab-small ab-muted' },
+            hasToken && (!session || session.state === 'succeeded') ? savedHint : readyHint)),
+        session && (isActive || session.message) ? h('div', { style: { marginTop: 10 } },
+          isActive && session.qrDataUri
+            ? h('img', { src: session.qrDataUri, width: 200, height: 200, alt, style: { display: 'block', background: '#fff', padding: 6, borderRadius: 8, border: '1px solid var(--ab-line)' } })
+            : null,
+          isActive && session.userCode
+            ? h('div', { style: { marginTop: 8, fontFamily: 'monospace', fontSize: 18, fontWeight: 700, letterSpacing: 2 } }, '授权码：' + session.userCode)
+            : null,
+          isActive && session.domain
+            ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 4 } }, '认证节点：' + session.domain)
+            : null,
+          expiresAtText
+            ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 4 } }, '有效期至：' + expiresAtText)
+            : null,
+          h('div', { className: cx('ab-small', session.state === 'succeeded' ? '' : (session.state === 'expired' || session.state === 'error' ? 'ab-note warn' : 'ab-muted')), style: { marginTop: 6 } },
+            session.message || ''),
+          safeLink
+            ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 4, wordBreak: 'break-all' } },
+              '授权链接：',
+              h('a', { href: safeLink, target: '_blank', rel: 'noopener noreferrer' }, safeLink))
+            : null,
+        ) : null)
+    }
+
+    function WechatClawbotQrBox({ instance = 'wechat-clawbot', baseUrl = '', routeTag = '', hasToken = false, toast, onConfirmed }) {
+      return h(PlatformAuthQrBox, {
+        platform: 'wechat-clawbot',
+        instance,
+        method: 'qr-link',
+        params: { baseUrl, routeTag },
+        hasToken,
+        startLabel: '微信扫码登录',
+        restartLabel: '重新扫码登录微信',
+        readyHint: '通过腾讯官方 iLink 协议扫码授权个人微信',
+        savedHint: '已保存扫码凭证（会话过期或换号时可点此重新扫码）',
+        alt: '微信 ClawBot 登录二维码',
+        toast,
+        onConfirmed: (r) => {
+          onConfirmed && onConfirmed({
+            ...r,
+            state: 'confirmed',
+            botId: r.meta?.botId || r.self?.account || '',
+            baseUrl: r.meta?.baseUrl || '',
+            userId: r.meta?.userId || '',
+          })
+        },
+      })
+    }
+
+    function FeishuQrBox({ instance = 'feishu', baseUrl = '', hasToken = false, toast, onConfirmed, onError }) {
+      const domain = /larksuite\.com/i.test(String(baseUrl || '')) ? 'lark' : 'feishu'
+      return h(PlatformAuthQrBox, {
+        platform: 'feishu',
+        instance,
+        method: 'qr-app',
+        params: { domain, ...(baseUrl ? { baseUrl } : {}) },
+        hasToken,
+        startLabel: '飞书扫码创建应用',
+        restartLabel: '重新扫码创建飞书应用',
+        readyHint: '通过飞书 / Lark 扫码一键创建企业自建应用（含私聊、群@、图片/文件/引用收发权限；全群旁听与群管理需另行审批）',
+        savedHint: '已保存飞书应用凭证（需更换应用时可重新扫码，或直接修改下方设置）',
+        alt: '飞书扫码创建应用二维码',
+        toast,
+        onConfirmed: (r) => {
+          onConfirmed && onConfirmed({
+            ...r,
+            appId: r.meta?.appId || r.configs?.[instance]?.appId || '',
+            baseUrl: r.meta?.baseUrl || r.configs?.[instance]?.baseUrl || '',
+          })
+        },
+        onError,
+      })
+    }
+
+    function QqbotQrBox({ instance = 'qqbot', hasToken = false, toast, onConfirmed, onError }) {
+      return h(PlatformAuthQrBox, {
+        platform: 'qqbot',
+        instance,
+        method: 'qr-app',
+        params: {},
+        hasToken,
+        startLabel: 'QQ 扫码创建/绑定机器人',
+        restartLabel: '重新 QQ 扫码绑定',
+        readyHint: '通过手机 QQ 扫码创建或绑定 QQ 官方机器人（写入 qqbot，与个人号 qq 隔离；扫码不可用时可直接在下方填 AppID / AppSecret）',
+        savedHint: '已保存 QQ 官方机器人凭证（换号或重新绑定时可点此重新扫码）',
+        alt: 'QQ 官方机器人扫码绑定二维码',
+        toast,
+        onConfirmed: (r) => {
+          onConfirmed && onConfirmed({
+            ...r,
+            appId: r.meta?.appId || r.configs?.[instance]?.appId || '',
+          })
+        },
+        onError,
+      })
+    }
+
+    function DingtalkQrBox({ instance = 'dingtalk', oapiBaseUrl = '', hasToken = false, toast, onConfirmed, onError }) {
+      return h(PlatformAuthQrBox, {
+        platform: 'dingtalk',
+        instance,
+        method: 'device-code',
+        params: oapiBaseUrl ? { registrationBaseUrl: oapiBaseUrl } : {},
+        hasToken,
+        startLabel: '钉钉扫码创建机器人',
+        restartLabel: '重新钉钉扫码创建',
+        readyHint: '通过手机钉钉扫码一键创建或绑定机器人（自动填写 Client ID / Client Secret，不会自动认主；也可直接在下方手动填写）',
+        savedHint: '已保存钉钉机器人凭证（更换应用或重新授权时可点此重新扫码）',
+        alt: '钉钉扫码创建机器人二维码',
+        toast,
+        onConfirmed: (r) => {
+          onConfirmed && onConfirmed({
+            ...r,
+            clientId: r.meta?.clientId || r.configs?.[instance]?.clientId || '',
+          })
+        },
+        onError,
+      })
+    }
+
+    function WecomQrBox({ instance = 'wecom', hasToken = false, toast, onConfirmed, onError }) {
+      return h(PlatformAuthQrBox, {
+        platform: 'wecom',
+        instance,
+        method: 'qr-link',
+        params: {},
+        hasToken,
+        startLabel: '企业微信扫码绑定机器人',
+        restartLabel: '重新企业微信扫码',
+        readyHint: '通过企业微信客户端扫码创建或绑定智能机器人（仅写入 wecom，与个人微信 wechat-clawbot 完全隔离，不会自动认主）',
+        savedHint: '已保存企业微信智能机器人凭证（更换机器人时可重新扫码，或直接修改下方设置）',
+        alt: '企业微信智能机器人扫码二维码',
+        toast,
+        onConfirmed: (r) => {
+          onConfirmed && onConfirmed({
+            ...r,
+            botId: r.meta?.botId || r.configs?.[instance]?.botId || '',
+          })
+        },
+        onError,
+      })
+    }
+
+    /** U1：平台页。平台端声明的 settings 自动生成表单；开关即时生效，不需要重启。 */
+    function Platforms({ st, draft, setDraft, toast, reload, go, openWizard }) {
+      const f = useField(draft, setDraft)
+      const [data, setData] = useState(null)
+      const [busy, setBusy] = useState('')
+      const [addPlatform, setAddPlatform] = useState('')
+      const [legacyReview, setLegacyReview] = useState(null)
+      const [recoveryCheck, setRecoveryCheck] = useState(null)
+      const [recoveryRetry, setRecoveryRetry] = useState(0)
+      const [steerLimitDraft, setSteerLimitDraft] = useState(null)
+      useEffect(() => pollPanel(signal => get('/platforms', { signal }).then(r => {
+        if (!signal?.aborted && r.ok !== false) setData(r)
+      }), 5000), [])
+      const list = (data && data.instances) || []
+      const owner = data && data.owner
+      const multiPrivate = data?.multiPrivate
+      const lastProactiveDelivery = multiPrivate?.lastProactiveDelivery
+      const steerLimit = steerLimitDraft ?? String(multiPrivate?.steerMaxPerTurn ?? 0)
+      const steerLimitValue = Number(steerLimit)
+      const steerLimitValid = Boolean(steerLimit.trim()) && Number.isInteger(steerLimitValue) && steerLimitValue >= 0 && steerLimitValue <= 100
+      const changingShared = busy === 'multi-private' || busy === 'multi-private-recover'
+      const sharedState = busy === 'multi-private-recover' ? 'recovering' : multiPrivate?.state
+      const recoverKey = multiPrivate?.enabled && sharedState === 'paused' && multiPrivate.recoverable
+        ? multiPrivate.recoverKey : ''
+      const checkedRecovery = recoverKey && recoveryCheck?.key === recoverKey ? recoveryCheck : null
+      const recoverReason = checkedRecovery?.reason || multiPrivate?.recoverReason
+      const checkingRecovery = recoverKey && !checkedRecovery
+      useEffect(() => {
+        if (!recoverKey || changingShared) {
+          setRecoveryCheck(null)
+          return
+        }
+        let alive = true
+        get('/platforms/multi-private').then((status) => {
+          if (!alive) return
+          const matched = status.ok === true && status.recoverKey === recoverKey
+          setRecoveryCheck({
+            key: recoverKey,
+            recoverable: matched && status.recoverable === true,
+            reason: matched ? status.recoverReason : 'session-unavailable',
+          })
+        })
+        return () => { alive = false }
+      }, [recoverKey, recoveryRetry, changingShared])
+      const retryRecoveryCheck = () => {
+        setRecoveryCheck(null)
+        setRecoveryRetry((attempt) => attempt + 1)
+      }
+      const collapsedOf = (inst) => Boolean(data?.ui?.platformsCollapsed?.[inst.instance])
+      const setCollapsedLocal = (instance, collapsed) => setData((cur) => cur ? {
+        ...cur,
+        ui: {
+          ...(cur.ui || {}),
+          platformsCollapsed: { ...(cur.ui?.platformsCollapsed || {}), [instance]: collapsed },
+        },
+      } : cur)
+      const toggleCollapse = async (inst) => {
+        const next = !collapsedOf(inst)
+        setCollapsedLocal(inst.instance, next)
+        try {
+          const r = await post('/platforms/collapsed', { instance: inst.instance, collapsed: next })
+          if (r.ok === false) {
+            setCollapsedLocal(inst.instance, !next)
+            toast(r.message || '折叠状态没保存', 'err')
+          } else if (r.ui) setData((cur) => cur ? { ...cur, ui: r.ui } : cur)
+        } catch (error) {
+          setCollapsedLocal(inst.instance, !next)
+          toast(error.message || '折叠状态没保存', 'err')
+        }
+      }
+      const changeShared = async (body, action = '') => {
+        setLegacyReview(null)
+        setRecoveryCheck(null)
+        setBusy(action === '/recover' ? 'multi-private-recover' : 'multi-private')
+        try {
+          const result = await post('/platforms/multi-private' + action, body)
+          toast(result.message || (result.ok ? '已更新' : '未能更新'), result.ok ? 'ok' : 'err')
+          if (result.ok || (action === '/recover' && result.mode === body.mode && result.state)) {
+            setData(current => current && { ...current, multiPrivate: result })
+          }
+          if (result.ok) reload()
+          return result
+        } finally { setBusy('') }
+      }
+      const reviewSharedHistory = async () => {
+        setBusy('multi-private')
+        try {
+          const { mode } = multiPrivate
+          const result = await post('/platforms/multi-private/legacy/prepare', { mode })
+          if (!result.ok) return toast(result.message || '无法核对旧历史', 'err')
+          setLegacyReview({ ...result, mode })
+        } finally { setBusy('') }
+      }
+      const available = (data?.catalog || []).filter((c) => !list.some((x) => x.platform === c.id || x.instance === c.id))
+      const add = async () => {
+        if (!addPlatform) return
+        setBusy('add')
+        try {
+          const r = await post('/platforms/add', { platform: addPlatform })
+          toast(r.message || (r.ok ? '已添加' : '没成功'), r.ok === false ? 'err' : 'ok')
+          if (r.instances) setData(r)
+          setAddPlatform('')
+          reload()
+        } finally { setBusy('') }
+      }
+      const toggle = async (inst) => {
+        setBusy(inst.instance)
+        try {
+          const r = await post('/platforms/toggle', { instance: inst.instance, enabled: !inst.enabled })
+          toast(r.message || (r.ok ? '已切换' : '没成功'), r.ok === false ? 'err' : 'ok')
+          if (r.instances) setData(r)
+          reload()
+        } finally { setBusy('') }
+      }
+      const save = async (inst) => {
+        const patch = {}
+        for (const s of inst.settings || []) {
+          const path = 'platforms.' + inst.instance + '.' + s.key
+          const value = getPath(draft, path)
+          if (s.type === 'password' && (value == null || value === '')) continue
+          patch[s.key] = s.type === 'number' ? Number(value) : value
+        }
+        setBusy(inst.instance)
+        try {
+          const r = await post('/platforms/settings', { instance: inst.instance, patch })
+          toast(r.message || (r.ok ? '已保存' : '没成功'), r.ok === false ? 'err' : 'ok')
+          if (r.instances) setData(r)
+          reload()
+        } finally { setBusy('') }
+      }
+      const remove = async (inst) => {
+        const locked = inst.enabled || inst.state === 'connected' || inst.state === 'connecting'
+        if (locked) return toast('先停用这个平台，等连接断开后再移除', 'err')
+        const label = platformLabel(inst.platform) + (inst.name && inst.name !== inst.platform ? ' · ' + inst.name : '')
+        if (!window.confirm(`确定移除平台「${label}」？\n\n这会删除它的配置和凭证，不会删除聊天记录和记忆。`)) return
+        setBusy(inst.instance)
+        try {
+          const r = await post('/platforms/remove', { instance: inst.instance })
+          toast(r.message || (r.ok ? '平台已移除' : '没成功'), r.ok === false ? 'err' : 'ok')
+          if (r.instances) setData(r)
+          reload()
+        } finally { setBusy('') }
+      }
+      const field = (inst, s) => {
+        const p = 'platforms.' + inst.instance + '.' + s.key
+        if (s.type === 'switch') return f.sw(p)
+        if (s.type === 'boolean') return h(Switch, { on: Boolean(getPath(draft, p)), onChange: (v) => setDraft(setPath(draft, p, v)) })
+        if (s.type === 'number') return f.num(p, { min: s.min, max: s.max, step: s.step })
+        if (s.type === 'select') return f.select(p, (s.options || []).map((o) => (typeof o === 'string' ? { value: o, label: o } : o)))
+        if (s.type === 'textarea') return h('textarea', { className: 'ab-textarea', value: getPath(draft, p) ?? '', placeholder: s.placeholder, onChange: (e) => setDraft(setPath(draft, p, e.target.value)) })
+        if (s.type === 'password') return f.text(p, { type: 'password', placeholder: getPath(draft, p + 'Set') ? '已保存（不改就留空）' : s.placeholder || '' })
+        return f.text(p, { placeholder: s.placeholder })
+      }
+      const capsText = (caps) => {
+        if (!caps) return '未连接，能力未知'
+        const labels = { image: '图片', sticker: '表情', video: '视频', file: '文件', voice: '语音', quoteReply: '引用', mention: '@', poke: '戳一戳', card: '卡片', history: '历史', memberList: '成员列表', forwardExpand: '合并转发' }
+        const base = Object.entries(labels).filter(([k]) => caps[k] && caps[k] !== 'none' && caps[k] !== 0).map(([k]) => labels[k]).join(' · ') || '基础文字'
+        if (caps.memberList && caps.features?.['chat.member.read'] === false) {
+          return base + '（成员列表可用；跨群身份校验不可用，非主人跨群默认拒绝）'
+        }
+        return base
+      }
+      const claim = async (candidate) => {
+        setBusy('claim')
+        try {
+          const r = await post('/platforms/claim', { platform: candidate.platform, account: candidate.account })
+          toast(r.message || (r.ok ? '好了' : '没成功'), r.ok === false ? 'err' : 'ok')
+          if (r.instances) setData(r)
+          reload()
+        } finally { setBusy('') }
+      }
+      const [peopleData, setPeopleData] = useState(null)
+      const [chats, setChats] = useState([])
+      const [mergeFrom, setMergeFrom] = useState('')
+      const [mergeInto, setMergeInto] = useState('')
+      const [mergeMsg, setMergeMsg] = useState(null)
+      const [importPath, setImportPath] = useState('')
+      const [importPreview, setImportPreview] = useState(null)
+      const [importMsg, setImportMsg] = useState('')
+      const [importBusy, setImportBusy] = useState(false)
+      const [qqMigBusy, setQqMigBusy] = useState('')
+      const [qqMigNote, setQqMigNote] = useState(null)
+      const [qqStopCheckIn, setQqStopCheckIn] = useState(0)
+      const [qqMigForm, setQqMigForm] = useState({ backend: '', wsUrl: '', httpUrl: '', wsToken: '', httpToken: '' })
+      useEffect(() => {
+        if (qqStopCheckIn > 0) {
+          const timer = setTimeout(() => setQqStopCheckIn(qqStopCheckIn - 1), 1000)
+          return () => clearTimeout(timer)
+        }
+        if (qqMigNote?.code !== 'INSTANCE_STOP_PENDING') return
+        let active = true
+        get('/platforms/qq-migration').then((status) => {
+          if (!active || !status.platforms) return
+          setData(status.platforms)
+          if (!status.pausePending && !status.recoveryWaitingForStop) setQqMigNote(null)
+        })
+        return () => { active = false }
+      }, [qqMigNote, qqStopCheckIn])
+      const qqMigration = data?.qqMigration || null
+      const qqBackupRecovery = qqMigration?.backupRecovery
+      const qqStopSince = qqMigration?.stopAttemptSince ?? qqMigration?.pauseStartedAt
+      const qqRecoveryDisabled = Boolean(qqMigBusy || qqStopCheckIn || qqMigration?.recoveryWaitingForStop)
+      const qqRecoveryWaitHint = qqStopCheckIn ? qqStopCheckIn + ' 秒后重新检查旧连接状态'
+        : qqMigration?.recoveryWaitingForStop ? '旧连接确认关闭后才能执行恢复操作' : undefined
+      const migTargetDefaults = qqMigration?.targetPlatform || {}
+      const buildQqMigPlatform = () => ({
+        backend: qqMigForm.backend || migTargetDefaults.backend || 'onebot',
+        wsUrl: qqMigForm.wsUrl !== '' ? qqMigForm.wsUrl.trim() : (migTargetDefaults.wsUrl || ''),
+        httpUrl: qqMigForm.httpUrl !== '' ? qqMigForm.httpUrl.trim() : (migTargetDefaults.httpUrl || ''),
+        ...(qqMigForm.wsToken ? { wsToken: qqMigForm.wsToken.trim() } : {}),
+        ...(qqMigForm.httpToken ? { httpToken: qqMigForm.httpToken.trim() } : {}),
+      })
+      const runQqMigAction = async (endpoint, body = {}, confirmText = '') => {
+        if (confirmText && !window.confirm(confirmText)) return
+        setQqMigBusy(endpoint)
+        try {
+          const recovery = endpoint === '/retry' || endpoint === '/rollback'
+          const r = await post('/platforms/qq-migration' + endpoint, recovery ? { ...body, retryStopPending: true } : body)
+          setQqStopCheckIn(r.code === 'INSTANCE_STOP_PENDING' ? 2 : 0)
+          setQqMigNote(r)
+          toast(r.message || (r.ok ? '操作已完成' : '操作未成功'), r.ok ? 'ok' : 'err')
+          if (r.platforms) setData(r.platforms)
+          else if (r.view) setData((cur) => (cur ? { ...cur, qqMigration: r.view } : cur))
+          else get('/platforms').then(setData).catch(() => {})
+          reload()
+        } finally { setQqMigBusy('') }
+      }
+      const quarantineQqBackupJournal = async () => {
+        if (!confirmBackupJournalQuarantine()) return
+        setQqMigBusy('backup-quarantine')
+        try {
+          const result = await quarantineBackupJournal()
+          setQqMigNote(result)
+          toast(result.message, result.ok ? 'ok' : 'err')
+          const status = await get('/platforms/qq-migration')
+          if (status.platforms) setData(status.platforms)
+          reload()
+        } finally { setQqMigBusy('') }
+      }
+      const loadPeople = () => get('/platforms/people').then(setPeopleData).catch(() => {})
+      useEffect(() => { loadPeople(); get('/platforms/chats').then((r) => setChats(r.list || [])).catch(() => {}) }, [])
+      const people = (peopleData && peopleData.list) || []
+      const personName = (id) => {
+        const p = people.find((x) => x.person === id)
+        return p && p.name ? p.name : id
+      }
+      const merge = async (dryRun) => {
+        if (!mergeFrom || !mergeInto || mergeFrom === mergeInto) return toast('选两个不同的人', 'err')
+        const r = await post('/platforms/people/merge', { from: mergeFrom, into: mergeInto, dryRun })
+        setMergeMsg(r)
+        if (!dryRun) {
+          toast(r.message || (r.ok ? '合并好了' : '没成功'), r.ok ? 'ok' : 'err')
+          if (r.ok) { setMergeFrom(''); setMergeInto(''); loadPeople(); reload() }
+        }
+      }
+      const unlink = async (account) => {
+        if (!window.confirm('解绑 ' + account.platform + ' / ' + account.account + '？')) return
+        const r = await post('/platforms/people/unlink', { platform: account.platform, account: account.account })
+        toast(r.message || (r.ok ? '已解绑' : '没成功'), r.ok ? 'ok' : 'err')
+        if (r.ok) { loadPeople(); load(); reload() }
+      }
+      const fix = async (person, platform) => {
+        const r = await post('/platforms/people/fixed', { person, platform })
+        toast(r.message || (r.ok ? '已更新' : '没成功'), r.ok ? 'ok' : 'err')
+        if (r.ok) loadPeople()
+      }
+      const setPrimary = async (patch) => {
+        setBusy('owner-primary')
+        try {
+          const r = await post('/platforms/owner/primary', patch)
+          toast(r.message || (r.ok ? '已更新主人主账号' : '没成功'), r.ok ? 'ok' : 'err')
+          if (r.ok) {
+            setPeopleData((cur) => cur ? {
+              ...cur,
+              ownerPrimary: r.ownerPrimary,
+              ownerAccountOptions: r.ownerAccountOptions || cur.ownerAccountOptions,
+              resolvedProactiveRoute: r.resolvedProactiveRoute,
+              resolvedNoticeRoute: r.resolvedNoticeRoute,
+              lastBlockedRoute: r.lastBlockedRoute,
+            } : cur)
+            loadPeople()
+            reload()
+          }
+        } finally { setBusy('') }
+      }
+      const previewImport = async () => {
+        if (!importPath.trim()) return toast('先填 QQ 版数据目录', 'err')
+        setImportBusy(true)
+        try {
+          const r = await post('/platforms/import/preview', { source: importPath.trim() })
+          setImportPreview(r)
+          setImportMsg(r.message || (r.ok ? '预检通过，确认后才会写入' : '预检没通过'))
+        } finally { setImportBusy(false) }
+      }
+      const doImport = async () => {
+        if (!window.confirm('确认把预检通过的数据导入当前实例？导入前会自动备份。')) return
+        setImportBusy(true)
+        try {
+          const r = await post('/platforms/import', { source: importPath.trim() })
+          setImportMsg(r.message || (r.ok ? '导入完成' : '导入没完成'))
+          toast(r.message || (r.ok ? '导入完成' : '导入没完成'), r.ok ? 'ok' : 'err')
+          if (r.ok) { loadPeople(); reload() }
+        } finally { setImportBusy(false) }
+      }
+      return h('div', { className: 'ab-grid' },
+        h(Card, { title: '通讯平台', desc: '这里列出所有已注册的平台实例。开关即时生效；填错凭证时看卡片上的状态和原因，密钥不会回显。', right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导') : null },
+          !owner ? h('div', { className: 'ab-note warn', style: { marginBottom: 10 } }, '还没有主人。先连上一个平台，用那个账号给她发一句话，再点下面的「确认这是我」。') : null,
+          h('div', { className: 'ab-small ab-muted' }, owner ? '当前主人：' + owner : '当前主人：未设置')),
+        qqMigration ? h(Card, {
+          title: '默认 QQ 托管与迁移恢复',
+          desc: '管理默认 QQ 在「旧版直连（SnowLuma / OneBot）」与「多平台网关托管（qq）」之间的切换，及异常中断时的缓冲与恢复动作。',
+          right: h('span', { className: 'ab-badge' }, qqMigration.legacyQqEnabled ? '当前：旧版直连 QQ' : '当前：网关托管 QQ'),
+        },
+          h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
+            '阶段：' + (qqMigration.phaseLabel || qqMigration.phase)
+            + (qqMigration.txnId ? ' · 事务 ' + qqMigration.txnId : '')),
+          qqMigration.paused ? h('div', { className: 'ab-note warn', role: 'status', style: { marginBottom: 8 } },
+            '默认 QQ 业务已暂停。',
+            qqMigration.pausePending ? h('div', null, qqMigration.pauseReason || '正在等待旧连接关闭。',
+              qqStopSince ? (qqMigration.stopAttemptSince ? ' · 原停止任务始于 ' : ' · 开始检查于 ')
+                + new Date(qqStopSince).toLocaleTimeString() : '',
+              qqMigration.pauseAttempts ? ' · 停止检查 ' + qqMigration.pauseAttempts + ' 次' : '')
+              : qqMigration.pauseHeld ? h('div', null, '目标连接仍由迁移租约持有，等待交还。') : null,
+            qqRecoveryWaitHint ? h('div', null, qqRecoveryWaitHint + '。') : null) : null,
+          ((qqMigration.guard?.phase && qqMigration.guard.phase !== 'idle') || qqMigration.guardInvalid)
+            ? h('div', { className: 'ab-note warn', style: { marginBottom: 8 } },
+              '恢复门状态：'
+              + (qqMigration.guardPhaseLabel || (qqMigration.guard?.phase === 'corrupt-guard' || qqMigration.guardInvalid ? '恢复门状态损坏' : qqMigration.guard?.phase))
+              + (qqMigration.guard?.reason ? ' — ' + qqMigration.guard.reason : '')
+              + (qqMigration.backupJournalCorrupt ? '（请先处理损坏的备份日志）'
+                : qqMigration.guardInvalid ? '（请回滚到旧版直连）' : ''))
+            : null,
+          qqBackupRecovery ? h('div', { className: 'ab-note warn', style: { marginBottom: 8 } },
+            '损坏的备份恢复日志 ', h('code', { style: { overflowWrap: 'anywhere' } }, qqBackupRecovery.journalPath),
+            !qqBackupRecovery.canQuarantine ? h('div', null, '仍有暂存或搬移文件，请到备份页核对。') : null) : null,
+          (qqMigration.buffer?.totalCount || qqMigration.buffer?.overflowCount || qqMigration.buffer?.corruptCount)
+            ? h('div', { className: 'ab-small', style: { marginBottom: 8 } },
+              '缓冲条目：' + qqMigration.buffer.totalCount
+              + '（待处理 ' + qqMigration.buffer.pendingCount
+              + ' · 未决 ' + qqMigration.buffer.uncertainCount
+              + ' · 已收 ' + qqMigration.buffer.acceptedCount + '）'
+              + (qqMigration.buffer.overflowCount ? ' · 溢出丢弃 ' + qqMigration.buffer.overflowCount + ' 条' : '')
+              + (qqMigration.buffer.corruptCount ? ' · 损坏文件 ' + qqMigration.buffer.corruptCount + ' 个' : ''))
+            : null,
+          qqMigration.lastResolution ? h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
+            '最近恢复动作：' + (qqMigration.lastResolution.action || '?')
+            + (qqMigration.lastResolution.txnId ? ' · 事务 ' + qqMigration.lastResolution.txnId : '')
+            + ' · 操作人 ' + (qqMigration.lastResolution.operator || 'panel-admin')
+            + ' · 丢弃 ' + (qqMigration.lastResolution.discardedCount ?? 0) + ' 条'
+            + (qqMigration.lastResolution.discardedMain !== undefined
+              ? '（主缓冲 ' + (qqMigration.lastResolution.discardedMain ?? qqMigration.lastResolution.discardedCount ?? 0)
+                + ' · 验号缓冲 ' + (qqMigration.lastResolution.verifyDiscarded ?? qqMigration.lastResolution.discardedVerify ?? 0) + '）'
+              : '')
+            + (qqMigration.lastResolution.verifyAccepted || qqMigration.lastResolution.verifyFiltered
+              ? ' · 验号缓冲已接收 ' + (qqMigration.lastResolution.verifyAccepted ?? 0)
+                + ' 条、已过滤 ' + (qqMigration.lastResolution.verifyFiltered ?? 0) + ' 条'
+              : '')
+            + (qqMigration.lastResolution.overflowDroppedCount ? '（溢出 ' + qqMigration.lastResolution.overflowDroppedCount + ' 条）' : '')
+            + (qqMigration.lastResolution.reason ? ' · 原因：' + qqMigration.lastResolution.reason : ''))
+            : null,
+          qqMigration.lastFailedResolution ? h('div', { className: 'ab-note warn', style: { marginBottom: 8 } },
+            '最近失败恢复动作：' + (qqMigration.lastFailedResolution.action || '?')
+            + (qqMigration.lastFailedResolution.txnId ? ' · 事务 ' + qqMigration.lastFailedResolution.txnId : '')
+            + (qqMigration.lastFailedResolution.error ? ' — ' + qqMigration.lastFailedResolution.error : ''))
+            : null,
+          qqMigration.legacyQqEnabled && qqMigration.phase === 'idle' && !qqMigration.paused && !(qqMigration.recommendedActions || []).some((a) => a === 'retry' || a === 'discard-uncertain') ? h('div', { style: { marginBottom: 10 } },
+            migTargetDefaults.source === 'legacy-direct'
+              ? h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+                '已从旧版直连配置带入 OneBot 地址；目标地址仍匹配旧版直连时，留空的 Token 会自动沿用旧连接凭据。')
+              : migTargetDefaults.source === 'platforms.qq'
+                ? h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } }, '已使用已保存的 qq 网关目标配置。')
+                : null,
+            h(Row, { label: '目标后端 (backend)' },
+              h('select', {
+                className: 'ab-select',
+                value: qqMigForm.backend || migTargetDefaults.backend || 'onebot',
+                onChange: (e) => setQqMigForm((cur) => ({ ...cur, backend: e.target.value })),
+              },
+              h('option', { value: 'onebot' }, 'OneBot v11（正向 WS / HTTP）'),
+              h('option', { value: 'snowluma' }, 'SnowLuma'))),
+            h(Row, { label: 'OneBot WS URL（必填）', hint: '必填：例 ws://127.0.0.1:3001（QQ 迁移连接与双端点验号必需，只填 HTTP URL 无法通过预检）' },
+              h('input', {
+                className: 'ab-input',
+                value: qqMigForm.wsUrl !== '' ? qqMigForm.wsUrl : (migTargetDefaults.wsUrl || ''),
+                placeholder: 'ws://127.0.0.1:3001',
+                onChange: (e) => setQqMigForm((cur) => ({ ...cur, wsUrl: e.target.value })),
+              })),
+            h(Row, { label: 'HTTP URL（可选）', hint: '例：http://127.0.0.1:3000' },
+              h('input', {
+                className: 'ab-input',
+                value: qqMigForm.httpUrl !== '' ? qqMigForm.httpUrl : (migTargetDefaults.httpUrl || ''),
+                placeholder: 'http://127.0.0.1:3000',
+                onChange: (e) => setQqMigForm((cur) => ({ ...cur, httpUrl: e.target.value })),
+              })),
+            h(Row, { label: 'WS Token（留空=沿用）' },
+              h('input', {
+                className: 'ab-input',
+                type: 'password',
+                value: qqMigForm.wsToken,
+                placeholder: migTargetDefaults.inheritLegacyCredentials
+                  ? '地址仍匹配旧版直连时沿用 token（留空=沿用）'
+                  : migTargetDefaults.wsTokenSet ? '已保存（留空=沿用原密钥）' : '留空=沿用现有或无密钥',
+                onChange: (e) => setQqMigForm((cur) => ({ ...cur, wsToken: e.target.value })),
+              })),
+            h(Row, { label: 'HTTP Token（留空=沿用）' },
+              h('input', {
+                className: 'ab-input',
+                type: 'password',
+                value: qqMigForm.httpToken,
+                placeholder: migTargetDefaults.inheritLegacyCredentials
+                  ? '地址仍匹配旧版直连时沿用 token（留空=沿用）'
+                  : migTargetDefaults.httpTokenSet ? '已保存（留空=沿用原密钥）' : '留空=沿用现有或无密钥',
+                onChange: (e) => setQqMigForm((cur) => ({ ...cur, httpToken: e.target.value })),
+              })),
+          ) : null,
+          h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap' } },
+            qqBackupRecovery?.canQuarantine
+              ? h(Btn, { small: true, disabled: Boolean(qqMigBusy || qqMigration.busy), onClick: quarantineQqBackupJournal }, '保留并隔离损坏日志')
+              : null,
+            qqMigration.backupJournalCorrupt
+              ? h(Btn, { small: true, onClick: () => go('backup') }, '打开备份恢复页')
+              : null,
+            (qqMigration.recommendedActions || []).includes('start') ? h(Fragment, null,
+              h(Btn, { small: true, disabled: Boolean(qqMigBusy), onClick: () => runQqMigAction('/preflight', { platform: buildQqMigPlatform() }) }, '迁移前预检'),
+              h(Btn, { small: true, kind: 'primary', disabled: Boolean(qqMigBusy), onClick: () => runQqMigAction('/start', { targetLegacyQqEnabled: false, platform: buildQqMigPlatform() }, '确认将默认 QQ 切换到多平台网关托管？') }, '切换到网关托管 QQ'),
+            ) : null,
+            (qqMigration.recommendedActions || []).includes('retry')
+              ? h(Btn, { small: true, kind: 'primary', disabled: qqRecoveryDisabled,
+                title: qqRecoveryWaitHint || (qqMigration.pauseHeld ? '继续处理当前缓冲，旧连接正在关闭时需稍后重试' : undefined),
+                onClick: () => runQqMigAction('/retry', { txnId: qqMigration.txnId }) }, qqMigration.pauseHeld ? '继续处理迁移缓冲' : '重试完成迁移')
+              : null,
+            (qqMigration.recommendedActions || []).includes('discard-uncertain')
+              ? h(Btn, { small: true, disabled: qqRecoveryDisabled, title: qqRecoveryWaitHint,
+                onClick: () => runQqMigAction('/discard-uncertain', { txnId: qqMigration.txnId }, '确认已查看或不需要重放未决/溢出消息，并恢复默认 QQ 运行？') }, '确认未决/溢出并恢复')
+              : null,
+            (qqMigration.recommendedActions || []).includes('rollback')
+              ? h(Btn, {
+                small: true,
+                kind: qqMigration.phase === 'idle' && !qqMigration.paused && !qqMigration.legacyQqEnabled ? undefined : 'danger',
+                disabled: qqRecoveryDisabled,
+                title: qqRecoveryWaitHint || (qqMigration.pauseHeld ? '先关闭目标连接，停机未确认时需稍后重试' : undefined),
+                onClick: () => runQqMigAction(
+                  '/rollback',
+                  qqMigration.txnId ? { txnId: qqMigration.txnId } : {},
+                  qqMigration.phase === 'idle' && !qqMigration.paused && !qqMigration.legacyQqEnabled
+                    ? '确认将默认 QQ 切回旧版直连模式？'
+                    : '确认回滚到旧版直连 QQ 并清理当前恢复门？',
+                ),
+              }, qqMigration.pauseHeld ? '关闭目标连接并回滚'
+                : qqMigration.phase === 'idle' && !qqMigration.paused && !qqMigration.legacyQqEnabled ? '切回旧版直连 QQ' : '回滚到旧版直连')
+              : null),
+          qqMigNote?.message ? h('div', { className: cx('ab-note', qqMigNote.ok ? '' : 'warn'), style: { marginTop: 8 } }, qqMigNote.message) : null,
+          qqMigration.buffer?.overflow?.droppedSamples?.length ? h('div', { style: { marginTop: 10 } },
+            h('div', { className: 'ab-small ab-muted', style: { marginBottom: 4 } },
+              '溢出未入缓冲消息样本（共 ' + qqMigration.buffer.overflow.count + ' 条，原因：' + (qqMigration.buffer.overflow.reason || 'buffer-overflow') + '）：'),
+            qqMigration.buffer.overflow.droppedSamples.map((s, idx) => h('div', { key: idx, className: 'ab-small', style: { padding: '4px 0', borderBottom: '1px solid var(--ab-line)' } },
+              h('span', { className: 'ab-badge' }, s.source || s.instance),
+              ' ', s.senderName ? s.senderName + '（' + s.senderAccount + '）：' : (s.senderAccount ? s.senderAccount + '：' : ''),
+              s.text || '（非文本或空内容）',
+              h('span', { className: 'ab-muted' }, ' · ' + (s.at ? new Date(s.at).toLocaleString() : '')))),
+          ) : null,
+          qqMigration.buffer?.entries?.filter((e) => e.status === 'uncertain' || e.status === 'pending').length ? h('div', { style: { marginTop: 10 } },
+            h('div', { className: 'ab-small ab-muted', style: { marginBottom: 4 } }, '未决 / 待确认缓冲消息：'),
+            qqMigration.buffer.entries.filter((e) => e.status === 'uncertain' || e.status === 'pending').map((e) => h('div', { key: e.seq, className: 'ab-small', style: { padding: '4px 0', borderBottom: '1px solid var(--ab-line)' } },
+              h('span', { className: 'ab-badge' }, '#' + e.seq + ' ' + e.status),
+              ' ', e.source || e.instance,
+              e.senderName ? ' · ' + e.senderName : '',
+              e.text ? '：' + e.text : '',
+              e.reason ? h('span', { className: 'ab-muted' }, '（' + e.reason + '）') : null)),
+          ) : null,
+        ) : null,
+        multiPrivate ? h(Card, {
+          title: '多平台私聊共用会话',
+          desc: '共享会话只接收主人发来的平台私聊。DSH 窗口直接输入会被拒绝，请使用普通 DSH 会话。',
+        },
+          h(Row, { label: '共用私聊会话' }, h(Switch, {
+            on: multiPrivate.enabled,
+            disabled: changingShared || (!multiPrivate.enabled && !multiPrivate.available),
+            onChange: () => changeShared({ enabled: !multiPrivate.enabled }),
+          })),
+          h(Row, { label: '允许插入消息', hint: '同一平台实例、账号和私聊的连续消息可插入当前轮。关闭后按到达顺序排队。' }, h(Switch, {
+            on: multiPrivate.steerEnabled !== false,
+            disabled: changingShared,
+            onChange: () => changeShared({
+              steerEnabled: multiPrivate.steerEnabled === false, steerMaxPerTurn: multiPrivate.steerMaxPerTurn ?? 0,
+            }, '/settings'),
+          })),
+          h(Row, { label: '每轮最多插入', hint: '0 表示不限制，可填 0–100 的整数。' }, h('div', { className: 'ab-flex' },
+            h('input', {
+              className: 'ab-input sm', 'aria-label': '每轮最多插入', type: 'number', min: 0, max: 100, step: 1,
+              value: steerLimit, disabled: changingShared, onChange: (event) => setSteerLimitDraft(event.target.value),
+            }),
+            h(Btn, {
+              small: true, disabled: changingShared || !steerLimitValid || steerLimitValue === (multiPrivate.steerMaxPerTurn ?? 0),
+              onClick: async () => {
+                const result = await changeShared({ steerEnabled: multiPrivate.steerEnabled !== false, steerMaxPerTurn: steerLimitValue }, '/settings')
+                if (result.ok) setSteerLimitDraft(null)
+              },
+            }, '应用'),
+          )),
+          h(Row, {
+            label: '插入消息时先发已生成的回复',
+            hint: multiPrivate.steerEnabled === false
+              ? '允许插入消息关闭时不会生效。只在同一共享轮次被后续消息插入时生效，会先发本轮已生成未发出的回复，再发最终回复。'
+              : '只在同一共享轮次被后续消息插入时生效。会先发本轮已经生成、但尚未发出的回复，再发最终回复；没有插入时不生效。可能包含工具调用前后的过程话，介意可保持关闭。',
+          }, h(Switch, {
+            on: multiPrivate.replyOnSteer === true,
+            disabled: changingShared || multiPrivate.steerEnabled === false,
+            onChange: () => changeShared({
+              steerEnabled: multiPrivate.steerEnabled !== false,
+              steerMaxPerTurn: multiPrivate.steerMaxPerTurn ?? 0,
+              replyOnSteer: multiPrivate.replyOnSteer !== true,
+              replyOnSteerMode: multiPrivate.replyOnSteerMode === 'first' ? 'first' : 'all',
+            }, '/settings'),
+          })),
+          h(Row, {
+            label: '插入补发范围',
+            hint: '全部未发段会按顺序发出插入前已生成的所有未发文本；仅首条回复只补发本轮第一段未发回复，避免后续过程话刷屏。',
+          }, h('select', {
+            className: 'ab-select sm',
+            'aria-label': '插入补发范围',
+            value: multiPrivate.replyOnSteerMode === 'first' ? 'first' : 'all',
+            disabled: changingShared || multiPrivate.steerEnabled === false || multiPrivate.replyOnSteer !== true,
+            onChange: (event) => changeShared({
+              steerEnabled: multiPrivate.steerEnabled !== false,
+              steerMaxPerTurn: multiPrivate.steerMaxPerTurn ?? 0,
+              replyOnSteer: multiPrivate.replyOnSteer === true,
+              replyOnSteerMode: event.target.value,
+            }, '/settings'),
+          },
+            h('option', { value: 'all' }, '全部未发段'),
+            h('option', { value: 'first' }, '仅首条回复'),
+          )),
+          h('div', { className: 'ab-small ab-muted' }, multiPrivate.available && multiPrivate.binding
+            ? '基座及模型使用主账号 · ' + platformLabel(multiPrivate.binding.platform) + ' · ' + multiPrivate.binding.account
+            : ({
+              'host-unavailable': '当前 DSH 宿主不支持共享会话',
+              'gateway-required': '请选择经多平台网关接入的主账号。旧版直连 QQ 使用普通会话。',
+              'ambiguous-primary': '主账号对应多个候选，请明确选择平台实例及账号',
+            }[multiPrivate.reason] || '请在「权限 → 主人」设置唯一的固定主账号')),
+          h('div', { className: 'ab-small ab-muted' },
+            (multiPrivate.mode === 'debug' ? '调试' : '正式') + ' · ' + (multiPrivate.reason === 'gateway-required' ? '当前使用普通会话' : ({
+              uninitialized: '等待第一条主人私聊', active: '分支已建立', deleted: '会话已删除', paused: '会话待人工核验',
+              'pending-operation': '等待核对创建结果', 'restore-unavailable': '会话暂时无法恢复',
+              recovering: '正在从核验点恢复…',
+            }[sharedState] || '未建立')) + (({
+              'source-missing': '（没有可继承的原会话）', 'source-unverified': '（原会话归属未核验）',
+              'source-authorization-changed': '（原会话的主人授权已变化）',
+              'source-no-completed-turn': '（原会话没有完整轮次）',
+              'legacy-prefix-changed': '（已核对的旧历史已变化）', reset: '（已从空历史开始）',
+            })[multiPrivate.emptyReason] || '') + ' · 退役会话 ' + multiPrivate.retiredCount
+              + '，' + ({ pending: '待对账', running: '正在对账', checked: '已对账', failed: '对账失败' }[multiPrivate.retiredAudit?.state] || '待对账')
+              + (multiPrivate.retiredArchivePending ? ' · 待归档 ' + multiPrivate.retiredArchivePending : '')),
+          multiPrivate.pauseReason ? h('div', { className: 'ab-note warn' }, ({
+            'candidate-history-unverified': '候选有未核验活动，已退役。请重新开始共享会话。',
+            'restored-history-unverified': '重启时发现核验点之后有未核验记录，可能包含意外退出前已完成的轮次。原历史可在 DSH 查看。',
+          })[multiPrivate.pauseReason]) : null,
+          checkingRecovery ? h('div', { className: 'ab-small ab-muted', role: 'status' }, '正在核对恢复点…') : null,
+          multiPrivate.enabled && sharedState === 'paused' && !checkingRecovery && checkedRecovery?.recoverable !== true
+            ? h('div', { className: 'ab-note warn' }, ({
+              'no-checkpoint': '该共享分支还没有可用的核验点。可重新开始或重新继承主账号历史。',
+              'checkpoint-invalid': '该共享分支的核验点无效。可重新开始或重新继承主账号历史。',
+              'session-deleted': '原共享会话已删除，无法从核验点恢复。',
+              'session-unavailable': '原共享会话暂不可用，无法从核验点恢复。',
+              'workspace-unavailable': '原共享会话的工作区暂不可用，无法从核验点恢复。',
+              'authorization-changed': '主人授权已变更，无法从该核验点恢复。',
+              obsolete: '共享分支已变化，请重新核对。',
+              busy: '共享会话正在处理其他操作，请稍后再试。',
+            }[recoverReason] || '当前共享分支无法从核验点恢复。'),
+              recoverKey && ['busy', 'obsolete', 'session-unavailable', 'workspace-unavailable'].includes(recoverReason)
+                ? h(Btn, { small: true, kind: 'ghost', disabled: changingShared, onClick: retryRecoveryCheck }, '重新核对')
+                : null)
+            : null,
+          multiPrivate.lastDeliveryFailure ? h('div', { className: 'ab-note warn' },
+            '最近一次' + (multiPrivate.lastDeliveryFailure.kind === 'failure-notice' ? '失败回执' : '共享回复') + '投递异常'
+            + ' · ' + platformLabel(multiPrivate.lastDeliveryFailure.platform)
+            + ' · ' + new Date(multiPrivate.lastDeliveryFailure.at).toLocaleString()
+            + ' · ' + ({
+              offline: '平台离线', 'reply-expired': '原回复凭据已失效', 'reply-limit': '原消息回复次数已用完',
+              revoked: '轮次授权已撤销', uncertain: '平台未确认送达',
+            }[multiPrivate.lastDeliveryFailure.reason] || '发送失败'),
+          ) : null,
+          lastProactiveDelivery ? h('div', { className: 'ab-small ab-muted' },
+            '最近一次共享主动投递 · ' + ownerTargetText(lastProactiveDelivery)
+            + (lastProactiveDelivery.fallbackUsed ? ' · 按优先级回退' : ' · 主账号')
+            + ' · ' + new Date(lastProactiveDelivery.at).toLocaleString(),
+          ) : null,
+          multiPrivate.enabled && multiPrivate.sourceAuthorizationChanged
+            ? h('div', { className: 'ab-note warn' }, '旧历史的主人授权已失效。当前授权下可从空会话开始，原历史可在 DSH 查看。')
+            : null,
+          multiPrivate.enabled ? h('div', { className: 'ab-flex', style: { marginTop: 8, flexWrap: 'wrap', gap: 8 } },
+            h(Btn, { small: true, disabled: changingShared, onClick: () => changeShared({ enabled: false }) }, '切回普通会话'),
+            sharedState === 'paused' && checkedRecovery?.recoverable === true ? h(Btn, {
+              small: true, kind: 'primary', disabled: changingShared,
+              onClick: () => {
+                if (window.confirm('确定从最近核验点 #' + multiPrivate.recoverCheckpoint + ' 恢复共享会话吗？'
+                  + '\n新分支会保留截至该核验点的历史。核验点之后的记录留在旧会话中，旧会话归档后仍可在 DSH 查看。')) {
+                  changeShared({ mode: multiPrivate.mode, recoverKey }, '/recover')
+                }
+              },
+            }, '从最近核验点恢复') : null,
+            h(Btn, { small: true, disabled: changingShared, onClick: () => {
+              if (window.confirm('确定让下一条共享私聊从空会话开始？')) changeShared({ mode: multiPrivate.mode }, '/reset')
+            } }, '共享会话重新开始'),
+            h(Btn, { small: true, disabled: changingShared || !multiPrivate.available || multiPrivate.sourceAuthorizationChanged, onClick: () => {
+              if (window.confirm('确定用主账号历史重新建立共享会话？')) changeShared({ mode: multiPrivate.mode }, '/inherit')
+            } }, '重新继承主账号历史'),
+            multiPrivate.legacyHistoryAvailable ? h(Btn, {
+              small: true, disabled: changingShared,
+              onClick: reviewSharedHistory,
+            }, multiPrivate.legacyHistoryChanged ? '重新核对已变化的旧历史' : '核对并继承旧历史') : null,
+          ) : null,
+          multiPrivate.legacyHistoryAvailable && legacyReview?.mode === multiPrivate.mode ? h('div', {
+            className: 'ab-note', style: { marginTop: 8 },
+          },
+            h('div', null, '请在 DSH 核对「' + (legacyReview.title || '旧主账号会话') + '」（会话 ID '
+              + legacyReview.sessionId + '）。确认后将重建当前共享分支，并将截至事件序号 ' + legacyReview.atSeq + ' 的历史共享给已绑定平台。'),
+            h('div', { className: 'ab-flex', style: { marginTop: 8, gap: 8 } },
+              h(Btn, { small: true, kind: 'primary', disabled: changingShared, onClick: () =>
+                changeShared({ mode: legacyReview.mode, token: legacyReview.token, confirmed: true }, '/legacy/confirm'),
+              }, '确认归属并继承'),
+              h(Btn, { small: true, onClick: () => setLegacyReview(null) }, '取消')),
+          ) : null,
+        ) : null,
+        available.length ? h(Card, { title: '添加平台', desc: '还没有配置的平台可以在这里加。添加后再填 App ID / Secret 等凭证。' },
+          h('div', { className: 'ab-flex', style: { flexWrap: 'wrap' } },
+            h('select', { className: 'ab-select', value: addPlatform, onChange: (e) => setAddPlatform(e.target.value) },
+              h('option', { value: '' }, '选择平台'),
+              available.map((c) => h('option', { key: c.id, value: c.id }, platformLabel(c.id) + (c.name && c.name !== c.id ? ' · ' + c.name : '')))),
+            h(Btn, { kind: 'primary', small: true, disabled: busy === 'add' || !addPlatform, onClick: add }, '添加平台'))) : null,
+        !owner ? h(Card, { title: '确认主人', desc: '用要当主人的账号给机器人发一条私聊，下面会出现这个账号；确认后它就是这个实例的主人。' },
+          (data && data.candidates || []).length
+            ? (data.candidates).map((c) => h('div', { key: c.platform + ':' + c.account, className: 'ab-flex', style: { alignItems: 'center', gap: 8, padding: '6px 0', borderBottom: '1px solid var(--ab-line)' } },
+              h('span', null, platformLabel(c.platform) + ' · ' + (c.name || c.account) + '（' + c.account + '）'),
+              h('div', { className: 'ab-spacer' }),
+              h(Btn, { small: true, kind: 'primary', disabled: busy === 'claim', onClick: () => claim(c) }, '确认这是我')))
+            : h('div', { className: 'ab-small ab-muted' }, '还没有收到私聊。先让账号给机器人发一句话，再刷新本页。')) : null,
+        list.length ? list.map((inst) => h(Card, {
+          key: inst.instance,
+          title: platformLabel(inst.platform) + (inst.name && inst.name !== inst.platform ? ' · ' + inst.name : ''),
+          collapsible: true,
+          open: !collapsedOf(inst),
+          onToggle: () => toggleCollapse(inst),
+          right: h('span', { className: 'ab-flex' },
+            h('i', { className: cx('ab-dot', inst.state === 'connected' ? 'ok' : inst.state === 'connecting' ? 'warn' : inst.enabled ? 'err' : '') }),
+            h('span', { className: 'ab-small ab-muted' }, inst.migration?.pausePending ? '等待停止确认'
+              : inst.migration?.pauseHeld ? '迁移挂起' : inst.enabled ? inst.state : '已停用')),
+        },
+          h(Row, { label: '启用这个实例' }, inst.legacy
+            ? h('span', { className: 'ab-small ab-muted' }, '旧版直连模式：请到「QQ 网关」页启停')
+            : h(Switch, { on: Boolean(inst.enabled), disabled: busy === inst.instance, onChange: () => toggle(inst) })),
+          inst.self ? h(Row, { label: '登录账号' }, h('span', null, inst.self.name ? inst.self.name + '（' + inst.self.account + '）' : inst.self.account)) : null,
+          inst.detail ? h('div', { className: cx('ab-small', inst.state === 'connected' ? 'ab-muted' : 'ab-note warn'), style: { marginBottom: 8 } }, inst.detail) : null,
+          inst.instance === 'qq' && inst.migration && (inst.migration.paused || inst.migration.phase !== 'idle' || inst.migration.bufferTotal > 0 || inst.migration.overflowCount > 0 || inst.migration.corruptCount > 0)
+            ? h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
+              '迁移状态：' + inst.migration.phase
+              + (inst.migration.txnId ? ' · 事务 ' + inst.migration.txnId : '')
+              + ' · 缓冲 ' + inst.migration.bufferTotal
+              + ' · 未决 ' + inst.migration.uncertainCount
+              + (inst.migration.overflowCount ? ' · 溢出 ' + inst.migration.overflowCount : '')
+              + (inst.migration.corruptCount ? ' · 损坏 ' + inst.migration.corruptCount : ''))
+            : null,
+          inst.platform === 'wechat-clawbot' ? h(Fragment, null,
+            h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+              '微信 ClawBot 优先 1:1 私聊：表情按图片降级、语音按音频文件发送、不支持拉取历史记录与群管；个人账号存在平台风控风险，请留意使用频率。'),
+            h(WechatClawbotQrBox, {
+              instance: inst.instance,
+              baseUrl: getPath(draft, 'platforms.' + inst.instance + '.baseUrl') || data?.configs?.[inst.instance]?.baseUrl || '',
+              routeTag: getPath(draft, 'platforms.' + inst.instance + '.routeTag') || data?.configs?.[inst.instance]?.routeTag || '',
+              hasToken: Boolean(getPath(draft, 'platforms.' + inst.instance + '.botTokenSet') || data?.configs?.[inst.instance]?.botTokenSet),
+              toast,
+              onConfirmed: (r) => {
+                setData(r)
+                let nextDraft = setPath(draft, 'platforms.' + inst.instance + '.botTokenSet', true)
+                if (r.botId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.botId', r.botId)
+                if (r.baseUrl) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.baseUrl', r.baseUrl)
+                setDraft(nextDraft)
+                reload()
+              },
+            }),
+          ) : null,
+          inst.platform === 'feishu' ? h(Fragment, null,
+            h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+              '支持飞书扫码一键创建应用（预设私聊、群@、图片/文件/引用基础收发权限，不会自动认主；全群旁听 im:message.group_msg、群管理或租户审批仍需到飞书开放平台勾选发布后再启用）。也可直接在下方手动填写凭证。'),
+            h(FeishuQrBox, {
+              instance: inst.instance,
+              baseUrl: getPath(draft, 'platforms.' + inst.instance + '.baseUrl') || data?.configs?.[inst.instance]?.baseUrl || '',
+              hasToken: Boolean(
+                (getPath(draft, 'platforms.' + inst.instance + '.appId') || data?.configs?.[inst.instance]?.appId)
+                && (getPath(draft, 'platforms.' + inst.instance + '.appSecretSet') || data?.configs?.[inst.instance]?.appSecretSet),
+              ),
+              toast,
+              onConfirmed: (r) => {
+                setData(r)
+                let nextDraft = setPath(draft, 'platforms.' + inst.instance + '.appSecretSet', true)
+                if (r.appId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.appId', r.appId)
+                if (r.baseUrl) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.baseUrl', r.baseUrl)
+                setDraft(nextDraft)
+                reload()
+              },
+              onError: (r) => {
+                if (!r?.instances) return
+                setData(r)
+                const savedCfg = r.configs?.[inst.instance]
+                if (savedCfg) {
+                  let nextDraft = draft
+                  if (savedCfg.appId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.appId', savedCfg.appId)
+                  if (savedCfg.baseUrl) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.baseUrl', savedCfg.baseUrl)
+                  if (savedCfg.appSecretSet) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.appSecretSet', true)
+                  setDraft(nextDraft)
+                }
+                reload()
+              },
+            }),
+          ) : null,
+          inst.platform === 'qqbot' ? h(Fragment, null,
+            h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+              '支持手机 QQ 扫码创建或绑定 QQ 官方机器人（仅写入 qqbot，与个人号 qq 完全隔离，不会自动认主）；若扫码绑定服务异常或接口调整，请直接在下方手动填写 AppID / AppSecret。'),
+            h(QqbotQrBox, {
+              instance: inst.instance,
+              hasToken: Boolean(
+                (getPath(draft, 'platforms.' + inst.instance + '.appId') || data?.configs?.[inst.instance]?.appId)
+                && (getPath(draft, 'platforms.' + inst.instance + '.clientSecretSet') || data?.configs?.[inst.instance]?.clientSecretSet),
+              ),
+              toast,
+              onConfirmed: (r) => {
+                setData(r)
+                let nextDraft = setPath(draft, 'platforms.' + inst.instance + '.clientSecretSet', true)
+                if (r.appId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.appId', r.appId)
+                setDraft(nextDraft)
+                reload()
+              },
+              onError: (r) => {
+                if (!r?.instances) return
+                setData(r)
+                const savedCfg = r.configs?.[inst.instance]
+                if (savedCfg) {
+                  let nextDraft = draft
+                  if (savedCfg.appId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.appId', savedCfg.appId)
+                  if (savedCfg.clientSecretSet) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.clientSecretSet', true)
+                  setDraft(nextDraft)
+                }
+                reload()
+              },
+            }),
+          ) : null,
+          inst.platform === 'dingtalk' ? h(Fragment, null,
+            h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+              '支持手机钉钉扫码创建并绑定 Stream 机器人（不会自动认主）；扫码失败或已有企业自建应用时，也可直接在下方手动填写 Client ID / Client Secret。'),
+            h(DingtalkQrBox, {
+              instance: inst.instance,
+              oapiBaseUrl: getPath(draft, 'platforms.' + inst.instance + '.oapiBaseUrl') || data?.configs?.[inst.instance]?.oapiBaseUrl || '',
+              hasToken: Boolean(
+                (getPath(draft, 'platforms.' + inst.instance + '.clientId') || data?.configs?.[inst.instance]?.clientId)
+                && (getPath(draft, 'platforms.' + inst.instance + '.clientSecretSet') || data?.configs?.[inst.instance]?.clientSecretSet),
+              ),
+              toast,
+              onConfirmed: (r) => {
+                setData(r)
+                let nextDraft = setPath(draft, 'platforms.' + inst.instance + '.clientSecretSet', true)
+                if (r.clientId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.clientId', r.clientId)
+                setDraft(nextDraft)
+                reload()
+              },
+              onError: (r) => {
+                if (!r?.instances) return
+                setData(r)
+                const savedCfg = r.configs?.[inst.instance]
+                if (savedCfg) {
+                  let nextDraft = draft
+                  if (savedCfg.clientId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.clientId', savedCfg.clientId)
+                  if (savedCfg.clientSecretSet) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.clientSecretSet', true)
+                  setDraft(nextDraft)
+                }
+                reload()
+              },
+            }),
+          ) : null,
+          inst.platform === 'wecom' ? h(Fragment, null,
+            h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+              '支持企业微信扫码创建或绑定智能机器人，采用官方 WebSocket 长连接（仅写入 wecom，与个人微信 wechat-clawbot 完全隔离，不会自动认主）；也可直接在下方手动填写 Bot ID / Secret。'),
+            h(WecomQrBox, {
+              instance: inst.instance,
+              hasToken: Boolean(
+                (getPath(draft, 'platforms.' + inst.instance + '.botId') || data?.configs?.[inst.instance]?.botId)
+                && (getPath(draft, 'platforms.' + inst.instance + '.secretSet') || data?.configs?.[inst.instance]?.secretSet),
+              ),
+              toast,
+              onConfirmed: (r) => {
+                setData(r)
+                let nextDraft = setPath(draft, 'platforms.' + inst.instance + '.secretSet', true)
+                if (r.botId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.botId', r.botId)
+                setDraft(nextDraft)
+                reload()
+              },
+              onError: (r) => {
+                if (!r?.instances) return
+                setData(r)
+                const savedCfg = r.configs?.[inst.instance]
+                if (savedCfg) {
+                  let nextDraft = draft
+                  if (savedCfg.botId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.botId', savedCfg.botId)
+                  if (savedCfg.secretSet) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.secretSet', true)
+                  setDraft(nextDraft)
+                }
+                reload()
+              },
+            }),
+          ) : null,
+          (inst.settings || []).length ? h('div', null,
+            inst.settings.map((s) => h(Row, { key: s.key, label: s.label || s.key, hint: s.hint }, field(inst, s))),
+            h('div', { className: 'ab-flex', style: { marginTop: 8 } }, h(Btn, { small: true, kind: 'primary', disabled: busy === inst.instance, onClick: () => save(inst) }, '保存平台设置')),
+          ) : h('div', { className: 'ab-small ab-muted' }, '这个平台端没有可填的设置。'),
+          h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '能力：' + (inst.legacy ? '旧版直连（由 QQ 网关页管理）' : capsText(inst.caps))),
+          h('div', { className: 'ab-flex', style: { marginTop: 8, flexWrap: 'wrap', gap: 8 } },
+            inst.platform === 'qq' && go ? h(Btn, { small: true, onClick: () => go('connect') }, '打开 QQ 详细设置') : null,
+            !inst.legacy ? h(Btn, {
+              small: true,
+              kind: 'danger',
+              disabled: busy === inst.instance || inst.enabled || inst.state === 'connected' || inst.state === 'connecting',
+              title: inst.enabled || inst.state === 'connected' || inst.state === 'connecting' ? '先停用这个平台并等待连接断开，才能移除' : '移除这个平台实例',
+              onClick: () => remove(inst),
+            }, '移除平台') : null),
+        )) : h(Card, { title: '还没有平台' }, h(Empty, { icon: '📡', text: '在「QQ 网关」里先接上一个平台；接好后这里会出现卡片。' })),
+        h(Card, { title: '人', desc: '每个人可以挂多个平台账号。合并前先预览；解绑只解除这个平台账号，不删记忆。' },
+          people.length ? people.map((p) => {
+            const curPref = (peopleData && peopleData.ownerPrimary) || draft.ownerPrimary || {}
+            const ownerOpts = (peopleData && peopleData.ownerAccountOptions) || []
+            return h('div', { key: p.person, style: { padding: '8px 0', borderBottom: '1px solid var(--ab-line)' } },
+              h('div', { className: 'ab-flex', style: { flexWrap: 'wrap', gap: 6, alignItems: 'center' } },
+                h('b', null, p.name || '(未命名)'),
+                h('span', { className: 'ab-small ab-muted' }, p.person),
+                p.owner ? h('span', { className: 'ab-badge' }, '主人') : null,
+                p.owner ? h(Fragment, null,
+                  h('span', { className: 'ab-badge mine' }, '当前主人主账号：' + ownerPrimaryLabel(curPref)),
+                  go ? h(Btn, { small: true, kind: 'ghost', onClick: () => go('access') }, '去权限页设置') : null,
+                ) : h(Fragment, null,
+                  h('span', { className: 'ab-small ab-muted' }, '固定平台：'),
+                  h('select', { className: 'ab-select', value: p.fixed || '', onChange: (e) => fix(p.person, e.target.value) },
+                    h('option', { value: '' }, '跟随最近'),
+                    [...new Set(people.flatMap((x) => x.accounts.map((a) => a.platform)))].sort().map((pl) => h('option', { key: pl, value: pl }, platformLabel(pl)))),
+                )),
+              h('div', { className: 'ab-flex', style: { flexWrap: 'wrap', gap: 6, marginTop: 6 } },
+                (p.accounts || []).length ? p.accounts.map((a) => {
+                  const accOpts = p.owner ? ownerOpts.filter((o) => o.platform === a.platform && String(o.account) === String(a.account)) : []
+                  return h('span', { key: a.platform + ':' + a.account, className: 'ab-flex', style: { gap: 4, alignItems: 'center' } },
+                    h('span', { className: 'ab-badge mine' },
+                      platformLabel(a.platform) + '：' + a.account,
+                      h('button', { type: 'button', title: '解绑', style: { marginLeft: 6, border: 0, background: 'none', cursor: 'pointer' }, onClick: () => unlink(a) }, '×')),
+                    accOpts.map((o) => {
+                      const isCurrent = isOwnerOptionSelected(curPref, o)
+                      const canSelect = isOwnerOptionSelectable(o)
+                      const btnTitle = !o.canProactive
+                        ? '仅支持回复，无法设为主人主账号'
+                        : o.hasInstance === false
+                          ? '尚未配置该平台实例，无法设为主人主账号'
+                          : !canSelect
+                            ? '当前实例尚未观测到该账号，先从该实例发一条私聊后再设为该实例主人主账号'
+                            : (isCurrent ? '已经是当前主人主账号' : '将该账号设为主人主账号（主动消息接收账号）')
+                      const btnText = isCurrent
+                        ? '当前主人主账号'
+                        : !o.canProactive
+                          ? '仅支持回复'
+                          : o.hasInstance === false
+                            ? '未配置实例'
+                            : !canSelect
+                              ? (o.multiInstance ? `${o.instance} 未观测` : '当前实例未观测')
+                              : (o.multiInstance ? `设为主人 ${o.instance} 主账号` : '设为主人主账号')
+                      return h(Btn, {
+                        key: o.key,
+                        small: true,
+                        kind: isCurrent ? 'ghost' : undefined,
+                        disabled: busy === 'owner-primary' || !canSelect || isCurrent,
+                        title: btnTitle,
+                        onClick: () => setPrimary({ mode: 'fixed', platform: o.platform, instance: o.instance, account: o.account }),
+                      }, btnText)
+                    }))
+                }) : h('span', { className: 'ab-small ab-muted' }, '还没有账号')),
+            )
+          }) : h('div', { className: 'ab-small ab-muted' }, '记忆里还没有人物。'),
+          h('div', { className: 'ab-muted ab-small', style: { marginTop: 10 } }, '合并两个人（先预览，再确认）：'),
+          h('div', { className: 'ab-flex', style: { flexWrap: 'wrap', gap: 6, marginTop: 6 } },
+            h('select', { className: 'ab-select', value: mergeFrom, onChange: (e) => setMergeFrom(e.target.value) },
+              h('option', { value: '' }, '从谁'), people.map((p) => h('option', { key: p.person, value: p.person }, p.name || p.person))),
+            h('select', { className: 'ab-select', value: mergeInto, onChange: (e) => setMergeInto(e.target.value) },
+              h('option', { value: '' }, '并到谁'), people.map((p) => h('option', { key: p.person, value: p.person }, p.name || p.person))),
+            h(Btn, { small: true, onClick: () => merge(true) }, '预览合并'),
+            h(Btn, { small: true, kind: 'primary', disabled: !mergeMsg || mergeMsg.dryRun !== true, onClick: () => merge(false) }, '确认合并')),
+          mergeMsg ? h('pre', { className: 'ab-code', style: { whiteSpace: 'pre-wrap', marginTop: 8 } }, JSON.stringify(mergeMsg, null, 2)) : null),
+        h(Card, { title: '最近聊天', desc: '显示为「平台 + 会话」，不用记 QQ 号。白名单和按聊天选模型可以直接用这里的 ChatId。' },
+          chats.length ? chats.map((c) => h('div', { key: c.chatId, className: 'ab-flex', style: { alignItems: 'center', gap: 8, padding: '5px 0', borderBottom: '1px solid var(--ab-line)' } },
+            h('span', { className: 'ab-badge' }, platformLabel(c.platform)),
+            h('span', null, c.kind === 'group' ? '群' : '私聊', ' · ', c.name || c.chatId),
+            h('div', { className: 'ab-spacer' }),
+            h('code', { className: 'ab-small ab-muted' }, c.chatId))) : h('div', { className: 'ab-small ab-muted' }, '还没有聊天记录。')),
+        h(Card, { title: '从 QQ 版导入', desc: '只读预检 → 确认 → 导入。导入前会先把记忆和身份库成组备份；不覆盖现有主人的数据。' },
+          h('div', { className: 'ab-flex', style: { gap: 6, flexWrap: 'wrap' } },
+            h('input', { className: 'ab-input', style: { minWidth: 260, flex: 1 }, placeholder: 'QQ 版数据目录，例如 D:\\Aurabot\\data', value: importPath, onChange: (e) => setImportPath(e.target.value) }),
+            h(Btn, { small: true, disabled: importBusy, onClick: previewImport }, '预检'),
+            h(Btn, { small: true, kind: 'primary', disabled: importBusy || !importPreview || importPreview.ok === false, onClick: doImport }, '确认导入')),
+          importMsg ? h('div', { className: 'ab-note', style: { marginTop: 8 } }, importMsg) : null,
+          importPreview ? h('pre', { className: 'ab-code', style: { whiteSpace: 'pre-wrap', maxHeight: 260, overflow: 'auto', marginTop: 8 } }, JSON.stringify(importPreview, null, 2)) : null),
+      )
+    }
+
+    function Connect({ st, draft, setDraft, toast, reload, saveChannel, testChannel }) {
       const f = useField(draft, setDraft)
       const sl = st.snowluma
       const [procs, setProcs] = useState(null)
@@ -1770,6 +3965,38 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       // 远端桌宠直连：对外地址的本地编辑态（null = 跟着服务端当前值显示）
       const [pubBase, setPubBase] = useState(null)
       const [noticeOpen, setNoticeOpen] = useState(false)
+      // SnowLuma 原生 statusCommand；不在 DSH 配置里重造一份。
+      const [slCmd, setSlCmd] = useState(null)
+      const [slCmdBusy, setSlCmdBusy] = useState(false)
+      const [slCmdError, setSlCmdError] = useState('')
+      useEffect(() => {
+        if (!sl.running) { setSlCmd(null); setSlCmdError(''); return }
+        let alive = true
+        get('/snowluma/status-command').then((r) => {
+          if (!alive) return
+          if (r.ok) { setSlCmd(r.statusCommand); setSlCmdError('') }
+          else setSlCmdError(r.message || '读取失败')
+        }).catch((error) => { if (alive) setSlCmdError(error.message || '读取失败') })
+        return () => { alive = false }
+      }, [sl.running])
+      const saveSlCmd = async () => {
+        if (!slCmd || slCmdBusy) return
+        setSlCmdBusy(true)
+        try {
+          const r = await post('/snowluma/status-command/save', { enabled: slCmd.enabled === true, trigger: slCmd.trigger })
+          if (r.ok) {
+            setSlCmd(r.statusCommand || slCmd)
+            setSlCmdError('')
+            toast(r.message || '已保存到 SnowLuma', 'ok')
+          } else {
+            toast(r.message || '保存失败', 'err')
+          }
+        } catch (error) {
+          toast(error.message || '保存失败', 'err')
+        } finally {
+          setSlCmdBusy(false)
+        }
+      }
       const conn = st.onebot.state === 'connected'
       const loadProcs = async () => { const r = await get('/snowluma/processes'); setProcs(r.list || []); setOtherProcs(r.others || []); if (!r.ok) toast(r.message) }
       const act = (p) => async () => { const r = await post(p); toast(r.message || (r.ok ? '好了' : '没成功')); reload() }
@@ -1786,7 +4013,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h(Btn, { small: true, kind: 'ghost', onClick: () => setNoticeOpen(false) }, '关闭')),
           h(DisconnectNotice, { draft, setDraft, saveChannel, testChannel }))) : null
       return h(Fragment, null, h('div', { className: 'ab-grid' },
-        h(Card, { title: '用什么接 QQ', right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导') : null }, h(GatewayChoice, { draft, setDraft })),
+        h(Card, { title: '用什么接 QQ' }, h(GatewayChoice, { draft, setDraft })),
         external ? h(Card, { title: '接上 QQ（已有的 OneBot 机器人）', desc: '让你的 OneBot 服务登录机器人号 ' + (draft.botQQ || '') + '，把它的正向 WebSocket 地址填在这里，保存后插件就会去连。插件只连接，不会启动或注入任何东西；连上后会先核对登录的是不是机器人号，不是就断开。' },
           h(OneBotFields, { draft, f }),
           h(Row, { label: '机器人 QQ 号' }, f.text('botQQ')),
@@ -1844,7 +4071,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               } }, '搬过去')))),
         h(Card, { title: '连接状态' },
           h('div', { className: 'ab-kv' },
-            h('span', null, 'QQ 网关'), h('span', null, h('span', { className: 'ab-flex' }, h('i', { className: cx('ab-dot', conn ? 'ok' : st.onebot.state === 'connecting' ? 'warn' : 'err') }), { connected: '已连上', connecting: '连接中', disconnected: '断开了，正在重连', stopped: '没启动（总开关关着）', unconfigured: '还没配置' }[st.onebot.state] || st.onebot.state)),
+            h('span', null, 'QQ 网关'), h('span', null, h('span', { className: 'ab-flex' }, h('i', { className: cx('ab-dot', conn ? 'ok' : st.onebot.state === 'connecting' ? 'warn' : 'err') }), { connected: '已连上', connecting: '连接中', disconnected: '断开了，正在重连', stopped: '未连接', unconfigured: '还没配置' }[st.onebot.state] || st.onebot.state)),
             h('span', null, '登录的号'), h('span', null, login ? login.nickname + '（' + login.uin + '）' + (login.uin !== draft.botQQ ? ' ⚠ 不是机器人号！' : '') : '—'),
             h('span', null, 'HTTP'), h('span', null, st.onebot.endpoint.httpUrl || '—'),
             h('span', null, 'WebSocket'), h('span', null, st.onebot.endpoint.wsUrl || '—'),
@@ -1892,8 +4119,20 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '手动 HTTP 地址', hint: '留空 = 自动' }, f.text('snowluma.httpUrl', { placeholder: 'http://127.0.0.1:3000' })),
           h(Row, { label: '手动 WS 地址', hint: '留空 = 自动' }, f.text('snowluma.wsUrl', { placeholder: 'ws://127.0.0.1:3001' })),
           h(Row, { label: '手动 HTTP 令牌' }, f.text('snowluma.httpToken', { type: 'password', placeholder: draft.snowluma.httpTokenSet ? '已保存' : '留空 = 自动' })),
-          h(Row, { label: '手动 WS 令牌' }, f.text('snowluma.wsToken', { type: 'password', placeholder: draft.snowluma.wsTokenSet ? '已保存' : '留空 = 自动' })),
+          h(Row, { label: '手动 WS 令牌' }, f.secret('snowluma.wsToken', { placeholder: draft.snowluma.wsTokenSet ? '已保存' : '留空 = 自动' })),
         ),
+        h(Card, { title: 'SnowLuma 状态命令（原生）', desc: '这是 SnowLuma 自带的 statusCommand，不是 Aurabot 另写的回复。开启后由 SnowLuma 回复版本、平台和运行时长。' },
+          !sl.running
+            ? h('div', { className: 'ab-small ab-muted' }, '先启动 SnowLuma，才能读取和修改它的配置。')
+            : slCmd
+              ? h(Fragment, null,
+                h(Row, { label: '启用状态命令' }, h(Switch, { on: slCmd.enabled === true, onChange: (v) => setSlCmd({ ...slCmd, enabled: v }) })),
+                h(Row, { label: '触发词', hint: '默认 #sl；SnowLuma 按整条文本匹配，不区分大小写' },
+                  h('input', { className: 'ab-input', value: slCmd.trigger, disabled: slCmdBusy, onChange: (e) => setSlCmd({ ...slCmd, trigger: e.target.value }) })),
+                h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                  h(Btn, { small: true, kind: 'primary', disabled: slCmdBusy, onClick: saveSlCmd }, slCmdBusy ? '保存中…' : '保存到 SnowLuma'),
+                  h('span', { className: 'ab-small ab-muted' }, '开启后会同时让 SnowLuma 吞掉这条消息，避免 Aurabot 再回一遍。')))
+              : h('div', { className: 'ab-small ab-muted' }, slCmdError || '正在读取 SnowLuma 配置…')),
       ), noticeModal)
     }
 
@@ -2347,8 +4586,23 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [quickQQ, setQuickQQ] = useState('')
       const [batchOpen, setBatchOpen] = useState(false)
       const [batchText, setBatchText] = useState('')
+      const [knownChats, setKnownChats] = useState([])
+      const [ownerChatIds, setOwnerChatIds] = useState([])
       const [permissionGroupsOpen, setPermissionGroupsOpen] = useState({ 功能: true })
       const { busy, apply, applyMany } = usePermissionSave(toast, reload)
+      useEffect(() => { get('/platforms/chats').then((r) => setKnownChats(r.list || [])).catch(() => {}) }, [])
+      useEffect(() => {
+        get('/platforms/people').then((r) => {
+          const ownerPerson = (r.list || []).find((p) => p.owner)
+          const ids = []
+          for (const account of ownerPerson?.accounts || []) {
+            if (!account?.platform || !account?.account) continue
+            ids.push(`${account.platform}:private:${account.account}`)
+            if (account.platform === 'qq') ids.push(`private:${account.account}`)
+          }
+          setOwnerChatIds(ids)
+        }).catch(() => {})
+      }, [])
       const modules = (st.modules || []).map(({ id, running, commands }) => [id, running, commands])
       const catalogVersion = JSON.stringify(modules)
       useEffect(() => {
@@ -2365,26 +4619,29 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         return false
       }
       const cfg = st.config
-      const owner = String(cfg.ownerQQ)
+      const owner = String(cfg.ownerQQ || '')
+      const isOwnerChat = (value) => Boolean(value) && (String(value) === owner || String(value) === `private:${owner}` || ownerChatIds.includes(String(value)))
       const privateAllow = (cfg.allow.private || []).map(String)
-      const isOpen = (qq) => privateAllow.includes(String(qq))
+      const isOpen = (qq) => isOwnerChat(qq) || privateAllow.includes(String(qq))
+      const validPrivate = (v) => /^\d{5,12}$/.test(String(v)) || /^[a-z][a-z0-9-]*:private:/.test(String(v))
+      const knownPrivate = knownChats.filter((c) => c.kind === 'private')
       const saved = [cfg.allow.private, ...Object.values(cfg.capabilityAllow || {}), ...Object.values(cfg.commandAllow || {})]
-      const ids = [...new Set(saved.flat().map(String))].filter((id) => id !== owner)
-      const names = new Map(friends.map(({ id, name }) => [id, name]))
+      const ids = [...new Set([...saved.flat().map(String), ...knownPrivate.map((c) => c.chatId)])].filter((id) => id !== owner)
+      const names = new Map([...friends.map(({ id, name }) => [id, name]), ...knownPrivate.map((c) => [c.chatId, c.name || c.chatId])])
       const q = query.trim().toLowerCase()
       const matching = [...new Set([...ids, ...names.keys()])].filter((id) => id !== owner && (!q ? ids.includes(id) || names.has(id) : id.includes(q) || names.get(id)?.toLowerCase().includes(q)))
       const entries = matching.slice(0, 50)
       const id = selected || (!q ? entries[0] : '')
       const open = Boolean(id && isOpen(id))
       const has = (key) => key === 'chat' ? open : (cfg.capabilityAllow?.[key] || cfg.commandAllow?.[key] || []).includes(id)
-      const canOpen = /^\d{5,12}$/.test(q) && q !== owner && !entries.includes(q)
+      const canOpen = validPrivate(q) && !isOwnerChat(q) && !entries.includes(q)
       const permissions = catalog?.list || []
       const known = new Set(permissions.map(({ key }) => key))
       const inactive = Object.keys(cfg.commandAllow || {}).filter((key) => has(key) && !known.has(key))
       const quickId = quickQQ.trim()
-      const canQuickAdd = /^\d{5,12}$/.test(quickId) && quickId !== owner && !isOpen(quickId)
+      const canQuickAdd = validPrivate(quickId) && !isOwnerChat(quickId) && !isOpen(quickId)
       const addPrivate = async (qq) => {
-        if (!/^\d{5,12}$/.test(String(qq)) || String(qq) === owner) return
+        if (!validPrivate(qq) || isOwnerChat(qq)) return
         if (await apply(String(qq), 'private', { chat: true })) { setSelected(String(qq)); setQuickQQ('') }
       }
       const batchTokens = batchText.split(/[\s,，;；、]+/).filter(Boolean)
@@ -2400,13 +4657,17 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         const publicFeature = (key === 'image' && cfg.imageGen.ownerOnly === false) || (key === 'song' && cfg.song.ownerOnly === false)
         const hint = publicFeature ? `${description}。当前功能对所有白名单会话开放。` : description
         return h(Row, { key, label, hint },
-          h(Switch, { on: has(key), title: label, disabled: busy, onChange: (value) => apply(id, 'private', { [key]: value }) }))
+          h(Switch, { on: has(key), title: label, disabled: busy || isOwnerChat(id), onChange: (value) => apply(id, 'private', { [key]: value }) }))
       }
       return h('div', { className: 'ab-permission-grid' },
         h(Card, { title: '私聊用户', className: 'ab-permission-card', desc: '按昵称选好友，或输入 QQ 号添加。', right: h('div', { className: 'ab-flex', style: { gap: 6, flexWrap: 'wrap' } },
           h(Btn, { small: true, kind: 'ghost', onClick: loadFriends }, friends.length ? '刷新好友' : '读取 QQ 好友'),
           h(Btn, { small: true, kind: 'primary', onClick: () => setBatchOpen(!batchOpen) }, batchOpen ? '收起' : '批量添加')) },
           h('input', { className: 'ab-input wide', value: query, 'aria-label': '搜索已授权用户或好友昵称', placeholder: '搜索已授权用户或好友昵称', onChange: (e) => setQuery(e.target.value) }),
+          knownPrivate.length ? h('div', { className: 'ab-flex', style: { marginTop: 6 } },
+            h('select', { className: 'ab-select', value: '', onChange: (e) => { if (e.target.value) setSelected(e.target.value) } },
+              h('option', { value: '' }, '从最近私聊选择'),
+              knownPrivate.filter((c) => !isOpen(c.chatId)).map((c) => h('option', { key: c.chatId, value: c.chatId }, platformLabel(c.platform) + ' · ' + (c.name || c.chatId))))) : null,
           h('div', { className: 'ab-flex', style: { marginTop: 6, flexWrap: 'wrap' } },
             h('input', { className: 'ab-input', style: { flex: 1, minWidth: 140 }, inputMode: 'numeric', value: quickQQ, 'aria-label': '直接输入 QQ 号添加私聊', placeholder: '输入 QQ 号（5～12 位）', onChange: (e) => setQuickQQ(e.target.value) }),
             h(Btn, { kind: 'primary', disabled: busy || !canQuickAdd, onClick: () => addPrivate(quickId) }, '添加私聊'),
@@ -2425,20 +4686,20 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               type: 'button', className: cx('ab-permission-person', qq === id && 'on'), 'aria-pressed': qq === id,
               disabled: busy, onClick: () => setSelected(qq),
             }, h('span', null, names.get(qq) || qq, names.get(qq) ? h('small', null, qq) : null),
-            h('small', null, isOpen(qq) ? '允许私聊' : ids.includes(qq) ? '已暂停' : '未授权')),
+            h('small', null, isOwnerChat(qq) ? '主人（自动允许）' : isOpen(qq) ? '允许私聊' : ids.includes(qq) ? '已暂停' : '未授权')),
             !isOpen(qq) ? h(Btn, { small: true, kind: 'ghost', disabled: busy, onClick: () => addPrivate(qq) }, '添加') : null))),
           canOpen ? h(Btn, { small: true, disabled: busy, onClick: () => setSelected(q) }, `查看 ${q} 的权限`) : null,
           !entries.length && !canOpen ? h('p', { className: 'ab-muted ab-small' }, q ? '没有匹配的用户' : '读取好友后可以按昵称添加；也可以在上方直接输入 QQ 号。') : null,
           matching.length > entries.length ? h('p', { className: 'ab-muted ab-small' }, '请继续输入，缩小搜索范围。') : null,
         ),
         !id ? h(Card, null, h(Empty, { text: '选择一位私聊用户来管理授权' }))
-          : h(Card, { title: names.get(id) || id, className: 'ab-permission-card', desc: names.get(id) ? `QQ ${id}` : undefined },
-            h('div', { className: 'ab-permission-options' }, toggle({ key: 'chat', label: '允许私聊', description: '关闭会暂停这个人的其他授权，重新开启即可恢复。' })),
+          : h(Card, { title: names.get(id) || id, className: 'ab-permission-card', desc: isOwnerChat(id) ? '主人账号：自动允许私聊，权限由主人设置控制' : names.get(id) ? `QQ ${id}` : undefined },
+            h('div', { className: 'ab-permission-options' }, toggle({ key: 'chat', label: '允许私聊', description: isOwnerChat(id) ? '主人账号自动允许，不需要加入白名单。' : '关闭会暂停这个人的其他授权，重新开启即可恢复。' })),
             !open ? h('p', { className: 'ab-muted ab-small' }, '这个人目前无法私聊。可以先选好功能，开启私聊后授权生效。') : null,
             catalog?.ok === false ? h('p', { className: 'ab-note err' }, catalog.message || '读取可授权项失败') : null,
             catalog?.ok ? h(Fragment, null,
               h('div', { className: 'ab-flex', style: { margin: '10px 0', flexWrap: 'wrap' } },
-                h(Btn, { small: true, disabled: busy || (open && has('help') && has('reset')), onClick: () => apply(id, 'private', { chat: true, help: true, reset: true }) }, open ? '授予会话自助' : '开放私聊和会话自助'),
+                h(Btn, { small: true, disabled: busy || isOwnerChat(id) || (open && has('help') && has('reset')), onClick: () => apply(id, 'private', { chat: true, help: true, reset: true }) }, open ? '授予会话自助' : '开放私聊和会话自助'),
                 h('span', { className: 'ab-muted ab-small' }, '包含 /help、/reset')),
               ['功能', '命令', '扩展命令'].map((group) => {
                 const items = permissions.filter((item) => item.group === group)
@@ -2465,29 +4726,509 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
 
     function GroupPermissions({ st, toast, reload, go }) {
       const [input, setInput] = useState('')
+      const [knownChats, setKnownChats] = useState([])
+      useEffect(() => { get('/platforms/chats').then((r) => setKnownChats((r.list || []).filter((c) => c.kind === 'group'))).catch(() => {}) }, [])
       const { busy, apply } = usePermissionSave(toast, reload)
       const id = input.trim()
       const groups = st.config.allow.groups
+      const groupChats = knownChats.filter((c) => !groups.includes(c.chatId))
+      const valid = /^\d{5,}$/.test(id) || /^[a-z][a-z0-9-]*(?:#\d+)?:group:\S+$/i.test(id)
       return h('div', { className: 'ab-grid' },
-        h(Card, { title: '群消息设置', desc: '选一个群，设置是否聊天、仅用模块，以及旁听。无需另外添加白名单。' },
+        h(Card, { title: '群消息设置', desc: '设置群聊权限、仅用模块和旁听。支持旧 QQ 群号，也支持平台群 ChatId。' },
           h(Btn, { kind: 'primary', onClick: () => go('group') }, '打开群聊设置'),
           h('details', { style: { marginTop: 16 } },
             h('summary', { style: { cursor: 'pointer' } }, '直接编辑群白名单'),
-            h('p', { className: 'ab-muted ab-small' }, '这里仅改名单，操作立即生效。新群默认允许 AI 聊天；已有的「仅模块」限制保留。'),
-            h('div', { className: 'ab-flex', style: { flexWrap: 'wrap' } },
-              h('input', { className: 'ab-input', 'aria-label': '群号', placeholder: '输入群号', inputMode: 'numeric', value: input, onChange: (e) => setInput(e.target.value) }),
-              h(Btn, { disabled: busy || !/^\d{5,}$/.test(id) || groups.includes(id), onClick: async () => { if (await apply(id, 'group', { chat: true })) setInput('') } }, '添加群聊')),
+            h('p', { className: 'ab-muted ab-small' }, '名单更改立即生效。新群默认允许 AI 聊天，已有的「仅模块」限制保留。'),
+            groupChats.length ? h('div', { className: 'ab-flex', style: { marginBottom: 6, flexWrap: 'wrap' } },
+              h('select', { className: 'ab-select', value: '', onChange: (e) => e.target.value && setInput(e.target.value) },
+                h('option', { value: '' }, '从已知群聊选择'),
+                groupChats.map((c) => h('option', { key: c.chatId, value: c.chatId }, platformLabel(c.platform) + ' · ' + (c.name || c.chatId))))) : null,
+            h('div', { className: 'ab-flex' },
+              h('input', { className: 'ab-input', 'aria-label': '群号或平台群 ChatId', placeholder: '输入群号，或平台:group:id', value: input, onChange: (e) => setInput(e.target.value) }),
+              h(Btn, { kind: 'primary', disabled: busy || !valid || groups.includes(id), onClick: async () => { if (await apply(id, 'group', { chat: true })) setInput('') } }, '添加群聊')),
             groups.map((qq) => h(Row, { key: qq, label: qq, hint: (st.config.group.moduleOnlyGroups || []).includes(qq) ? '仅模块' : '允许 AI 聊天' }, h(Btn, { small: true, disabled: busy, onClick: () => apply(qq, 'group', { chat: false }) }, '移除')))),
         ),
-        modOn(st, 'group-admin') ? h(GroupRoles, null) : null,
+        modOn(st, 'group-admin') ? h(GroupRoles, { toast }) : null,
       )
+    }
+
+    function PinIcon({ filled }) {
+      return h('svg', {
+        width: 13, height: 13, viewBox: '0 0 24 24', fill: filled ? 'currentColor' : 'none',
+        stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      },
+        h('path', { d: 'M12 17v5' }),
+        h('path', { d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' }))
     }
 
     function GlobalAccess({ st, draft, setDraft, toast }) {
       const f = useField(draft, setDraft)
+      const [peopleInfo, setPeopleInfo] = useState(null)
+      const [testSending, setTestSending] = useState(false)
+      const [testResult, setTestResult] = useState(null)
+      const refreshPeople = () => get('/platforms/people').then((r) => {
+        if (r && r.ok !== false) setPeopleInfo(r)
+      }).catch(() => {})
+      const primaryKey = JSON.stringify(st && st.config ? st.config.ownerPrimary : null)
+      const platformsKey = JSON.stringify(st && st.config ? st.config.platforms : null)
+      const onebotState = st && st.onebot ? st.onebot.state : ''
+      const proactiveRouteKey = JSON.stringify([
+        st?.config?.ownerPersonId, st?.config?.enabled, st?.config?.multiPlatformPrivateSession, st?.config?.dryRun, st?.config?.debug,
+        st?.platforms?.map(({ instance, state, enabled, caps }) => [instance, state, enabled, caps?.proactive]),
+      ])
+      useEffect(() => { refreshPeople() }, [primaryKey, platformsKey, onebotState, proactiveRouteKey])
+      // 保持与旧 VM 测试 Hook 槽位兼容：新增交互 Hook 一律放在现有 useEffect 之后
+      const [dragState, setDragState] = useState(null)
+      const dragKeyRef = useRef('')
+      const prioListRef = useRef(null)
+      const dragSessionRef = useRef(null)
+      const swapLatestRef = useRef(null)
+      useEffect(() => () => { dragSessionRef.current?.clean?.() }, [])
+
+      const pref = draft.ownerPrimary || { mode: 'fixed', platform: '', instance: '', account: '', fallback: false, noticeFallback: true, fallbackOrder: [] }
+      const options = (peopleInfo && peopleInfo.ownerAccountOptions) || []
+      const optValue = (o) => 'account:' + o.platform + ':' + o.instance + ':' + o.account
+      const matchedOpt = pref.mode === 'recent' || (!pref.platform && !pref.instance)
+        ? null
+        : options.find((o) => isOwnerOptionSelected(pref, o))
+      const selectValue = pref.mode === 'recent'
+        ? '__recent__'
+        : (!pref.platform && !pref.instance)
+          ? '__default__'
+          : matchedOpt
+            ? optValue(matchedOpt)
+            : '__orphan__'
+
+      const onSelectPrimary = (val) => {
+        if (val === '__default__') {
+          setDraft(setPath(draft, 'ownerPrimary', { ...pref, mode: 'fixed', platform: '', instance: '', account: '' }))
+        } else if (val === '__recent__') {
+          setDraft(setPath(draft, 'ownerPrimary', { ...pref, mode: 'recent', platform: '', instance: '', account: '' }))
+        } else if (val.startsWith('account:')) {
+          const hit = options.find((o) => optValue(o) === val)
+          if (hit) setPrimaryFromOption(hit)
+        }
+      }
+      const setPrimaryFromOption = (hit) => {
+        if (!hit || !isOwnerOptionSelectable(hit)) return
+        const hasCustom = Array.isArray(pref.fallbackOrder) && pref.fallbackOrder.length > 0
+        // 保留旧固定主账号作为紧随新主账号之后的备选顺位（即使历史自定义列表遗漏过旧主账号，也不让其悄然掉出回退）
+        const nextOrder = hasCustom
+          ? normalizeOwnerPriorityOrder([hit, ...(matchedOpt ? [matchedOpt] : []), ...pref.fallbackOrder])
+          : pref.fallbackOrder
+        setDraft(setPath(draft, 'ownerPrimary', { ...pref, mode: 'fixed', platform: hit.platform, instance: hit.instance, account: hit.account, fallbackOrder: nextOrder }))
+      }
+
+      const formatOptLabel = (o) => {
+        const instPart = (o.multiInstance || (o.instance && o.instance !== o.platform)) ? ` · ${o.instance}` : ''
+        const selectable = isOwnerOptionSelectable(o)
+        const statusPart = !o.canProactive
+          ? '（仅支持回复，无法设为主人主账号）'
+          : o.hasInstance === false
+            ? '（未配置平台实例，无法设为主人主账号）'
+            : !selectable
+              ? '（当前实例未观测到，无法设为主人主账号）'
+              : !o.enabled
+                ? '（已停用）'
+                : o.state === 'connected'
+                  ? '（在线）'
+                  : o.state === 'connecting'
+                    ? '（连接中）'
+                    : '（未连接）'
+        const unobservedTag = selectable && !o.multiInstance && o.observed === false && !o.legacy ? ' · 未观测' : ''
+        return '主人 · ' + platformLabel(o.platform) + instPart + ' · ' + o.account + statusPart + unobservedTag
+      }
+
+      const { customActive: hasCustomOrder, included: orderedOptions, excluded: excludedOptions } = splitOwnerPriorityOptions(options, pref.fallbackOrder, pref)
+      const hasPinnedPrimary = Boolean(orderedOptions[0] && orderedOptions[0]._pinnedPrimary)
+      const minEditableIdx = hasPinnedPrimary ? 1 : 0
+      const reorderableCount = orderedOptions.length - minEditableIdx
+      const applyFallbackOrder = (nextItems) => {
+        const cleaned = normalizeOwnerPriorityOrder(nextItems.filter((item) => !item._pinnedPrimary || item._inSavedOrder))
+        setDraft(setPath(draft, 'ownerPrimary', { ...pref, fallbackOrder: cleaned }))
+      }
+      const swapPriorityItems = (idxA, idxB) => {
+        if (idxA < minEditableIdx || idxB < minEditableIdx || idxA >= orderedOptions.length || idxB >= orderedOptions.length || idxA === idxB) return
+        const next = orderedOptions.slice()
+        const tmp = next[idxA]
+        next[idxA] = next[idxB]
+        next[idxB] = tmp
+        applyFallbackOrder(next)
+      }
+      const movePriorityItem = (fromIdx, toIdx) => swapPriorityItems(fromIdx, toIdx)
+      swapLatestRef.current = { orderedOptions, swapPriorityItems, minEditableIdx }
+      const canRemovePriorityItem = (idx) => idx >= minEditableIdx && idx < orderedOptions.length
+        && (orderedOptions.length > 1 || orderedOptions[idx]._missingOwnerOption === true)
+      const removePriorityItem = (idx) => {
+        if (!canRemovePriorityItem(idx)) return
+        const next = orderedOptions.filter((_, i) => i !== idx)
+        applyFallbackOrder(next)
+      }
+      const includePriorityItem = (opt) => {
+        const k = ownerOptionKey(opt)
+        if (!k || orderedOptions.some((x) => ownerOptionKey(x) === k)) return
+        applyFallbackOrder([...orderedOptions, opt])
+      }
+      const resetPriorityOrder = () => {
+        setDraft(setPath(draft, 'ownerPrimary', { ...pref, fallbackOrder: [] }))
+      }
+      const startPointerDrag = (e, rowKey, isPinned) => {
+        if (isPinned || reorderableCount <= 1 || typeof window === 'undefined') return
+        if (e.button !== undefined && e.button !== 0) return
+        const target = e.target
+        if (target && typeof target.closest === 'function' && target.closest('button, a, input, select, textarea')) return
+        if (e.pointerType === 'touch' && !(target && typeof target.closest === 'function' && target.closest('.ab-prio-handle'))) return
+        dragSessionRef.current?.clean?.()
+        try { e.preventDefault?.() } catch {}
+        const startX = Number(e.clientX) || 0
+        const startY = Number(e.clientY) || 0
+        let active = false
+        let currentOver = rowKey
+        dragKeyRef.current = rowKey
+        const hitTestRowKey = (cx, cy) => {
+          const listEl = prioListRef.current
+          if (!listEl || typeof listEl.querySelectorAll !== 'function') return ''
+          const rows = listEl.querySelectorAll('[data-prio-key]')
+          for (let i = 0; i < rows.length; i++) {
+            const el = rows[i]
+            if (el.getAttribute('data-prio-pinned') === 'true') continue
+            const r = el.getBoundingClientRect()
+            if (cy >= r.top && cy <= r.bottom && cx >= r.left - 24 && cx <= r.right + 24) {
+              return el.getAttribute('data-prio-key') || ''
+            }
+          }
+          return ''
+        }
+        const onMove = (ev) => {
+          const cx = Number(ev.clientX) || 0
+          const cy = Number(ev.clientY) || 0
+          if (!active) {
+            if (Math.hypot(cx - startX, cy - startY) < 4) return
+            active = true
+            dragKeyRef.current = rowKey
+          }
+          const hit = hitTestRowKey(cx, cy)
+          currentOver = hit || rowKey
+          setDragState((cur) => (cur && cur.dragKey === rowKey && cur.overKey === currentOver ? cur : { dragKey: rowKey, overKey: currentOver }))
+        }
+        const finish = (commit) => {
+          clean()
+          const latest = swapLatestRef.current
+          dragKeyRef.current = ''
+          setDragState(null)
+          if (!commit || !active || !currentOver || currentOver === rowKey || !latest) return
+          const fromIdx = latest.orderedOptions.findIndex((x) => ownerOptionKey(x) === rowKey)
+          const toIdx = latest.orderedOptions.findIndex((x) => ownerOptionKey(x) === currentOver)
+          if (fromIdx >= latest.minEditableIdx && toIdx >= latest.minEditableIdx && fromIdx !== toIdx) {
+            latest.swapPriorityItems(fromIdx, toIdx)
+          }
+        }
+        const onUp = (ev) => {
+          if (active) {
+            const hit = hitTestRowKey(Number(ev.clientX) || 0, Number(ev.clientY) || 0)
+            if (hit) currentOver = hit
+          }
+          finish(true)
+        }
+        const onCancel = () => finish(false)
+        const onKey = (ev) => { if (ev.key === 'Escape') finish(false) }
+        const clean = () => {
+          window.removeEventListener('pointermove', onMove)
+          window.removeEventListener('pointerup', onUp)
+          window.removeEventListener('pointercancel', onCancel)
+          window.removeEventListener('keydown', onKey)
+          if (dragSessionRef.current && dragSessionRef.current.clean === clean) dragSessionRef.current = null
+        }
+        dragSessionRef.current = { clean }
+        window.addEventListener('pointermove', onMove)
+        window.addEventListener('pointerup', onUp)
+        window.addEventListener('pointercancel', onCancel)
+        window.addEventListener('keydown', onKey)
+      }
+      const fallbackStatusBadge = (o) => {
+        if (o._missingOwnerOption) return { text: '当前账号列表未返回', cls: 'warn' }
+        const selectable = isOwnerOptionSelectable(o)
+        if (!o.canProactive) return { text: '仅支持回复（将跳过）', cls: '' }
+        if (o.hasInstance === false) return { text: '未配置实例（将跳过）', cls: '' }
+        if (!selectable) return { text: '当前实例未观测（将跳过）', cls: '' }
+        if (!o.enabled) return { text: '已停用', cls: '' }
+        if (o.state === 'connected') return { text: '在线', cls: 'ok' }
+        if (o.state === 'connecting') return { text: '连接中', cls: '' }
+        return { text: '未连接', cls: '' }
+      }
+      const unboundInstances = ((st && st.platforms) || []).filter((inst) => (
+        inst
+        && inst.enabled !== false
+        && !options.some((o) => o.platform === inst.platform && o.instance === inst.instance && !o.unlinkedOnInstance)
+      ))
+      const unboundInstLabel = (x) => (
+        (x.name && x.name !== x.platform && x.name !== x.instance)
+          ? ((x.instance && x.instance !== x.platform) ? `${x.name}（${x.instance}）` : x.name)
+          : ((x.instance && x.instance !== x.platform) ? `${platformLabel(x.platform)} · ${x.instance}` : (x.name || platformLabel(x.platform) || x.instance))
+      )
+
+      const sharedProRoute = peopleInfo?.resolvedSharedProactiveRoute
+      const proRoute = sharedProRoute || peopleInfo?.resolvedProactiveRoute
+      const noticeRoute = peopleInfo && peopleInfo.resolvedNoticeRoute
+      const fallbackPreview = peopleInfo && peopleInfo.resolvedFallbackPreview
+      const lastBlocked = peopleInfo && peopleInfo.lastBlockedRoute
+      const hasUnsavedPrimary = Boolean(st && st.config && JSON.stringify(pref) !== JSON.stringify(st.config.ownerPrimary))
+      const fallbackPreviewNode = (() => {
+        if (!fallbackPreview) return null
+        const switchLine = `普通主动聊天和共享主动搭话回退：${fallbackPreview.proactiveFallbackEnabled ? '开启' : '关闭'}｜系统通知回退：${fallbackPreview.noticeFallbackEnabled ? '开启' : '关闭'}`
+        let detail = ''
+        let cls = 'ab-small ab-muted'
+        if (fallbackPreview.reason === 'ok' && fallbackPreview.available) {
+          const targetTxt = ownerTargetText(fallbackPreview.target) || fallbackPreview.chatId
+          detail = fallbackPreview.proactiveFallbackEnabled
+            ? `主账号不可用时下一可用顺位：${targetTxt}`
+            : `主账号不可用时下一可用顺位（当前仅系统通知会改发，主动搭话会暂缓）：${targetTxt}`
+          if (!fallbackPreview.proactiveFallbackEnabled) cls = 'ab-note warn'
+        } else if (fallbackPreview.reason === 'fallback-disabled') {
+          cls = 'ab-note warn'
+          detail = fallbackPreview.candidateTarget
+            ? `下一顺位：${ownerTargetText(fallbackPreview.candidateTarget)}，但当前回退开关均关闭，不会自动发送`
+            : '当前回退开关均关闭，且暂无其他在线备选账号'
+        } else if (fallbackPreview.reason === 'no-route') {
+          cls = 'ab-note warn'
+          detail = '主账号不可用时：暂无其他在线且支持主动消息的备选账号'
+        } else if (fallbackPreview.reason === 'recent-preview') {
+          const curTxt = fallbackPreview.currentTarget ? ownerTargetText(fallbackPreview.currentTarget) : '暂无最近活跃在线平台（将按下方顺位尝试）'
+          const candTxt = fallbackPreview.candidateTarget ? ownerTargetText(fallbackPreview.candidateTarget) : '暂无其他可用顺位'
+          detail = `当前优先：最近私聊平台（${curTxt}）；若不可用则顺延：${candTxt}`
+        } else if (fallbackPreview.reason === 'not-applicable') {
+          detail = '当前为「未单独指定」模式，直接按列表默认顺位接收' + (fallbackPreview.candidateTarget ? `（下一可用候选：${ownerTargetText(fallbackPreview.candidateTarget)}）` : '')
+        } else if (fallbackPreview.reason === 'no-owner') {
+          detail = '尚未认领主人身份'
+        }
+        return h('div', { className: cls, style: { width: '100%' } },
+          h('div', null, switchLine),
+          detail ? h('div', { style: { marginTop: 2 } }, detail) : null,
+          hasUnsavedPrimary ? h('div', { className: 'ab-small', style: { color: 'var(--ab-warn)', marginTop: 2 } }, '顺位或开关有未保存改动，点击底部「保存设置」后刷新下一跳预览。') : null)
+      })()
+      const routeStatusNode = (() => {
+        if (!proRoute) return null
+        if (sharedProRoute?.deferred) {
+          return h('div', { className: 'ab-note warn', style: { width: '100%' } },
+            '当前主动搭话目标：暂无可用账号，本次将暂缓。')
+        }
+        if (proRoute.blocked) {
+          const targetDesc = ownerTargetText(proRoute.target) || ownerPrimaryLabel(pref)
+          const reasonMap = {
+            'primary-unlinked': `当前主人主账号（${targetDesc}）已从主人名下解绑，请重新选择主人的主账号`,
+            'primary-proactive-none': `当前主人主账号（${targetDesc}）实例仅支持回复，无法发送主动消息`,
+            'primary-offline': `当前主人主账号（${targetDesc}）未连接，普通主动消息已暂停发送`,
+          }
+          const noticeDesc = (pref.noticeFallback !== false && noticeRoute && !noticeRoute.blocked)
+            ? '；系统重要通知仍允许回退其他在线平台'
+            : '；系统重要通知同样已关闭回退'
+          return h('div', { className: cx('ab-note', (pref.noticeFallback !== false && noticeRoute && !noticeRoute.blocked) ? 'warn' : 'err'), style: { width: '100%' } },
+            '当前主动搭话目标：暂无。' + (reasonMap[proRoute.reason] || `当前主人主账号（${targetDesc}）不可用（${proRoute.reason}），普通主动消息已暂停发送`) + noticeDesc)
+        }
+        if (proRoute.chatId) {
+          const desc = ownerTargetText(proRoute.target) || proRoute.chatId
+          return h('div', { className: proRoute.fallbackUsed ? 'ab-note warn' : 'ab-small ab-muted', style: { width: '100%' } },
+            '当前主动搭话目标：' + desc + (sharedProRoute ? ' · 共享会话' : '')
+            + (proRoute.fallbackUsed ? ' · 按优先级回退' : '')
+            + (!sharedProRoute && lastBlocked ? `（最近曾阻塞：${lastBlocked.reason}）` : ''))
+        }
+        return h('div', { className: 'ab-note warn', style: { width: '100%' } },
+          '当前主动搭话目标：暂无。' + (proRoute.reason === 'no-owner' ? '请先认领主人身份。' : '没有可用的在线平台。'))
+      })()
+
+      const testSend = async () => {
+        setTestSending(true)
+        try {
+          const r = await post('/test-send')
+          setTestResult(r)
+          toast(r.message || (r.ok ? '已发送' : '没发出去'), r.ok ? 'ok' : 'err')
+          refreshPeople()
+        } finally { setTestSending(false) }
+      }
+
+      const ownerPersonId = (peopleInfo && peopleInfo.owner) || st?.config?.ownerPersonId || draft.ownerPersonId || ''
+      const ownerRow = ((peopleInfo && peopleInfo.list) || []).find((p) => p.owner || (ownerPersonId && p.person === ownerPersonId)) || null
+      const ownerAccSummary = (ownerRow?.accounts || []).map((a) => `${platformLabel(a.platform)} · ${a.account}`).join('、')
+
       return h('div', { className: 'ab-grid' },
-        h(Card, { title: '主人', desc: '主人的 QQ 号。群管、点歌、电脑上的操作只听主人的。' },
-          h(Row, { label: '主人 QQ 号' }, f.text('ownerQQ')),
+        h(Card, { title: '主人', desc: '主人的身份绑定、主动消息接收账号与可选 QQ 号。群管、点歌、电脑上的操作只听主人的。' },
+          h(Row, { label: '当前认主身份', hint: '主人身份在首次认主后由身份库与系统配置只读同步，用于敏感命令授权校验，无法在此手动篡改。' },
+            ownerPersonId
+              ? h('div', { className: 'ab-flex', style: { flexWrap: 'wrap', gap: 6, alignItems: 'center' } },
+                h('span', { className: 'ab-badge ok' }, '已认主'),
+                h('code', { className: 'ab-small' }, ownerPersonId),
+                ownerAccSummary ? h('span', { className: 'ab-small ab-muted' }, ownerAccSummary) : null)
+              : h('span', { className: 'ab-muted ab-small' }, '尚未认主（请到「通讯平台」或向导中认领主人）')),
+          h(Row, { label: '主人的主账号与接收优先级', hint: '这里管理的是主人的账号，不是她的账号。固定主账号锁定在第一位（不可拖动、调序或移除）；可在下方列表点「设为主账号」指定首选账号，或切换为「未单独指定 / 跟随最近」。其余账号支持拖动交换或点按钮调整顺序及「移出」；不影响当前会话的原地回复。' },
+            h('div', { style: { width: '100%', display: 'flex', flexDirection: 'column', gap: 8 } },
+              h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
+                h(Btn, {
+                  small: true,
+                  kind: selectValue === '__default__' ? 'primary' : 'ghost',
+                  'data-owner-mode': '__default__',
+                  'aria-pressed': selectValue === '__default__',
+                  title: '有 QQ 时优先 QQ，否则按下方优先级或最近平台接收',
+                  onClick: () => onSelectPrimary('__default__'),
+                }, '未单独指定（默认优先 QQ）'),
+                h(Btn, {
+                  small: true,
+                  kind: selectValue === '__recent__' ? 'primary' : 'ghost',
+                  'data-owner-mode': '__recent__',
+                  'aria-pressed': selectValue === '__recent__',
+                  title: '跟随主人最近一次主动发起私聊的在线平台',
+                  onClick: () => onSelectPrimary('__recent__'),
+                }, '跟随最近私聊平台（recent）'),
+                selectValue === '__orphan__'
+                  ? h('span', { className: 'ab-badge err' }, '配置主账号待更新：' + ownerPrimaryLabel(pref))
+                  : null,
+                h(Btn, { small: true, disabled: testSending, onClick: testSend }, testSending ? '发送中…' : '测试发送给主人主账号'),
+              ),
+              selectValue === '__orphan__'
+                ? h('div', { className: 'ab-note warn', style: { width: '100%' } },
+                  '当前配置的主账号（' + ownerPrimaryLabel(pref) + '）已解绑或不在可用列表中，请在下方列表点击「设为主账号」重新指定，或切换为「未单独指定 / 跟随最近」。')
+                : null,
+              hasUnsavedPrimary ? h('div', { className: 'ab-small', style: { color: 'var(--ab-warn)' } }, '有未保存的主账号或顺位改动，请点击底部「保存设置」后再生效/测试。') : null,
+              testResult ? h('div', { className: cx('ab-note', testResult.ok ? '' : (testResult.blocked ? 'warn' : 'err')), style: { width: '100%' } },
+                (testResult.message || '') + (testResult.fallbackUsed ? '（本次通过回退平台发出）' : '')) : null,
+              orderedOptions.length
+                ? h('div', { ref: prioListRef, className: cx('ab-prio-list', dragState ? 'dragging-active' : '') }, orderedOptions.map((o, idx) => {
+                  const rowKey = ownerOptionKey(o)
+                  const isPinned = Boolean(o._pinnedPrimary)
+                  const selectable = isOwnerOptionSelectable(o)
+                  const canDragRow = !isPinned && reorderableCount > 1
+                  const badge = fallbackStatusBadge(o)
+                  const instPart = (o.multiInstance || (o.instance && o.instance !== o.platform)) ? ` · ${o.instance}` : ''
+                  const rowCls = cx(
+                    'ab-prio-item',
+                    isPinned ? 'pinned' : '',
+                    canDragRow ? 'can-drag' : '',
+                    dragState && dragState.dragKey === rowKey ? 'dragging' : '',
+                    !isPinned && dragState && dragState.overKey === rowKey && dragState.dragKey !== rowKey ? 'over' : '',
+                  )
+                  const primaryBtnTitle = !o.canProactive
+                    ? '仅支持回复，无法设为主人主账号'
+                    : o.hasInstance === false
+                      ? '未配置平台实例，无法设为主人主账号'
+                      : !selectable
+                        ? '当前实例未观测到，无法设为主人主账号'
+                        : '设为主人的固定主账号（固定在首位）'
+                  const decodeDragSrcKey = (e) => {
+                    if (dragKeyRef.current) return dragKeyRef.current
+                    if (dragState && dragState.dragKey) return dragState.dragKey
+                    try {
+                      const raw = e.dataTransfer?.getData?.('application/x-aurabot-prio') || e.dataTransfer?.getData?.('text/plain') || ''
+                      if (!raw) return ''
+                      if (orderedOptions.some((x) => ownerOptionKey(x) === raw)) return raw
+                      if (raw.startsWith('{')) {
+                        const parsed = JSON.parse(raw)
+                        if (parsed && typeof parsed.k === 'string') return parsed.k
+                      }
+                    } catch {}
+                    return ''
+                  }
+                  return h('div', {
+                    key: o.key || rowKey,
+                    className: rowCls,
+                    'data-prio-key': rowKey,
+                    'data-prio-pinned': isPinned ? 'true' : 'false',
+                    onPointerDown: canDragRow ? (e) => startPointerDrag(e, rowKey, isPinned) : undefined,
+                    onDragStart: canDragRow ? (e) => {
+                      dragKeyRef.current = rowKey
+                      try {
+                        const payload = JSON.stringify({ k: rowKey })
+                        e.dataTransfer?.setData('application/x-aurabot-prio', payload)
+                        e.dataTransfer?.setData('text/plain', payload)
+                        if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+                      } catch {}
+                      setDragState({ dragKey: rowKey, overKey: rowKey })
+                    } : undefined,
+                    onDragEnter: !isPinned ? (e) => {
+                      try { e.preventDefault?.(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'move' } catch {}
+                      setDragState((cur) => (cur && cur.overKey !== rowKey ? { ...cur, overKey: rowKey } : cur || { dragKey: dragKeyRef.current || '', overKey: rowKey }))
+                    } : undefined,
+                    onDragOver: !isPinned ? (e) => {
+                      try { e.preventDefault?.(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'move' } catch {}
+                      setDragState((cur) => (cur && cur.overKey !== rowKey ? { ...cur, overKey: rowKey } : cur || { dragKey: dragKeyRef.current || '', overKey: rowKey }))
+                    } : undefined,
+                    onDrop: !isPinned ? (e) => {
+                      try { e.preventDefault?.() } catch {}
+                      const srcKey = decodeDragSrcKey(e)
+                      dragKeyRef.current = ''
+                      setDragState(null)
+                      if (!srcKey || srcKey === rowKey) return
+                      const fromIdx = orderedOptions.findIndex((x) => ownerOptionKey(x) === srcKey)
+                      if (fromIdx >= minEditableIdx && fromIdx !== idx) swapPriorityItems(fromIdx, idx)
+                    } : undefined,
+                    onDragEnd: () => { dragKeyRef.current = ''; setDragState(null) },
+                  },
+                    isPinned
+                      ? h('span', { className: 'ab-prio-pin', title: '固定主账号锁定在第一位，禁止拖动、调序或移除' }, h(PinIcon, { filled: true }))
+                      : h('span', { className: cx('ab-prio-handle', canDragRow ? 'touch-drag' : ''), title: canDragRow ? '按住拖动到目标行可交换位置' : '当前无可交换位置的其他账号' }, '⋮⋮'),
+                    h('span', { className: 'ab-badge' }, '#' + (idx + 1)),
+                    h('div', { className: 'ab-prio-main' },
+                      h('span', null, (o._missingOwnerOption ? '' : '主人 · ') + platformLabel(o.platform) + instPart + ' · ' + o.account),
+                      isPinned ? h('span', { className: 'ab-badge mine', title: '固定主账号锁定在第一位，不可拖动、调序或移除' }, '当前主账号') : null,
+                      h('span', { className: cx('ab-badge', badge.cls) }, badge.text),
+                    ),
+                    h('div', { className: 'ab-prio-actions' },
+                      !isPinned && !o._missingOwnerOption
+                        ? h(Btn, { small: true, kind: 'ghost', disabled: !selectable, title: primaryBtnTitle, onClick: () => setPrimaryFromOption(o) }, '设为主账号')
+                        : null,
+                      h(Btn, { small: true, disabled: isPinned || idx <= minEditableIdx, onClick: () => movePriorityItem(idx, idx - 1) }, '上移'),
+                      h(Btn, { small: true, disabled: isPinned || idx >= orderedOptions.length - 1, onClick: () => movePriorityItem(idx, idx + 1) }, '下移'),
+                      h(Btn, {
+                        small: true,
+                        kind: 'ghost',
+                        disabled: !canRemovePriorityItem(idx),
+                        title: isPinned
+                          ? '固定主账号锁定在第一位，禁止移除'
+                          : (!canRemovePriorityItem(idx) ? '至少保留 1 个排序账号；如需取消自定义，请点「恢复默认顺序」' : '移出排序列表（自定义顺位下不参与自动回退）'),
+                        onClick: () => removePriorityItem(idx),
+                      }, '移出'),
+                    ),
+                  )
+                }))
+                : options.length
+                  ? h('div', { className: 'ab-small ab-muted' }, '暂无已加入优先排序的账号。')
+                  : h('div', { className: 'ab-small ab-muted' }, '暂无已绑定的主人账号，请先到「通讯平台」发送私聊或认领主人。'),
+              excludedOptions.length
+                ? h('div', { className: 'ab-prio-excluded' },
+                  h('div', { className: 'ab-small ab-muted', style: { marginBottom: 2 } }, '未加入优先排序的账号'),
+                  excludedOptions.map((o) => {
+                    const rowKey = ownerOptionKey(o)
+                    const selectable = isOwnerOptionSelectable(o)
+                    const badge = fallbackStatusBadge(o)
+                    const instPart = (o.multiInstance || (o.instance && o.instance !== o.platform)) ? ` · ${o.instance}` : ''
+                    return h('div', { key: 'ex:' + (o.key || rowKey), className: 'ab-prio-excluded-item', 'data-prio-excluded-key': rowKey },
+                      h('div', { className: 'ab-prio-main' },
+                        h('span', null, '主人 · ' + platformLabel(o.platform) + instPart + ' · ' + o.account),
+                        h('span', { className: cx('ab-badge', badge.cls) }, badge.text),
+                      ),
+                      h('div', { className: 'ab-prio-actions' },
+                        h(Btn, { small: true, kind: 'ghost', disabled: !selectable, title: selectable ? '设为主人的固定主账号（固定在首位）' : '当前实例不支持主动消息或未观测到，无法设为主账号', onClick: () => setPrimaryFromOption(o) }, '设为主账号'),
+                        h(Btn, { small: true, kind: 'ghost', onClick: () => includePriorityItem(o) }, '加入排序'),
+                      ),
+                    )
+                  }))
+                : null,
+              h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                hasCustomOrder
+                  ? h(Btn, { small: true, kind: 'ghost', title: '保存后取消共享主动搭话的备用顺位', onClick: resetPriorityOrder }, '恢复默认顺序')
+                  : excludedOptions.length
+                    ? h(Btn, { small: true, kind: 'ghost', onClick: () => applyFallbackOrder(excludedOptions) }, '全部加入排序')
+                    : null,
+                h('span', { className: 'ab-small ab-muted' },
+                  '固定主账号在线时优先接收。共享主动搭话只使用已保存的顺位。'),
+              ),
+              unboundInstances.length
+                ? h('div', { className: 'ab-small ab-muted' }, '另有平台实例尚未绑定主人接收账号：' + unboundInstances.map(unboundInstLabel).join('、') + '（请用你的账号向该实例发一条私聊以完成绑定，绑定后自动加入排序）')
+                : null,
+              routeStatusNode,
+              fallbackPreviewNode,
+            )),
+          h(Row, { label: '主账号不可用时，允许普通主动聊天和共享主动搭话按接收优先级改发', hint: '默认关闭，适用于固定主账号。开启时按「接收优先级」顺序改发。共享主动搭话继续使用共享会话，发往已保存顺位中下一个可主动发送的网关账号。没有可用账号时，本次搭话暂缓。' }, f.sw('ownerPrimary.fallback')),
+          h(Row, { label: '主人主账号不可用时，允许系统重要通知与自测提醒改发其他在线平台（不含无会话危险操作）', hint: '默认开启。仅针对「固定主账号」模式，影响系统提醒与「测试发送给主人主账号」；无归属会话的危险操作与授权仍按原地 fail-closed 处理。' }, f.sw('ownerPrimary.noticeFallback')),
+          h(Row, { label: '主人 QQ 号（可选）', hint: '仅在使用 QQ 网关或兼容旧 QQ 功能时填写；纯飞书 / QQ 官方机器人 / 通用桥主人认主后可留空。修改此项会重置当前敏感命令授权代次。' }, f.text('ownerQQ', { placeholder: ownerPersonId ? '纯非 QQ 平台可留空' : '例如 123456789' })),
           h(Row, { label: 'ta怎么称呼你' }, f.text('ownerName', { placeholder: '主人' })),
           h(Row, { label: '主人私聊的权限', hint: '群聊永远没有电脑操作权限，这里管不到群。' },
             h('div', { style: { width: '100%' } },
@@ -2573,21 +5314,105 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h('td', null, c.desc))))))
     }
 
-    /** 她在每个白名单群里的身份：群主 / 管理员才能禁言踢人。 */
-    function GroupRoles() {
-      const [list, setList] = useState(null)
-      const load = () => { setList(null); get('/groups/roles').then((r) => setList(r.list || [])) }
+    /** 她在每个白名单/绑定群里的身份：群主 / 管理员才能做群管；兼容 QQ 直连与 QQ 官方机器人。 */
+    function GroupRoles({ toast } = {}) {
+      const [data, setData] = useState(null)
+      const [openid, setOpenid] = useState('')
+      const [alias, setAlias] = useState('')
+      const [groupName, setGroupName] = useState('')
+      const [inst, setInst] = useState('')
+      const [saving, setSaving] = useState(false)
+      const load = () => {
+        setData(null)
+        get('/groups/roles').then((r) => {
+          const list = r.list || []
+          const bindings = r.bindings || []
+          const candidates = r.candidates || []
+          const qqbotInstances = r.qqbotInstances || []
+          setData({ list, bindings, candidates, qqbotInstances })
+          if (!inst && qqbotInstances.length) setInst(qqbotInstances[0].instance)
+        }).catch(() => setData({ list: [], bindings: [], candidates: [], qqbotInstances: [] }))
+      }
       useEffect(load, [])
-      return h(Card, { title: '群管权限', desc: 'ta在群里是群主或管理员时，主人才能让ta禁言、踢人、发公告；改专属头衔要群主。按已保存的群白名单查。',
-        right: h(Btn, { small: true, kind: 'ghost', onClick: load }, '刷新') },
-        !list ? h('div', { className: 'ab-muted ab-small' }, h('i', { className: 'ab-spin' }), ' 查询中…')
-          : list.length === 0 ? h('div', { className: 'ab-muted ab-small' }, '群白名单是空的。')
-          : h('table', { className: 'ab-table' },
-            h('thead', null, h('tr', null, ['群', 'ta的身份', '群管'].map((x) => h('th', { key: x }, x)))),
-            h('tbody', null, list.map((g) => h('tr', { key: g.groupId },
-              h('td', null, (g.name && g.name !== g.groupId ? g.name + ' ' : '') + '(' + g.groupId + ')'),
-              h('td', null, g.label),
-              h('td', null, g.canManage ? h('span', { className: 'ab-badge' }, '可以') : h('span', { className: 'ab-muted ab-small' }, '不行')))))))
+
+      const bindGroup = async () => {
+        if (!openid.trim()) return
+        setSaving(true)
+        const r = await post('/groups/qqbot/bind', {
+          instance: inst || data?.qqbotInstances?.[0]?.instance || 'qqbot',
+          openid: openid.trim(),
+          alias: alias.trim(),
+          name: groupName.trim(),
+        })
+        setSaving(false)
+        toast && toast(r.message || (r.ok ? '绑定好了' : '绑定失败'), r.ok ? 'ok' : 'err')
+        if (r.ok) {
+          setOpenid(''); setAlias(''); setGroupName('')
+          load()
+        }
+      }
+
+      const unbindGroup = async (chatId) => {
+        setSaving(true)
+        const r = await post('/groups/qqbot/unbind', { chatId })
+        setSaving(false)
+        toast && toast(r.message || (r.ok ? '已解除绑定' : '解绑失败'), r.ok ? 'ok' : 'err')
+        if (r.ok) load()
+      }
+
+      const list = data?.list || null
+      const bindings = data?.bindings || []
+      const candidates = data?.candidates || []
+      const qqbotInstances = data?.qqbotInstances || []
+      const showQqbotCard = qqbotInstances.length > 0 || bindings.length > 0 || candidates.length > 0
+
+      return h('div', { className: 'ab-grid' },
+        h(Card, { title: '群管权限', desc: 'ta在群里是群主或管理员时，主人才能让ta执行群管。QQ 官方机器人支持单人禁言、解禁、踢人与查成员；飞书群支持查成员与踢人（不支持禁言/全体禁言/头衔/公告）。',
+          right: h(Btn, { small: true, kind: 'ghost', onClick: load }, '刷新') },
+          !list ? h('div', { className: 'ab-muted ab-small' }, h('i', { className: 'ab-spin' }), ' 查询中…')
+            : list.length === 0 ? h('div', { className: 'ab-muted ab-small' }, '群白名单和绑定表都是空的。')
+            : h('table', { className: 'ab-table' },
+              h('thead', null, h('tr', null, ['群', '接入方式', 'ta的身份', '群管', '说明'].map((x) => h('th', { key: x }, x)))),
+              h('tbody', null, list.map((g) => h('tr', { key: g.groupId },
+                h('td', null, (g.name && g.name !== g.groupId ? g.name + ' ' : '') + '(' + (g.displayId || g.groupId) + ')'),
+                h('td', null, g.backendLabel || 'QQ 直连'),
+                h('td', null, g.label),
+                h('td', null, g.canManage ? h('span', { className: 'ab-badge' }, '可以') : h('span', { className: 'ab-muted ab-small' }, '不行')),
+                h('td', { className: 'ab-muted ab-small' }, g.platform === 'feishu'
+                  ? ((g.reason ? g.reason + '；' : '') + (g.actions && g.actions.kick === false
+                      ? '仅支持：查成员（不支持禁言/全体禁言/头衔/公告）'
+                      : '支持：查成员、踢人（不支持禁言/全体禁言/头衔/公告）'))
+                  : (g.reason || (g.backend === 'gateway-admin' && g.canManage ? '仅按 member_openid 操作，不支持公告/头衔/全员禁言' : '')))))))),
+        showQqbotCard ? h(Card, {
+          title: 'QQ 官方机器人群绑定',
+          desc: 'QQ 官方机器人只能按群成员 member_openid 操作，请在群里 @ 对方或从成员列表选择；不能直接按 QQ 号操作。绑定后可用于按正式 group_openid 或数字别名查询与群管。',
+        },
+          candidates.length ? h(Row, { label: '最近收到消息的候选群', hint: '点一个自动填入 group_openid，可在下方补充展示别名（如数字群号）。' },
+            h('div', { className: 'ab-flex', style: { flexWrap: 'wrap' } },
+              candidates.map((c) => h(Btn, {
+                key: c.chatId,
+                small: true,
+                kind: c.bound ? 'ghost' : 'primary',
+                onClick: () => { setInst(c.instance); setOpenid(c.openid); if (c.alias) setAlias(c.alias); if (c.name) setGroupName(c.name) },
+              }, `${c.name || c.openid.slice(0, 10) + '…'}${c.bound ? '（已绑）' : ''}`)))) : null,
+          qqbotInstances.length > 1 ? h(Row, { label: '机器人实例' },
+            h('select', { className: 'ab-select', value: inst || qqbotInstances[0]?.instance || 'qqbot', onChange: (e) => setInst(e.target.value) },
+              qqbotInstances.map((x) => h('option', { key: x.instance, value: x.instance }, x.name + ' (' + x.instance + ')')))) : null,
+          h(Row, { label: 'group_openid', hint: '在群里 @ 机器人发一条消息即可从候选列表看到。' },
+            h('input', { className: 'ab-input', placeholder: '输入 QQ 官方群 group_openid', value: openid, onChange: (e) => setOpenid(e.target.value) })),
+          h(Row, { label: '展示别名 / 数字群号（可选）', hint: '仅用于面板显示及关联白名单里的旧数字群号，不参与官方 API 调用。' },
+            h('input', { className: 'ab-input', placeholder: '例如 1136292994（可选）', value: alias, onChange: (e) => setAlias(e.target.value) })),
+          h(Row, { label: '群名称（可选，推荐填写）' },
+            h('div', { className: 'ab-flex' },
+              h('input', { className: 'ab-input', placeholder: '推荐填写以便权限页显示；留空时有 info 权限会自动读取', value: groupName, onChange: (e) => setGroupName(e.target.value) }),
+              h(Btn, { kind: 'primary', disabled: saving || !openid.trim(), onClick: bindGroup }, saving ? '保存中…' : '保存绑定'))),
+          bindings.length ? bindings.map((b) => h(Row, {
+            key: b.chatId,
+            label: (b.name || b.alias || b.openid) + (b.active ? '' : '（实例已停用或移除）'),
+            hint: `${b.instance} · ${b.openid}${b.alias ? ' · 别名 ' + b.alias : ''}`,
+          }, h(Btn, { small: true, disabled: saving, onClick: () => unbindGroup(b.chatId) }, '解除绑定'))) : null,
+        ) : null,
+      )
     }
 
     /** 按群头衔不理：勾选的群里，专属头衔是某个词的成员（别的机器人）她不理。头衔可以从群里现有的里面点一个。 */
@@ -2663,13 +5488,13 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const saveRules = next => setDraft(setPath(draft, 'memberFilter', { ...value, rules: next }))
       const change = patch => saveRules(rules.map(r => r.userId === current.userId ? { ...r, ...patch } : r))
       const valid = /^[1-9]\d{4,11}$/.test(qq) && qq !== String(draft.ownerQQ)
-      return h(Card, { title: '不回应的人', right: h(Switch, { title: '启用不回应名单', on: value.enabled, onChange: enabled => setDraft(setPath(draft, 'memberFilter', { ...value, enabled })) }),
-        desc: '在所选群里不回应这些人，包括 @、引用、戳一戳和模块指令。私聊和主人不受影响。' },
+      return h(Card, { title: '成员触发限制', right: h(Switch, { title: '启用成员限制', on: value.enabled, onChange: enabled => setDraft(setPath(draft, 'memberFilter', { ...value, enabled })) }),
+        desc: '限制谁能触发机器人。私聊和主人不受影响。' },
         !value.enabled ? h('p', { className: 'ab-note warn' }, '名单已暂停，下面的规则暂不生效。') : null,
         h('div', { className: 'ab-flex', style: { marginBottom: 12 } },
           h('input', { className: 'ab-input', 'aria-label': '添加不回应的 QQ 号', inputMode: 'numeric', placeholder: '输入一个 QQ 号', value: input, onChange: e => setInput(e.target.value) }),
           h(Btn, { small: true, disabled: !valid || (rules.length >= 100 && !rules.some(r => r.userId === qq)), onClick: () => {
-            if (!rules.some(r => r.userId === qq)) saveRules([...rules, { userId: qq, scope: 'groups', groups: [] }])
+            if (!rules.some(r => r.userId === qq)) saveRules([...rules, { userId: qq, scope: 'groups', groups: [], mode: 'observe' }])
             setSelected(qq); setInput('')
           } }, rules.some(r => r.userId === qq) ? '查看' : '添加')),
         qq && !valid ? h('p', { className: 'ab-note warn' }, qq === String(draft.ownerQQ) ? '主人不会被屏蔽，无需添加。' : '请填一个 5～12 位数字 QQ 号。') : null,
@@ -2678,9 +5503,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             r.userId, h('span', { className: 'n' }, r.scope === 'all' ? '所有群' : r.groups.length ? r.groups.length + ' 个群' : '待选群')))),
         !current ? h('p', { className: 'ab-muted' }, '名单为空，没有按 QQ 号屏蔽任何人。') : h('div', { key: current.userId, style: { marginTop: 16 } },
           h('div', { className: 'ab-flex' }, h('b', null, 'QQ ' + current.userId), h('div', { className: 'ab-spacer' }),
-            h(Btn, { small: true, kind: 'ghost', onClick: () => saveRules(rules.filter(r => r.userId !== current.userId)) }, '移出不回应名单')),
+            h(Btn, { small: true, kind: 'ghost', onClick: () => saveRules(rules.filter(r => r.userId !== current.userId)) }, '移出名单')),
           current.userId === String(draft.ownerQQ) ? h('p', { className: 'ab-note' }, '这是当前主人，规则不会拦截此人。') : null,
-          h(Row, { label: '在哪些群不回应' }, h(Select, { ariaLabel: 'QQ ' + current.userId + ' 不回应范围', value: current.scope,
+          h(Row, { label: '限制方式', hint: current.mode === 'observe' ? '不能主动触发；别人提问时，仍可看到他的文字和图片。' : '不触发，也不把新消息加入聊天背景。' },
+            h(Select, { ariaLabel: 'QQ ' + current.userId + ' 限制方式', value: current.mode || 'ignore',
+              options: [{ value: 'observe', label: '仅禁止触发' }, { value: 'ignore', label: '完全忽略' }], onChange: mode => change({ mode }) })),
+          h(Row, { label: '生效群聊' }, h(Select, { ariaLabel: 'QQ ' + current.userId + ' 不回应范围', value: current.scope,
             options: [{ value: 'groups', label: '仅指定群' }, { value: 'all', label: '所有群（含以后加入的群）' }], onChange: scope => change({ scope }) })),
           current.scope === 'groups' ? h(Row, { label: '指定群号', hint: '一行一个，也可用逗号分隔。留空不生效，不会自动变成所有群。' },
             h(ListArea, { value: current.groups, numbers: true, placeholder: '填写要生效的群号', onChange: groups => change({ groups }) })) : null,
@@ -2770,7 +5598,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
                 })()),
                 h(Btn, { small: true, kind: 'ghost', title: '清除本群单独设置的接话规则；不改响应模式和旁听。', disabled: !Object.keys(o).length, onClick: () => { const n = { ...overrides }; delete n[gid]; setDraft(setPath(draft, 'group.overrides', n)) } }, '本群接话改用通用设置'))),
                 h('div', { style: { marginTop: 12 } }, h(Btn, { small: true, kind: 'ghost', onClick: () => setSection('manage') },
-                  '管理不回应名单（本群 ' + (draft.memberFilter?.enabled ? (draft.memberFilter.rules || []).filter(r => r.userId !== String(draft.ownerQQ) && (r.scope === 'all' || r.groups.includes(gid))).length : 0) + ' 人）')))
+                  '成员触发限制（本群 ' + (draft.memberFilter?.enabled ? (draft.memberFilter.rules || []).filter(r => r.userId !== String(draft.ownerQQ) && (r.scope === 'all' || r.groups.includes(gid))).length : 0) + ' 人）')))
             }),
         ),
       )
@@ -2927,6 +5755,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const cm = draft.chatModels || { privateDefault: {}, groupDefault: {}, privates: {}, groups: {} }
       const [open, setOpen] = useState(false)
       const [add, setAdd] = useState({ kind: 'private', id: '', sel: '' })
+      const [knownChats, setKnownChats] = useState([])
+      useEffect(() => { get('/platforms/chats').then((r) => setKnownChats(r.list || [])).catch(() => {}) }, [])
       const key = (m) => m.provider + '::' + m.model
       const val = (s) => (s && s.provider && s.model ? s.provider + '::' + s.model : '')
       const toSel = (v) => { const [p, ...m] = v.split('::'); return v ? { provider: p, model: m.join('::'), reasoningEffort: '' } : { provider: '', model: '', reasoningEffort: '' } }
@@ -2981,7 +5811,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               h(Btn, { small: true, kind: 'ghost', onClick: () => remove(r.kind, r.id) }, '移除'))),
           h('div', { className: 'ab-flex' },
             h(Seg, { value: add.kind, onChange: (v) => setAdd({ ...add, kind: v }), options: [{ value: 'private', label: '私聊' }, { value: 'group', label: '群' }] }),
-            h('input', { className: 'ab-input', placeholder: add.kind === 'private' ? 'QQ 号' : '群号', value: add.id, onChange: (e) => setAdd({ ...add, id: e.target.value.replace(/\D/g, '') }) }),
+            knownChats.some((c) => c.kind === add.kind) ? h('select', { className: 'ab-select', value: '', onChange: (e) => e.target.value && setAdd({ ...add, id: e.target.value }) },
+              h('option', { value: '' }, '从最近聊天选择'),
+              knownChats.filter((c) => c.kind === add.kind).map((c) => h('option', { key: c.chatId, value: c.chatId }, platformLabel(c.platform) + ' · ' + (c.name || c.chatId)))) : null,
+            h('input', { className: 'ab-input', placeholder: add.kind === 'private' ? 'QQ 号或平台私聊 ChatId' : '群号或平台群 ChatId', value: add.id, onChange: (e) => setAdd({ ...add, id: e.target.value }) }),
             h(Select, { value: add.sel, width: 220, options: base.filter((o) => o.value), placeholder: '选模型', onChange: (v) => setAdd({ ...add, sel: v }) }),
             h(Btn, { small: true, disabled: !add.id || !add.sel, onClick: addRow }, '添加'))) : null)
     }
@@ -3230,15 +6063,6 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h('a', { key: 'o2', href: 'https://console.volcengine.com/speech/app', target: '_blank', rel: 'noreferrer' }, '开通管理'),
           '（新账号要在「语音合成大模型」那一项点开通，开通后等几分钟生效）。音色也要账号里开通过才能念，报「speaker permission denied」就换一个。'),
       ]
-    }
-
-    function PinIcon({ filled }) {
-      return h('svg', {
-        width: 13, height: 13, viewBox: '0 0 24 24', fill: filled ? 'currentColor' : 'none',
-        stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true',
-      },
-        h('path', { d: 'M12 17v5' }),
-        h('path', { d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' }))
     }
 
     /**
@@ -3610,13 +6434,39 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         s && s.enabled && ['ready', 'standby'].includes(s.phase) ? h(Btn, { small: true, onClick: async () => { toast('正在测试…'); const r = await post('/voice/asr-test', { text: '今天想吃白米饭' }); toast(r.ok ? '念的是「' + r.said + '」，听成了「' + r.heard + '」' : r.message) } }, '测试一下') : null)
     }
 
-    function Stickers({ draft, setDraft, toast }) {
+    function Stickers({ st, draft, setDraft, toast }) {
       const f = useField(draft, setDraft)
       const [items, setItems] = useState(null)
       const [hasMore, setHasMore] = useState(false)
       const [stickerTotal, setStickerTotal] = useState(0)
       const [moreBusy, setMoreBusy] = useState(false)
       const fileRef = useRef(null)
+      const platRows = Array.isArray(st && st.platforms) && st.platforms.length
+        ? st.platforms
+        : Object.entries((draft && draft.platforms) || {}).map(([k, p]) => ({
+          instance: k,
+          platform: (p && p.platform) || String(k).split('#')[0] || k,
+          enabled: Boolean(p && p.enabled !== false),
+          legacy: k === 'qq' && Boolean(draft && draft.enabled),
+        }))
+      const activePlats = platRows.filter((x) => x && (x.legacy || x.enabled !== false))
+      const qqPlats = activePlats.filter((x) => x.platform === 'qq')
+      const cfgPlatforms = (draft && draft.platforms && typeof draft.platforms === 'object') ? draft.platforms : {}
+      const legacyQqConfigured = Boolean(draft && draft.enabled && draft.botQQ && (!cfgPlatforms.qq || cfgPlatforms.qq.enabled !== false))
+      const hasActiveQq = Boolean(qqPlats.length || legacyQqConfigured)
+      const hasServerSync = Boolean(st && st.stickers && typeof st.stickers.canQqSync === 'boolean')
+      const qqProbed = qqPlats.filter((x) => x && x.caps)
+      const canQqSync = hasActiveQq && (
+        hasServerSync
+          ? Boolean(st.stickers.canQqSync)
+          : (qqProbed.length
+            ? qqProbed.some((x) => (!x.state || x.state === 'connected') && (!x.caps.features || x.caps.features['sticker.sync.native'] !== false))
+            : qqPlats.some((x) => x.legacy) || legacyQqConfigured)
+      )
+      const hasStickerImageFallback = activePlats.some((x) => {
+        if (x && x.caps) return x.caps.sticker === false && x.caps.image !== false
+        return Boolean(x && x.platform && x.platform !== 'qq')
+      })
       const load = () => getCached('/stickers?limit=40&offset=0').then((r) => {
         setItems(r.items || []); setHasMore(Boolean(r.hasMore)); setStickerTotal(Number(r.total) || 0)
       })
@@ -3701,9 +6551,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const dropPicked = async () => {
         if (!picked.length) return
         const n = picked.length
-        const ask = dropQQ ? '删掉选中的 ' + n + ' 张表情？（QQ 收藏里也会一起删）' : '删掉选中的 ' + n + ' 张表情？（只删本地库，QQ 收藏保留）'
+        const syncQq = Boolean(canQqSync && dropQQ)
+        const ask = syncQq
+          ? '删掉选中的 ' + n + ' 张表情？（QQ 收藏里也会一起删）'
+          : (canQqSync ? '删掉选中的 ' + n + ' 张表情？（只删本地库，QQ 收藏保留）' : '删掉选中的 ' + n + ' 张表情？')
         if (!confirm(ask)) return
-        const r = await post('/sticker/delete-batch', { md5s: picked, fromQQ: dropQQ })
+        const r = await post('/sticker/delete-batch', { md5s: picked, fromQQ: syncQq })
         toast(r.message || (r.ok ? '删掉了 ' + n + ' 张' : '没删成'), r.ok ? 'ok' : 'err')
         if (r.ok) { removeStickers(picked); setPicked([]) }
       }
@@ -3736,30 +6589,31 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h('span', { key: 'n', className: 'ab-muted ab-small' }, '已选 ' + picked.length + ' 张'),
           h(Btn, { key: 'all', small: true, kind: 'ghost', onClick: () => setPicked(allPicked ? [] : (items || []).map((i) => i.md5)) }, allPicked ? '全不选' : '全选'),
           h(Btn, { key: 'inv', small: true, kind: 'ghost', onClick: () => setPicked((items || []).map((i) => i.md5).filter((md5) => !picked.includes(md5))) }, '反选'),
-          h('label', { key: 'qq', className: 'ab-small ab-muted', title: '取消勾选就只删本地库，QQ 收藏里的表情留着' },
-            h('input', { type: 'checkbox', checked: dropQQ, onChange: (e) => setDropQQ(e.target.checked) }), ' 连 QQ 收藏一起删'),
+          canQqSync ? h('label', { key: 'qq', className: 'ab-small ab-muted', title: '取消勾选就只删本地库，QQ 收藏里的表情留着' },
+            h('input', { type: 'checkbox', checked: dropQQ, onChange: (e) => setDropQQ(e.target.checked) }), ' 连 QQ 收藏一起删') : null,
           h(Btn, { key: 'del', small: true, kind: 'danger', disabled: !picked.length, onClick: dropPicked }, '删除所选'),
           h(Btn, { key: 'end', small: true, kind: 'ghost', onClick: () => { setPicking(false); setPicked([]) } }, '取消多选'),
-        ]
+        ].filter(Boolean)
         : [
           h('input', { key: 'file', ref: fileRef, type: 'file', accept: 'image/*', multiple: true, style: { display: 'none' }, onChange: (e) => { upload(e.target.files); e.target.value = '' } }),
           h('input', { key: 'name', className: 'ab-input sm', style: { width: 140 }, placeholder: '名字（可不填）', value: newName, onChange: (e) => setNewName(e.target.value) }),
           h(Btn, { key: 'up', small: true, onClick: () => fileRef.current && fileRef.current.click() }, '＋ 上传'),
-          h(Btn, { key: 'imp', small: true, title: '把机器人号 QQ「我喜欢的」里已有的表情导进来', onClick: async () => { toast('正在从 QQ 收藏导入…'); const r = await post('/sticker/import-qq'); toast(r.message, r.ok === false ? 'err' : 'ok'); load() } }, '从 QQ 收藏导入'),
+          canQqSync ? h(Btn, { key: 'imp', small: true, title: '把机器人号 QQ「我喜欢的」里已有的表情导进来', onClick: async () => { toast('正在从 QQ 收藏导入…'); const r = await post('/sticker/import-qq'); toast(r.message, r.ok === false ? 'err' : 'ok'); load() } }, '从 QQ 收藏导入') : null,
           h(Btn, { key: 'ai', small: true, kind: 'primary', disabled: jobRunning, title: '用「起名用的模型」看图（默认跟随聊天模型），给还没有名字或标签的表情起名字、打标签（后台跑，可以关掉面板）', onClick: startCaption }, 'AI 补全标签'),
           h('label', { key: 'redo', className: 'ab-small ab-muted', title: '勾上以后连已经有名字的也重新起一遍（会重新花模型调用）' },
             h('input', { type: 'checkbox', checked: redoAll, onChange: (e) => setRedoAll(e.target.checked) }), ' 全部重做'),
           h(Btn, { key: 'pick', small: true, kind: 'ghost', onClick: () => { setPicking(true); setPicked([]) } }, '多选'),
           h(Btn, { key: 'reload', small: true, kind: 'ghost', onClick: () => { bustCache(); load() } }, '刷新'),
-        ]
+        ].filter(Boolean)
       return h('div', { className: 'ab-grid' },
         h(Card, { title: '表情包', right: f.sw('stickers.enabled'), desc: '聊天时从表情库配图；关闭后不发表情包。' },
+          hasStickerImageFallback ? h('div', { className: 'ab-note', style: { marginBottom: 8 } }, '当前包含不支持原生表情包的实例（如飞书或精简网关），发送表情包时会自动按图片降级发出。') : null,
           h(Row, { label: '自动补一张表情包', hint: '纯文字回复也按概率配图。关闭后只发送明确选出的表情，不影响主动索要表情；回复标签仍受下方概率开关控制。' }, f.sw('stickers.autoAppend', { title: '自动补一张表情包' })),
           h(Row, { label: draft.stickers.limitTagged ? '回复配表情的概率' : '自动配表情的概率', hint: draft.stickers.limitTagged ? (draft.stickers.keywordExemption ? '有正文且未命中关键词时按此概率；纯表情或命中关键词时保留。' : '每段回复按此概率决定是否配表情；0% 不配，100% 不限。') : '只控制自动补图，会随心情变化；模型自己选的表情仍会发送。' }, f.percent('stickers.autoChance')),
           h(Row, { label: '回复里的表情也受概率限制', hint: draft.stickers.keywordExemption && draft.stickers.limitTagged ? '纯表情直接保留；带文字的回复按下方关键词判断，可能误放或漏判。' : '会删掉没抽中的表情，但不改正文，可能“说要发图却没发”。更在意聊天连贯时请关闭；表情制作不受影响。' }, f.sw('stickers.limitTagged', { title: '回复里的表情也受概率限制' })),
           draft.stickers.limitTagged ? h(Row, { label: '纯表情或提到图片时保留（实验性）', hint: '只发表情，或正文命中“图、表情、一张、看看”等词时保留；其余按概率。关键词匹配可能误判。' }, f.sw('stickers.keywordExemption', { title: '纯表情或提到图片时保留（实验性）' })) : null,
-          h(Row, { label: '夹 QQ 小黄脸', hint: '回复里能夹 QQ 自带的系统表情（/捂脸 /斜眼笑 这种），和文字在同一条消息里' }, f.sw('stickers.faces')),
-          h(Row, { label: '偷表情', hint: '别人发的表情包会被收藏（普通照片不收）。' }, f.sw('stickers.collect'), h('span', { className: 'ab-muted' }, '从群里'), f.sw('stickers.fromGroups'), h('span', { className: 'ab-muted' }, '从私聊'), f.sw('stickers.fromPrivate')),
+          hasActiveQq ? h(Row, { label: '夹 QQ 小黄脸', hint: '回复里能夹 QQ 自带的系统表情（/捂脸 /斜眼笑 这种），和文字在同一条消息里' }, f.sw('stickers.faces')) : null,
+          h(Row, { label: '偷表情', hint: hasActiveQq ? '别人发的表情包会被收藏（普通照片不收）。' : '收到兼容的表情图片时会收进本地库（普通照片不收）。' }, f.sw('stickers.collect'), h('span', { className: 'ab-muted' }, '从群里'), f.sw('stickers.fromGroups'), h('span', { className: 'ab-muted' }, '从私聊'), f.sw('stickers.fromPrivate')),
           draft.stickers.collect ? h(Row, { label: '怎么偷', hint: '「ta挑」只递给ta看，喜欢才收；「只听主人的」只在主人私聊 / 这一轮只有主人时ta才可自己收，有别人在场要主人发话' },
             f.choices('stickers.collectMode', [
               { value: 'auto', label: '全都偷', desc: '看到就收，不用ta同意（默认，保持原行为）' },
@@ -3767,7 +6621,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               { value: 'owner', label: '只听主人的', desc: '只有主人私聊 / 只有主人时ta才可自己收；别人在场要主人发话' },
             ])) : null,
           h(Row, { label: '每小时最多收' }, f.num('stickers.maxPerHour', { min: 0 }), h('span', { className: 'ab-muted' }, '张')),
-          h(Row, { label: '表情库最多存', hint: 'QQ 收藏表情有数量上限，满了就收不进去了。超过这个数会自动清掉最少用的偷来的表情（你自己加的不会动）' }, f.num('stickers.maxLibrary', { min: 20, max: 2000 }), h('span', { className: 'ab-muted' }, '张')),
+          h(Row, { label: '表情库最多存', hint: canQqSync ? 'QQ 收藏表情有数量上限，满了就收不进去了。超过这个数会自动清掉最少用的偷来的表情（你自己加的不会动）' : '超过这个数会自动清掉最少用的偷来的表情（你自己加的不会动）。' }, f.num('stickers.maxLibrary', { min: 20, max: 2000 }), h('span', { className: 'ab-muted' }, '张')),
           h(Row, { label: '看图起名', hint: '收下后让模型看图起个 12 字以内的备注；库里已有的名字可以点右边「AI 补全标签」批量补' }, f.sw('stickers.caption')),
           h(Row, { label: '起名用的模型', hint: 'AI 补全标签 / 看图起名都要看图：留空就用「模型」页那个聊天模型，也可以单独挑一个 DSH 里已经接好的视觉模型。' },
             h(Select, {
@@ -3794,13 +6648,13 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               ? h(Btn, { key: 'stop', small: true, kind: 'ghost', onClick: async () => { const r = await post('/sticker/caption-stop', {}); toast(r.message || '停了') } }, '停')
               : h(Btn, { key: 'ok', small: true, kind: 'ghost', onClick: () => setJob(null) }, '知道了'),
           ) : null,
-          items === null ? h(Empty, { icon: '⏳', text: '加载中…' }) : items.length === 0 ? h(Empty, { icon: '🐳', text: '表情库还是空的。别人在群里发表情包，ta会自己收；也可以点右上角上传，或者「从 QQ 收藏导入」机器人号已经收藏的表情。' }) :
+          items === null ? h(Empty, { icon: '⏳', text: '加载中…' }) : items.length === 0 ? h(Empty, { icon: '🐳', text: canQqSync ? '表情库还是空的。别人在群里发表情包，ta会自己收；也可以点右上角上传，或者「从 QQ 收藏导入」机器人号已经收藏的表情。' : '表情库还是空的。收到合适表情时 ta 会收进本地库；也可以点击右上角上传。' }) :
             h('div', { className: cx('ab-stickers', picking && 'picking') },
-              items.map((it) => h(StickerCell, { key: it.md5, it, onChanged: load, onDeleted: (md5) => removeStickers([md5]), onEdited: editSticker, toast, picking, selected: picked.includes(it.md5), onToggle: toggle }))),
+              items.map((it) => h(StickerCell, { key: it.md5, it, canQqSync, onChanged: load, onDeleted: (md5) => removeStickers([md5]), onEdited: editSticker, toast, picking, selected: picked.includes(it.md5), onToggle: toggle }))),
           hasMore ? h('div', { className: 'ab-flex', style: { marginTop: 8 } },
             h(Btn, { small: true, kind: 'ghost', disabled: moreBusy, onClick: loadMore }, moreBusy ? '加载中…' : `加载更多（已显示 ${items ? items.length : 0}/${stickerTotal}）`)) : null,
         ),
-        h(Card, {
+        hasActiveQq ? h(Card, {
           title: '贴表情',
           right: f.sw('stickers.react'),
           desc: '默认关。打开后看到谁的消息，就可能贴个表情——不一定回话，只在旁边看着也行。emoji 直接给 Unicode 码点（🍬 127852、👍 128077），QQ 老表情是另一套编号（❓ 10068），两种混着用都行。',
@@ -3831,8 +6685,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               )
             })()),
           h(Row, { label: '每小时上限', hint: '每个会话单独算，免得在热闹的群里刷屏' }, f.range('stickers.reactMaxPerHour', 0, 60, 1, (v) => v + ' 次')),
-        ),
-        h(FaceMapCard, null),
+        ) : null,
+        hasActiveQq ? h(FaceMapCard, null) : null,
       )
     }
 
@@ -3840,7 +6694,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
      * 一张表情：名字（备注）和标签都能直接改，改完离开输入框就保存（#31：模型起的名字 / 标签不对时手动纠正）。
      * 多选模式下整张卡片就是勾选框，点一下就选中。
      */
-    function StickerCell({ it, onChanged, onDeleted, onEdited, toast, picking, selected, onToggle }) {
+    function StickerCell({ it, canQqSync, onChanged, onDeleted, onEdited, toast, picking, selected, onToggle }) {
       const [name, setName] = useState(it.name || '')
       const tagText = (it.tags || []).join(' ')
       const [tags, setTags] = useState(tagText)
@@ -3866,7 +6720,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           onBlur: () => { if (!picking && name !== (it.name || '')) save({ name }, '名字') } }),
         h('input', { className: 'tg', value: tags, placeholder: '加标签，空格隔开', title: '标签，空格或逗号隔开，最多 5 个', readOnly: Boolean(picking), tabIndex: picking ? -1 : undefined, onChange: (e) => setTags(e.target.value),
           onBlur: () => { if (!picking && tags.trim() !== tagText) save({ tags: tags.split(/[\s,，、#]+/).map((x) => x.trim()).filter(Boolean).slice(0, 5) }, '标签') } }),
-        picking ? null : h('button', { type: 'button', className: 'ab-btn sm danger x', title: '删除', onClick: async () => { if (!confirm('删掉这张表情？（QQ 收藏里也会删）')) return; const r = await post('/sticker/delete', { md5: it.md5 }); if (r.ok) { if (onDeleted) onDeleted(it.md5); else onChanged() } } }, '✕'),
+        picking ? null : h('button', { type: 'button', className: 'ab-btn sm danger x', title: '删除', onClick: async () => { if (!confirm(canQqSync ? '删掉这张表情？（QQ 收藏里也会删）' : '删掉这张表情？')) return; const r = await post('/sticker/delete', { md5: it.md5 }); if (r.ok) { if (onDeleted) onDeleted(it.md5); else onChanged() } } }, '✕'),
       )
     }
 
@@ -3985,9 +6839,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const on = modOn(st, 'diary')
       const load = () => (on ? get('/diary/history').then((r) => { setData(r); if (r.warning) toast(r.warning) }).catch((e) => toast('日记状态刷新失败：' + e.message)) : null)
       useEffect(() => { load() }, [on])
-      const social = modOn(st, 'qzone-social') ? h(QzoneSocial, { draft, setDraft, toast }) : h(ModOff, { name: '空间互动' })
-      if (!on) return h('div', { className: 'ab-grid' }, h(ModOff, { name: '空间日记' }), social)
+      const socialOn = modOn(st, 'qzone-social')
+      const social = socialOn ? h(QzoneSocial, { draft, setDraft, toast }) : h(ModOff, { name: '空间互动' })
+      const compat = h(Card, { title: 'QZone Web 兼容模式', right: f.sw('diary.qzoneWebCompat'), desc: '默认关闭，日记和空间互动沿用网关原有的空间接口。只有网关不支持空间接口时才需要开启；开启后通过 OneBot 取登录凭据，直接请求 QQ 空间 Web 接口。' })
+      if (!on) return h('div', { className: 'ab-grid' }, socialOn ? compat : null, h(ModOff, { name: '空间日记' }), social)
       return h('div', { className: 'ab-grid' },
+        compat,
         h(Card, { title: '空间日记', right: f.sw('diary.enabled'), desc: 'ta每天会在 QQ 空间发几条说说，结合当天聊过的事，用自己的口吻写。写日记那一轮不会发到聊天里。' },
           h(Row, { label: '每天写几次' }, f.num('diary.timesPerDay', { min: 0, max: 6 })),
           h(Row, { label: '时间段', hint: '在这段时间里随机挑时间' }, f.text('diary.windowStart', { size: 'sm' }), h('span', { className: 'ab-muted' }, '到'), f.text('diary.windowEnd', { size: 'sm' })),
@@ -4052,7 +6909,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
      *  - 可见区 2~3 个高频组（一律纯行式：Row 直接纵向排列，label 左、控件右；
      *    曾包在 ab-grp-row 网格里，但那套样式会把 Row 改写成竖排窄卡，已废弃）
      *  - 其余收进「更多设置（N 项）」折叠卡（collapsible + defaultOpen=false + ab-fold-sub）
-     *  - 冻结键（speakUp.awakeFrom、awakeTo、allow、reminder 系列、idleMinutes、间隔、maxPerDay、nudge）一个不丢，仅调整呈现位置
+     *  - 冻结键（speakUp.awakeFrom、awakeTo、allow、enabled、reminder 系列、idleMinutes、间隔、maxPerDay、nudge）一个不丢，仅调整呈现位置
      */
     function SpeakUp({ st, draft, setDraft, toast }) {
       const f = useField(draft, setDraft)
@@ -4074,7 +6931,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '每天最多', hint: '每个人单独算；留空就是 20，不封顶' }, f.num('speakUp.maxPerDay', { min: 0 }), h('span', { className: 'ab-muted' }, '次')),
           h(Row, { label: 'ta醒着的时间', hint: '这段时间外不打扰你；终点填 24 表示醒到午夜（比如 7 到 24 = 早上 7 点到当天结束，0 点到 7 点不打扰）；起止相同 = 全天不打扰关闭；小闹钟按她定的时间触发，不受这里限制' }, f.num('speakUp.awakeFrom', { min: 0, max: 23 }), h('span', { className: 'ab-muted' }, '点到'), f.num('speakUp.awakeTo', { min: 1, max: 24 }), h('span', { className: 'ab-muted' }, '点')),
           h('div', { className: 'ab-flex', style: { marginTop: 10 } },
-            h('span', { className: 'ab-muted ab-small' }, '今天已经找过你 ' + (st.speakUp.count || 0) + ' 次'),
+            h('span', { className: 'ab-muted ab-small' }, '今天已经找过你 ' + (st.speakUp?.count || 0) + ' 次'),
             h('div', { className: 'ab-spacer' }),
             h(Btn, { small: true, onClick: async () => { const r = await post('/panel/purpose/run'); toast(r.message) } }, '现在就让ta来找我')),
         ),
@@ -4085,11 +6942,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '白名单', hint: '每行一个 QQ 号；也可以在 QQ 里发 /speak add QQ 号。名单里的人要在私聊白名单里，才能回ta' }, f.list('speakUp.allow', { placeholder: '每行一个 QQ 号', numbers: true })),
         ),
 
-        // ===== 可见区 ③ 小闹钟与追问（3 项）=====
+        // ===== 可见区 ③ 小闹钟与追问（4 项）=====
         h(Card, { title: '小闹钟与追问',
           desc: '她自己在对话里定的一次性提醒；到点会触发主动搭话，让她按当时说好的内容来找你。过期或触发成功后会自动消失。' },
+          h(Row, { label: '追问总闸（旧主动搭话开关）', hint: '关掉后ta不再「追问」，定时主动搭话不受影响。此键原本由旧「主动搭话」开关控制，那个模块并入目的引擎后保留兼容' }, f.sw('speakUp.enabled')),
           h(Row, { label: '她的小闹钟', hint: '开着她可以在和你的私聊里自己定时间，到点由目的引擎的系统提醒叫醒她' }, f.sw('speakUp.reminderEnabled')),
-          h(Row, { label: '追问', hint: 'ta问了你一句、你 15~40 分钟没回，偶尔轻轻追一句（「人呢」之类），每句最多追一次' }, f.sw('speakUp.nudge')),
+          h(Row, { label: '追问', hint: 'ta问了你一句、你 15~40 分钟没回，偶尔轻轻追一句（「人呢」之类），每句最多追一次' }, f.sw('ext.purpose.nudge', { on: draft.ext?.purpose?.nudge ?? draft.speakUp?.nudge ?? true })),
           h(Row, { label: '最多保留', hint: '未过期、未关闭的提醒；最多 10 条' }, f.num('speakUp.reminderLimit', { min: 1, max: 10 }), h('span', { className: 'ab-muted' }, '条')),
           more('更多设置', [
             h(Row, { key: 'rr', label: '触发失败时保留提醒', hint: '网络波动或模型调用失败时保留 15 分钟，每 5 分钟重试一次；关掉则失败即丢弃' }, f.sw('speakUp.reminderRetry')),
@@ -4392,9 +7250,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         try { const r = await post('/panel/purpose/config', patch); if (!r.ok) toast(r.message || '没成功', 'err'); else { setD(r); toast('保存好了', 'ok') } }
         catch (e) { toast(e.message) } finally { setBusy('') }
       }
-      return h(Card, { title: '目的引擎（实验）', desc: '可选的新引擎，默认关：ta会自己从聊天和记忆里找「想跟你说的事」——攒素材 → 记观察 → 立目标假设 → 挑一个候选，到点了才来找你。开着的话建议关掉上方「主动搭话」总开关，两套别同时开。' },
+      return h(Card, { title: '目的引擎', desc: 'ta会从聊天和记忆里找想跟你说的事，再按上面设定的时间和频率来找你。' },
         !p.available ? h('div', { className: 'ab-note' }, '目的引擎模块没在跑。到「已安装」页页看看模块状态。') : null,
-        h(Row, { label: '启用目的引擎', hint: '默认关。这是「主动搭话」的替代引擎，两套同时开会重复打扰' },
+        h(Row, { label: '启用目的引擎', hint: '默认开（主动搭话已并入目的引擎）。按上面设定的节奏来找你；关闭后暂停主动搭话。' },
           h(Switch, { on: p.enabled, disabled: !p.available, onChange: save({ enabled: !p.enabled, __k: 'enabled' }) })),
         p.enabled ? h('div', { className: 'ab-flex', style: { gap: 8, flexWrap: 'wrap', margin: '4px 0 10px' } },
           chain.map(([l, n]) => h('div', { key: l, className: 'ab-card', style: { flex: '1 1 90px', padding: '8px 10px' } },
@@ -4415,12 +7273,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h('div', { className: 'meta' }, (g.ownerLabel || GOAL_OWNER_LABELS[g.owner] || g.owner || '?') + ' · 置信 ' + Math.round((g.confidence || 0) * 100) + '% · 风险 ' + Math.round((g.risk || 0) * 100) + '%' + (g.status ? ' · ' + g.status : '')),
           h('div', { className: 'body' }, g.intent || g.object || '（没写意图）')))) : null,
         p.enabled && (s.nextFireText || s.lastOutcome) ? h(Row, { label: '下次 / 上轮', hint: '上轮结果：' + (s.lastOutcome || '—') + (s.lastPurpose ? '（' + s.lastPurpose + '）' : '') }, h('span', { className: 'ab-muted ab-small' }, s.nextFireText || '待排')) : null,
-        h(Row, { label: '投递载体', hint: 'pet = 走桌宠气泡（桌宠离线时可按下面开关回落 QQ）' },
-          h(Select, { value: p.carrier, options: [{ value: 'qq', label: 'QQ 私聊' }, { value: 'pet', label: '桌宠' }], onChange: (v) => save({ carrier: v, __k: 'carrier' })() })),
-        h(Row, { label: '桌宠离线时回落 QQ' }, h(Switch, { on: p.petFallbackToQQ, onChange: save({ petFallbackToQQ: !p.petFallbackToQQ, __k: 'fb' }) })),
+        h(Row, { label: '投递载体', hint: '私聊按主人账号设置投递。桌宠离线时可按下面的开关改用私聊。' },
+          h(Select, { value: p.carrier, options: [{ value: 'qq', label: '平台私聊' }, { value: 'pet', label: '桌宠' }], onChange: (v) => save({ carrier: v, __k: 'carrier' })() })),
+        h(Row, { label: '桌宠离线时改用私聊' }, h(Switch, { on: p.petFallbackToQQ, onChange: save({ petFallbackToQQ: !p.petFallbackToQQ, __k: 'fb' }) })),
         h(Row, { label: '节奏预设' },
           h(Select, { value: p.pacing, options: PACING_PRESETS, onChange: (v) => save({ pacing: v, __k: 'pacing' })() })),
-        h(Row, { label: '安静时段', hint: '由「醒着时间」推算：' + p.quietStart + ' 到 ' + p.quietEnd + ' 不打扰。醒着时间在上方「主动搭话」卡里改' },
+        h(Row, { label: '安静时段', hint: '由「醒着时间」推算：' + p.quietStart + ' 到 ' + p.quietEnd + ' 不打扰。醒着时间在上方「什么时候来找你」里改' },
           h('span', { className: 'ab-muted ab-small' }, '醒着 ' + p.awakeFrom + ' 点到 ' + p.awakeTo + ' 点（安静 ' + p.quietStart + '~' + p.quietEnd + '）')),
         h(Row, { label: '每日上限' },
           h('input', { className: 'ab-input sm', type: 'number', min: 0, value: maxN, onChange: (e) => setMaxN(e.target.value) }),
@@ -4434,7 +7292,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           } }, '应用')),
         h('div', { className: 'ab-flex', style: { marginTop: 10 } },
           h(Btn, { small: true, disabled: !p.available || !p.enabled, onClick: async () => { setBusy('preview'); setPreview(null); try { const r = await post('/panel/purpose/preview'); setPreview(r); if (!r.ok) toast(r.message || '没成功', 'err') } catch (e) { toast(e.message) } finally { setBusy('') } } }, busy === 'preview' ? '预览中…' : '预览这一轮（零副作用）'),
-          h(Btn, { small: true, kind: 'primary', disabled: !p.available || !p.enabled, onClick: async () => { setBusy('run'); try { const r = await post('/panel/purpose/run'); toast(r.ok ? '发出去了，去 QQ 看看' : (r.message || '没成功'), r.ok ? 'ok' : 'err') } catch (e) { toast(e.message) } finally { setBusy('') } } }, busy === 'run' ? '在试…' : '立即试一次')),
+          h(Btn, { small: true, kind: 'primary', disabled: !p.available || !p.enabled, onClick: async () => { setBusy('run'); try { const r = await post('/panel/purpose/run'); toast(r.message || (r.ok ? '试运行已结束，可查看投递记录' : '没成功'), r.ok ? 'ok' : 'err') } catch (e) { toast(e.message) } finally { setBusy('') } } }, busy === 'run' ? '在试…' : '立即试一次')),
         preview && preview.ok && preview.result ? h('div', { className: 'ab-note', style: { marginTop: 8 } },
           (() => {
             const r = preview.result
@@ -4749,7 +7607,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         pet?.scale != null ? h(Row, { label: '人物大小', hint: '0.5~2 倍，1 = 原始大小。拖滑块或在框里填数都可以，点保存后桌宠会自己整窗缩放（拖拽/甩抛物理跟着对齐），不用重启' },
           h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8 } },
             h('input', { type: 'range', min: 0.5, max: 2, step: 0.05, style: { flex: 1, minWidth: 120, accentColor: 'var(--ab-sea, #2a86c6)' }, value: Number(scVal == null ? (pet?.scale || 1) : scVal), onChange: (e) => setScVal(e.target.value) }),
-            h('input', { className: 'ab-input', type: 'number', min: 0.5, max: 2, step: 0.05, style: { width: 84 }, value: scVal == null ? (pet?.scale || 1) : scVal, onChange: (e) => setScVal(e.target.value) }),
+            h('input', { className: 'ab-input', type: 'number', min: 0.5, max: 2, step: 0.05, style: { width: '84px' }, value: scVal == null ? (pet?.scale || 1) : scVal, onChange: (e) => setScVal(e.target.value) }),
             h('span', { className: 'ab-muted ab-small', style: { whiteSpace: 'nowrap' } }, '倍'),
             h(Btn, { small: true, disabled: busy === 'scale', onClick: async () => { const v = Number(scVal == null ? (pet?.scale || 1) : scVal); if (!(v >= 0.5 && v <= 2)) { toast('大小要填 0.5 ~ 2 之间的数', 'err'); return } setBusy('scale'); try { await savePet({ petScale: Math.round(v * 20) / 20 }, '人物大小已保存'); setScVal(null) } finally { setBusy(''); load() } } }, busy === 'scale' ? '保存中…' : '保存'))) : null,
         // 只有 1.0.4 以上的桌宠模块才支持松手落地开关（老模块不显示，免得拨了没反应）
@@ -5338,9 +8196,20 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       }
       const num = n => n.toLocaleString('zh-CN')
       function label(c) {
-        const id = c.id.replace(/^(?:group|private):/, ''), name = c.name
-        if (name === c.id || name === id) return (c.id.startsWith('group:') ? '群 ' : c.id.startsWith('private:') ? '私聊 ' : '') + id
-        return h(Fragment, null, name, !name.endsWith(id) && h('small', { className: 'ab-muted' }, ' · ' + id))
+        if (c.scope && Array.isArray(c.sources) && c.sources.length) {
+          const plats = [...new Set(c.sources.map((src) => {
+            const m = String(src || '').match(/^([a-z][a-z0-9-]*)(?:#[a-z0-9_-]+)?:/)
+            return m ? platformLabel(m[1]) : ''
+          }).filter(Boolean))]
+          return h(Fragment, null, c.name || '主人 · 多平台私聊', plats.length ? h('small', { className: 'ab-muted' }, ' · ' + plats.join(' / ')) : null)
+        }
+        const m = String(c.id || '').match(/^(?:([a-z][a-z0-9-]*)(?:#[a-z0-9_-]+)?:)?(group|private):(.+)$/)
+        const plat = m?.[1] ? platformLabel(m[1]) : ''
+        const kind = m?.[2] || '', rawId = m?.[3] || c.id
+        const id = plat && plat !== 'QQ' ? `${plat} ${rawId}` : rawId
+        const name = c.name
+        if (!name || name === c.id || name === rawId || name === id) return (kind === 'group' ? '群 ' : kind === 'private' ? '私聊 ' : '') + id
+        return h(Fragment, null, name, !name.endsWith(rawId) && h('small', { className: 'ab-muted' }, ' · ' + id))
       }
       return h('section', { 'aria-label': '整理进度', style: { margin: '12px 0' } },
         h('div', { className: 'ab-flex' }, h('strong', null, '整理进度'), h('div', { className: 'ab-spacer' }),
@@ -5350,9 +8219,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         data && h('div', { style: { marginTop: 8 } },
           h('b', null, data.pending ? '待整理 ' + num(data.pending) + ' 行' : '没有待整理流水'),
           h('span', { className: 'ab-muted ab-small' }, ' · 今日已用 ' + num(data.used) + ' / ' + num(data.limit) + ' 批'),
+          data.held > 0 && h('div', { role: 'status', className: 'ab-small', style: { marginTop: 6 } }, '其中 ' + num(data.held) + ' 行被内容网关拒绝，保留待处理。其他内容继续整理；点击「现在整理一次」可重试。'),
           data.total > 0 && h('progress', { max: data.total, value: data.total - data.pending, 'aria-label': '纳入整理的流水已处理比例', style: { width: '100%', display: 'block', margin: '6px 0' } }),
           h('div', { className: 'ab-small ab-muted' }, '纳入整理的流水已处理 ' + num(data.total - data.pending) + ' / ' + num(data.total) + ' 行' + (data.outOfScope ? ' · 不纳入整理 ' + num(data.outOfScope) + ' 行' : '') + (data.oldest ? ' · 最早待整理 ' + data.oldest : '') + ' · ' + new Date(data.at).toLocaleTimeString() + ' 更新'),
-          (all ? data.chats : data.chats.slice(0, 5)).map(c => h('div', { key: c.id, style: { display: 'flex', gap: 8, justifyContent: 'space-between', marginTop: 7 } },
+          (all ? data.chats : data.chats.slice(0, 5)).map(c => h('div', { key: c.scope || c.id, style: { display: 'flex', gap: 8, justifyContent: 'space-between', marginTop: 7 } },
             h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, label(c)),
             h('b', { style: { whiteSpace: 'nowrap' } }, num(c.pending) + ' 行'))),
           data.chats.length > 5 && h(Btn, { small: true, onClick: () => setAll(!all) }, all ? '收起会话' : '查看全部 ' + data.chats.length + ' 个会话')))
@@ -7904,14 +10774,11 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [startSec, setStartSec] = useState('')
       const [durationSec, setDurationSec] = useState('')
       const [acct, setAcct] = useState(null)
-      const load = () => get('/song/status').then((r) => r.ok && setS(r))
+      const load = (signal) => get('/song/status', { signal }).then((r) => r.ok && !signal?.aborted && setS(r))
       // 安装中 / 正在唱的时候每 3 秒刷新一次进度
       useEffect(() => {
-        load()
         const busy = s && (s.install.running || s.current || s.queue.length)
-        if (!busy) return
-        const t = setInterval(load, 3000)
-        return () => clearInterval(t)
+        return pollPanel(load, busy ? 3000 : 0)
       }, [s && s.install.running, s && Boolean(s.current), s && s.queue.length])
       if (!s) return h(Empty, { icon: '⏳', text: '加载中…' })
       const search = async () => { if (!q.trim()) return; setFound(null); const r = await get('/song/search?q=' + encodeURIComponent(q)); setFound(r.list || []); if (!r.ok) toast(r.message, 'err') }
@@ -8106,6 +10973,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       if (m.running === 'user') return { cls: 'mine', text: '在跑' }
       if (m.running === 'builtin' && m.fallback) return { cls: 'warn', text: '你的版本没加载成功，先用内置的' }
       if (m.running === 'builtin') return { cls: '', text: '在跑' }
+      if (!m.error && m.skipReason) return { cls: 'dim', text: m.skipReason }
       return { cls: 'err', text: m.error ? '没加载成功' : '没在跑' }
     }
 
@@ -8134,7 +11002,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         const purge = confirm('把它的数据和设置也清掉吗？确定=一起清掉；取消=留着')
         await act(path, { id: m.id, purge }, action === '卸载' ? '卸载好了' : m.builtin ? '副本删掉了，现在用内置的' : '删掉了')
       }
-      const what = [m.tools.length ? '工具：' + m.tools.join('、') : '', m.commands.length ? '命令：' + m.commands.map((c) => '/' + c).join(' ') : ''].filter(Boolean).join('　')
+      const reqFeat = m.features?.required?.length ? '依赖能力：' + m.features.required.join('、') : ''
+      const what = [m.tools.length ? '工具：' + m.tools.join('、') : '', m.commands.length ? '命令：' + m.commands.map((c) => '/' + c).join(' ') : '', reqFeat].filter(Boolean).join('　')
       const errs = (m.error ? [{ label: '加载', message: m.error }] : []).concat(m.errors || [])
       return h('div', { className: 'ab-mod' },
         h('div', { className: 'main' },
@@ -8162,6 +11031,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     function Simulate({ toast }) {
       const [as, setAs] = useState('owner')
       const [kind, setKind] = useState('private')
+      const [platform, setPlatform] = useState('')
+      const [plats, setPlats] = useState([])
       const [text, setText] = useState('')
       const [reply, setReply] = useState('')
       const [out, setOut] = useState(null)
@@ -8169,13 +11040,15 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [tool, setTool] = useState('')
       const [args, setArgs] = useState('{}')
       const [tout, setTout] = useState(null)
-      useEffect(() => { get('/modules/tools?as=' + as + '&kind=' + kind).then((r) => { const l = r.list || []; setTools(l); if (!l.some((t) => t.name === tool)) setTool(l[0] ? l[0].name : '') }) }, [as, kind])
+      useEffect(() => { get('/platforms').then((r) => setPlats((r.instances || []).filter((x) => x.enabled).map((x) => ({ value: x.platform, label: platformLabel(x.platform) })))).catch(() => {}) }, [])
+      const platformArg = platform ? '&platform=' + encodeURIComponent(platform) : ''
+      useEffect(() => { get('/modules/tools?as=' + as + '&kind=' + kind + platformArg).then((r) => { const l = r.list || []; setTools(l); if (!l.some((t) => t.name === tool)) setTool(l[0] ? l[0].name : '') }) }, [as, kind, platform])
       const cur = tools.find((t) => t.name === tool)
-      const run = async () => { const r = await post('/modules/simulate', { as, kind, text, reply }); if (r.ok === false) return toast(r.message, 'err'); setOut(r) }
+      const run = async () => { const r = await post('/modules/simulate', { as, kind, platform, text, reply }); if (r.ok === false) return toast(r.message, 'err'); setOut(r) }
       const call = async () => {
         let a
         try { a = JSON.parse(args || '{}') } catch (e) { return toast('参数要是 JSON，比如 {"city":"北京"}', 'err') }
-        const r = await post('/modules/tool', { as, kind, name: tool, args: a })
+        const r = await post('/modules/tool', { as, kind, platform, name: tool, args: a })
         if (r.ok === false) return toast(r.message, 'err')
         setTout(r)
       }
@@ -8185,6 +11058,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h('div', { className: 'ab-flex' },
             h(Seg, { value: as, options: [{ value: 'owner', label: '主人' }, { value: 'other', label: '别人' }], onChange: setAs }),
             h(Seg, { value: kind, options: [{ value: 'private', label: '私聊' }, { value: 'group', label: '群聊' }], onChange: setKind }))),
+        plats.length ? h(Row, { label: '平台', hint: '在哪个平台的聊天里模拟；不选就用主人最近的平台' },
+          h('select', { className: 'ab-select', value: platform, onChange: (e) => setPlatform(e.target.value) },
+            h('option', { value: '' }, '自动'),
+            plats.map((p) => h('option', { key: p.value, value: p.value }, p.label)))) : null,
         h(Row, { label: '发一条消息', hint: '看哪个模块接管、命令回什么（/开头是命令）' },
           h('input', { className: 'ab-input', value: text, placeholder: '比如：早安，或 /weather 北京', onChange: (e) => setText(e.target.value) })),
         h(Row, { label: 'ta的回复', hint: '可选：假设ta这样回，看经过各个模块改写后最后发出去什么（可以用 ||| 分条、<voice>…</voice>）' },
@@ -8259,21 +11136,58 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [show, setShow] = useState('all')
       const [cat, setCat] = useState('')
       const [sort, setSort] = useState('hot') // hot | latest | updated | default
-      const load = (force) => get('/modules/community' + (force ? '?force=1' : '')).then(setData)
-      useEffect(() => { load() }, [])
+      const mounted = useRef(false)
+      const cancelList = useRef(null)
+      const load = useCallback((force = false, clear = false) => {
+        if (!mounted.current) return
+        cancelList.current?.()
+        if (clear) setData(null)
+        let active = true
+        let refresh = force
+        const stop = pollPanel(async (signal) => {
+          const r = await get('/modules/community?view=panel' + (refresh ? '&force=1' : ''), { signal })
+          if (!active || signal?.aborted) return
+          refresh = false
+          setData(prev => {
+            if (r.ok !== false || !prev?.index?.cached) return r
+            return {
+              ...prev,
+              index: { ...prev.index, loading: false, failed: true, message: r.message },
+              downloads: { ...prev.downloads, loading: false },
+            }
+          })
+          if (!r.index?.loading && !r.downloads?.loading) stop()
+        }, 1000)
+        cancelList.current = () => { active = false; stop() }
+      }, [])
+      useEffect(() => {
+        mounted.current = true
+        load()
+        return () => { mounted.current = false; cancelList.current?.() }
+      }, [load])
       // 模块市场地址：下拉选官方源（GitHub / Gitee 镜像）或自定义。拉当前值与可选源，改完可保存或恢复默认。
       const [regUrl, setRegUrl] = useState('')
       const [regDef, setRegDef] = useState('')
       const [regSources, setRegSources] = useState([])
       const [regMode, setRegMode] = useState('')
-      const loadReg = () => get('/panel/market/registry').then((r) => {
-        if (!r.ok) return
-        setRegUrl(r.registryUrl || '')
-        setRegDef(r.default || '')
-        setRegMode('')
-        if (Array.isArray(r.sources) && r.sources.length) setRegSources(r.sources)
-      })
-      useEffect(() => { loadReg() }, [])
+      const savedRegUrl = useRef(null)
+      const cancelRegRead = useRef(null)
+      useEffect(() => {
+        let active = true
+        const stop = pollPanel(async (signal) => {
+          const r = await get('/panel/market/registry', { signal })
+          if (!active || signal?.aborted) return
+          stop()
+          if (!r.ok) return
+          savedRegUrl.current = r.registryUrl || ''
+          setRegUrl(savedRegUrl.current)
+          setRegDef(r.default || '')
+          if (Array.isArray(r.sources) && r.sources.length) setRegSources(r.sources)
+        }, 1000)
+        const cancel = () => { active = false; stop() }
+        cancelRegRead.current = cancel
+        return cancel
+      }, [])
       const REG_SOURCE_FALLBACK = [
         { id: 'github', label: 'GitHub 官方源', url: 'https://raw.githubusercontent.com/aureth-labs/dsh-aurabot-qq-mods/registry/index.json' },
         { id: 'gitee', label: 'Gitee 官方镜像', url: 'https://raw.giteeusercontent.com/aureth-labs/dsh-aurabot-qq-mods/raw/registry/index.json' },
@@ -8299,22 +11213,30 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           const value = typeof override === 'string' ? override : String(regUrl).trim()
           const r = await post('/panel/market/registry', { registryUrl: value })
           if (!r.ok) toast(r.message || '没成功', 'err')
-          else { toast(r.message || '保存好了', 'ok'); loadReg(); load(true) }
-        } catch (e) { toast(e.message) } finally { setBusy('') }
+          else {
+            toast(r.message || '保存好了', 'ok')
+            if (mounted.current) {
+              cancelRegRead.current?.()
+              const newUrl = r.registryUrl || ''
+              const sourceChanged = newUrl !== savedRegUrl.current
+              savedRegUrl.current = newUrl
+              setRegUrl(newUrl)
+              setRegMode('')
+              load(true, sourceChanged)
+            }
+          }
+        } catch (e) { toast(e.message) } finally { if (mounted.current) setBusy('') }
       }
       // 一直查进度：恢复备份、老用户迁移时模块在后台装，不是从这个页面点的
-      useEffect(() => {
-        let was = false
-        const tick = () => get('/modules/community/progress').then((r) => {
-          const now = r.progress || null
-          setProg(now)
-          if (was && !now) load()
-          was = Boolean(now)
-        })
-        const t = setInterval(tick, busy ? 300 : 1000)
-        tick()
-        return () => clearInterval(t)
-      }, [busy])
+      const progressSeen = useRef(false)
+      useEffect(() => pollPanel(async (signal) => {
+        const r = await get('/modules/community/progress', { signal })
+        if (!mounted.current || signal?.aborted || r.ok === false) return
+        const now = r.progress || null
+        setProg(now)
+        if (progressSeen.current && !now && !busy) load()
+        progressSeen.current = Boolean(now)
+      }, busy ? 300 : 1000), [busy, load])
       const percent = prog && prog.total ? Math.min(100, Math.round(prog.received / prog.total * 100)) : 0
       const stageText = () => {
         if (prog.stage === 'index') return '读取模块列表…'
@@ -8328,9 +11250,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h('div', { className: 'ab-flex', style: { justifyContent: 'space-between' } }, h('b', null, (prog.batch ? '正在一键更新 ' + prog.batch.index + '/' + prog.batch.total + '：' : '正在安装「') + (prog.name || prog.id) + (prog.batch ? '' : '」')), h('span', { className: 'ab-muted ab-small' }, stageText())),
         h('div', { style: { height: 6, borderRadius: 3, background: 'var(--ab-foam-2)', marginTop: 8, overflow: 'hidden' } },
           h('div', { style: { height: '100%', width: (STAGE_BAR[prog.stage] || Math.max(12, 10 + percent * 0.8)) + '%', background: 'var(--ab-sea)', transition: 'width .3s' } }))) : null
-      const done = async (r) => {
+      const done = (r) => {
         toast(r.message, r.ok ? 'ok' : 'err')
-        await load()
+        load()
         reload()
       }
       const install = async (m) => {
@@ -8339,15 +11261,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (!confirm((m.installed ? '更新' : '安装') + '「' + m.name + '」？\n\n' + why)) return
         if (m.replacesBuiltin && !confirm('「' + m.name + '」会替换同名内置模块，确定吗？')) return
         setBusy(m.id)
-        try { await done(await post('/modules/community/install', { id: m.id, confirmReplace: Boolean(m.replacesBuiltin) })) } finally { setBusy('') }
+        try { done(await post('/modules/community/install', { id: m.id, confirmReplace: Boolean(m.replacesBuiltin) })) } finally { if (mounted.current) setBusy('') }
       }
       const remove = async (m) => {
         if (!confirm('卸载「' + m.name + '」？\n模块目录和本地改动会移到 modules/.trash。')) return
         const purge = confirm('把模块数据和设置也清掉吗？\n确定 = 清除数据和设置\n取消 = 保留数据和设置，重装还能用')
         setBusy(m.id)
-        try { await done(await post('/modules/community/remove', { id: m.id, purge })) } finally { setBusy('') }
+        try { done(await post('/modules/community/remove', { id: m.id, purge })) } finally { if (mounted.current) setBusy('') }
       }
       const list = (data && data.list) || []
+      const index = data?.index || {}
       const stats = (data && data.downloads) || {}
       const counts = { all: list.length, installed: list.filter((m) => m.installed).length, update: list.filter((m) => m.update).length }
       // 一键更新：把「可更新」的模块一次更新完。后端整批只占一个锁，单个失败不影响后面的。
@@ -8358,9 +11281,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         setBusy('update-all')
         try {
           const r = await post('/modules/community/update-all', {})
-          await done(r)
+          done(r)
           if (r.failed && r.failed.length) toast('没更新成功：' + r.failed.map((x) => x.name || x.id).join('、'), 'err')
-        } catch (e) { toast(e.message, 'err') } finally { setBusy('') }
+        } catch (e) { toast(e.message, 'err') } finally { if (mounted.current) setBusy('') }
       }
       const word = q.trim().toLowerCase()
       const cats = [...new Set(list.map((m) => m.category).filter(Boolean))]
@@ -8386,14 +11309,17 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const chip = (id, label) => h('button', { key: id, type: 'button', className: cx('ab-chip', show === id && 'on'), onClick: () => setShow(id) }, label, h('span', { className: 'n' }, counts[id]))
       const card = (m) => {
         const settings = m.installed ? openSettings(m) : null
-        const note = [m.delisted ? '已从市场下架' : '', m.foreign ? '有同名的自己写的文件夹，不会覆盖' : '', m.blocked].filter(Boolean).join(' · ')
+        const note = [m.delisted ? '已从市场下架' : '', m.foreign ? '有同名的自己写的文件夹，不会覆盖' : '', m.platformNote, m.blocked].filter(Boolean).join(' · ')
+        const platformText = Array.isArray(m.platforms) && m.platforms.length
+          ? (m.platforms.includes('*') ? '全平台' : m.platforms.join(' / '))
+          : 'QQ'
         const url = repoUrl(m)
         const title = url
           ? h('a', { href: url, target: '_blank', rel: 'noreferrer', title: '打开仓库主页', style: { color: 'inherit', textDecoration: 'none' } }, m.name)
           : m.name
         return h('div', { key: m.id, className: 'ab-card', style: { display: 'flex', flexDirection: 'column' } },
           h('h3', null, title, m.update ? h('span', { className: 'ab-badge' }, '可更新') : null),
-          h('div', { className: 'ab-small ab-muted' }, 'v' + (m.installed || m.version) + (m.update ? ' → v' + m.version : '') + (CATEGORY_LABEL[m.category] ? ' · ' + CATEGORY_LABEL[m.category] : '') + (m.author ? ' · ' + m.author : '') + (m.license ? ' · ' + m.license : '')),
+          h('div', { className: 'ab-small ab-muted' }, 'v' + (m.installed || m.version) + (m.update ? ' → v' + m.version : '') + (CATEGORY_LABEL[m.category] ? ' · ' + CATEGORY_LABEL[m.category] : '') + (m.author ? ' · ' + m.author : '') + (m.license ? ' · ' + m.license : '') + ' · 平台：' + platformText),
           canHot ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 2 } }, '下载 ' + num(m.downloads) + ' 次' + (m.delisted ? '' : ' · 含更新')) : null,
           timeMode && dateTextOf(m) ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 2 } }, (timeMode === 'updated' ? '最近更新 ' : '发布于 ') + dateTextOf(m)) : null,
           h('p', { className: 'ab-desc', style: { margin: '8px 0' } }, m.description),
@@ -8427,12 +11353,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h('button', { type: 'button', className: cx('ab-chip', effectiveSort === 'latest' && 'on'), onClick: () => setSort((v) => (v === 'latest' ? 'default' : 'latest')), title: '按模块当前版本的发布时间排序（索引 publishedAt，缺失时用 GitHub Release 时间）' }, '最新发布'),
             h('button', { type: 'button', className: cx('ab-chip', effectiveSort === 'updated' && 'on'), onClick: () => setSort((v) => (v === 'updated' ? 'default' : 'updated')), title: '按模块最近更新时间排序（索引 updatedAt，缺失时用发布时间）' }, '最近更新')),
           cats.length > 1 ? h('div', { className: 'ab-flex', style: { marginTop: 10 } }, [''].concat(cats).map((c) => h('button', { key: c || 'any', type: 'button', className: cx('ab-chip', cat === c && 'on'), onClick: () => setCat(c) }, c ? CATEGORY_LABEL[c] || c : '全部分类'))) : null,
-          stats.failed && list.length ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '这次没读到下载次数（GitHub 接口连不上或额度用完了），按热度排不了，可以改用「最新发布 / 最近更新」。') : null,
+          index.loading && index.cached ? h('div', { className: 'ab-small ab-muted', role: 'status', style: { marginTop: 8 } }, '正在更新模块列表…') : null,
+          stats.loading && list.length ? h('div', { className: 'ab-small ab-muted', role: 'status', style: { marginTop: 8 } }, '正在更新下载次数…') : null,
+          !stats.loading && stats.failed && list.length ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '这次没读到下载次数（GitHub 接口连不上或额度用完了），按热度排不了，可以改用「最新发布 / 最近更新」。') : null,
           missingTimes ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '有 ' + missingTimes + ' 个模块没有发布时间/更新时间，按原顺序排在最后。') : null,
           ((data && data.revoked) || []).map((r) => h('div', { key: r.id, className: 'ab-note err', style: { marginTop: 10 } }, '「' + r.id + '」' + r.version + ' 已撤回：' + r.reason + '。建议关闭或卸载。'))),
-        !data ? h(Empty, { icon: '⏳', text: '加载中…' }) : null,
-        data && data.ok === false ? h('div', { className: 'ab-note warn' }, '市场打不开：' + data.message) : null,
-        data && data.ok !== false && !shown.length ? h(Empty, { icon: '🐟', text: list.length ? '没有符合条件的模块' : '市场里还没有模块' }) : null,
+        !data || (index.loading && !index.cached) ? h(Empty, { icon: '⏳', text: '正在读取模块列表…' }) : null,
+        data && (data.ok === false || index.failed) ? h('div', { className: 'ab-note warn', role: 'status' },
+          (index.cached ? '未能更新，显示上次读取的列表：' : '市场打不开：') + (index.message || data.message || '读不到模块列表'),
+          ' 点击上方「刷新」可重新读取。') : null,
+        data && data.ok !== false && !index.loading && (!index.failed || index.cached) && !shown.length ? h(Empty, { icon: '🐟', text: list.length ? '没有符合条件的模块' : '市场里还没有模块' }) : null,
         shown.length ? h('div', { className: 'ab-grid ab-market-grid' }, shown.map(card)) : null,
         h(ModuleTutorial, { toast }))
     }
@@ -8649,8 +11579,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '每个视频抽几帧' }, f.range('bili.visionFrames', 2, 12, 1, (v) => v + ' 帧')),
           h(Row, { label: '刷完顺手发张截图', hint: '概率；跟发一张表情包一样默认 35%，0 = 从不。截图都存在本机，你让ta发ta也能挑' }, f.range('bili.shotChance', 0, 1, 0.05, (v) => Math.round(v * 100) + '%')),
           h(Row, { label: '截图库最多存', hint: '超过就自动删最旧的；下面的截图库里也能一张张手动删' }, f.num('bili.shotLibrary', { min: 20, max: 2000 }), h('span', { className: 'ab-muted' }, '张')),
-          h(Row, { label: 'ffmpeg 路径', hint: '留空就自己在 PATH 里找；找不到就填绝对路径' }, f.text('bili.ffmpegPath', { placeholder: 'C:\\ffmpeg\\bin\\ffmpeg.exe' })),
-          s && s.vision ? h('div', { className: 'ab-small', style: { marginTop: 4, color: s.vision.ffmpeg ? 'var(--ab-ok)' : 'var(--ab-warn)' } }, (s.vision.ffmpeg ? '✓ 已找到 ffmpeg：' + s.vision.ffmpeg : '✗ 没找到 ffmpeg：抽帧会被跳过，装一个或者在上面填路径') + (s.shots ? '　·　手上存了 ' + s.shots.count + ' 张截图' : '')) : null,
+          h('div', { className: 'ab-muted ab-small', style: { marginTop: 4 } }, 'ffmpeg 路径统一在「系统 → 外置工具」里配置；这里不再单独填写。'),
+          s && s.vision ? h('div', { className: 'ab-small', style: { marginTop: 4, color: s.vision.ffmpeg ? 'var(--ab-ok)' : 'var(--ab-warn)' } }, (s.vision.ffmpeg ? '✓ 已找到 ffmpeg：' + s.vision.ffmpeg : '✗ 没找到 ffmpeg：抽帧会被跳过，请到「系统 → 外置工具」配置') + (s.shots ? '　·　手上存了 ' + s.shots.count + ' 张截图' : '')) : null,
         ),
         h(Card, { title: '截图库' + (shots ? '（' + shots.length + (shotsTotal > shots.length ? '/' + shotsTotal : '') + '，上限 ' + ((draft.bili && draft.bili.shotLibrary) || 300) + '）' : ''), right: h('div', { className: 'ab-flex' },
           h(Btn, { small: true, kind: 'ghost', onClick: () => { bustCache(); loadShots(false, true) } }, '刷新')) },
@@ -9716,7 +12646,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             f.select('imageGen.size', [{ value: '1024x1024', label: '1024 × 1024', desc: '方图' }, { value: '768x1024', label: '768 × 1024', desc: '竖图' }, { value: '1024x768', label: '1024 × 768', desc: '横图' }, { value: '512x512', label: '512 × 512', desc: '小图，更快' }, { value: '2048x2048', label: '2K · 2048 × 2048', desc: '2K 方图' }, { value: '4096x4096', label: '4K · 4096 × 4096', desc: '4K 方图' }], { width: 230 })) : null,
           h(Row, { label: '固定风格', hint: '每次画都会加在描述前面' }, f.text('imageGen.stylePrompt', { size: 'wide', placeholder: '例如：日系二次元，柔和光线，蓝白配色' })),
           h(Row, { label: '限制生图权限', hint: '开启时主人和权限页授权的私聊对象可以生图；关闭后允许白名单中的聊天使用。' }, f.sw('imageGen.ownerOnly')),
-          h(Row, { label: '允许参考图改画', hint: '默认开启，只接受当前聊天收到的图、引用图或图库文件名；Codex 订阅暂不支持' }, f.sw('imageGen.img2img')),
+          h(Row, { label: '允许参考图改画', hint: '默认开启，只接受当前聊天收到的图、引用图或图库文件名；Codex 订阅会走图片编辑端点' }, f.sw('imageGen.img2img')),
           !isCustom && !isCodex ? h(Row, { label: '允许按需生成 GIF', hint: '接口需支持 GIF。明确说“动图”或“动起来”时才用，普通画图保持静态；默认生成约 1.6 秒短循环，可能更慢、更费额度。' }, f.sw('imageGen.allowGif', { title: '允许按需生成 GIF' })) : null,
           h(Row, { label: '让ta画完自己看一眼', hint: '开着才把画好的图传给ta看（模型不支持看图时自动不传）；关掉就只回一句「画好了」，不传图' }, f.sw('imageGen.seeOwn')),
           isCustom ? h('div', { className: 'ab-note', style: { marginTop: 10 } }, '例子：地址填 https://image.pollinations.ai/prompt/{prompt}，再加 model=flux-anime、width=1080、height=1920、nologo=true 四个参数，GET 就会请求 …/prompt/<提示词>?model=flux-anime&width=1080&…') : null,
@@ -9876,6 +12806,14 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       }, [running])
       const call = (p, body) => fetch(API + p, { method: 'POST', headers: { 'x-aurabot-backup': '1', 'content-type': 'application/json' }, body: JSON.stringify(body || {}) }).then((r) => r.json())
       const after = (r) => { toast(r.ok ? (r.message || ('备份已导入（' + r.files + ' 个文件），重启 DSH 后换上')) : r.message, r.ok ? 'ok' : 'err'); load() }
+      const corruptJournal = s?.backupState?.state === 'backup-journal-corrupt'
+      const quarantine = async () => {
+        if (!confirmBackupJournalQuarantine()) return
+        setBusy(true)
+        try { after(await quarantineBackupJournal()) }
+        catch (error) { toast(error.message, 'err') }
+        finally { setBusy(false) }
+      }
       const upload = async (file) => {
         if (!file) return
         if (!confirm('导入「' + file.name + '」？\n\n重启 DSH 后，这台电脑上的配置、记忆、人设等会被备份里的内容替换，原来的文件留在 backups 文件夹。')) return
@@ -9895,8 +12833,14 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           s && s.list.length ? h('div', { style: { marginTop: 10 } }, s.list.slice(0, 8).map((b) => h('div', { key: b.name, className: 'ab-small' }, b.name + ' · ' + size(b.bytes)))) : null),
         h(RemoteBackup, { toast, st, onRestored: load }),
         h(Card, { title: '恢复', desc: '在新电脑上先装好 DSH 和 Aurabot，再把备份拖进来。重启 DSH 后自动换上设置和数据、重新下载市场模块、放回 QQ 会话，原来的文件留在 backups 文件夹。' },
+          corruptJournal ? h('div', { className: 'ab-note warn' },
+            '备份恢复日志损坏。'
+            + (s.backupState.canQuarantine ? '可保留日志副本并解除备份恢复阻塞。' : '仍有暂存或搬移文件，请先在本机核对备份恢复状态。'),
+            h('div', { className: 'ab-flex', style: { marginTop: 8, gap: 8, flexWrap: 'wrap' } },
+              h(Btn, { small: true, onClick: async () => { const r = await call('/backup/recovery/open'); if (!r.ok) toast(r.message, 'err') } }, '打开恢复文件夹'),
+              s.backupState.canQuarantine ? h(Btn, { small: true, disabled: busy, onClick: quarantine }, '保留并隔离损坏日志') : null)) : null,
           s && s.modules && s.modules.length ? h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } }, '还没装回来的模块：' + s.modules.join('、') + '（下次启动再试）') : null,
-          s && s.pending ? h('div', { className: 'ab-note warn' }, '已导入 ' + s.pending.files + ' 个文件（备份于 ' + String(s.pending.createdAt || '').slice(0, 16).replace('T', ' ') + '），重启 DSH 后换上。',
+          corruptJournal ? null : s && s.pending ? h('div', { className: 'ab-note warn' }, '已导入 ' + s.pending.files + ' 个文件（备份于 ' + String(s.pending.createdAt || '').slice(0, 16).replace('T', ' ') + '），重启 DSH 后换上。',
             h('div', { style: { marginTop: 8 } }, h(Btn, { small: true, kind: 'ghost', onClick: async () => { after(await call('/backup/cancel')) } }, '取消恢复'))) : [
             h('input', { key: 'f', ref: fileRef, type: 'file', accept: '.zip', style: { display: 'none' }, onChange: (e) => { upload(e.target.files[0]); e.target.value = '' } }),
             h('div', { key: 'b', className: cx('ab-drop', over && 'over'), onClick: () => fileRef.current && fileRef.current.click(),
@@ -9928,12 +12872,32 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     function Security({ st, draft, setDraft }) {
       const f = useField(draft, setDraft)
       const mode = (draft.security && draft.security.ssrfMode) || 'strict'
+      const dshCookieCleanupManaged = st.dshCookieCleanupManaged === true
+      const cleanCookiesOnExit = !dshCookieCleanupManaged && draft.security?.cleanDshCookiesOnExit === true
       const picked = draft.update && draft.update.unstable
       const unstable = typeof picked === 'boolean' ? picked : String(st.version).includes('-')
       return h('div', { className: 'ab-grid' },
         h(Card, { title: '更新推送', desc: '插件有新版本时，面板会提示并给出更新命令。' },
           h(Row, { label: '订阅不稳定版本', hint: '打开后也会收到 beta 和 rc 测试版，能早点用上新功能，但可能有问题；关掉只收正式版' }, h(Switch, { on: unstable, onChange: (v) => setDraft(setPath(draft, 'update.unstable', v)) }))),
         h(Card, { title: '危险命令确认', right: f.sw('security.dangerConfirm'), desc: '打开后，ta在私聊里要执行终端危险命令（删根目录、格式化、关机、下载后直接执行等）之前，会先发 QQ 私聊问你；你回复「确认」才执行，回复「取消」或 60 秒没回就拦下。默认开；只拦真正致命的命令，普通删除/构建/改文件不受影响。' }),
+        h(Card, {
+          title: '退出 DSH 后清理 Cookie',
+          desc: dshCookieCleanupManaged
+            ? 'DSH Desktop 0.2.2-rc.2 及以上会在启动后自行清理旧的 dsh-auth-* Cookie。'
+            : '旧版 DSH Desktop 每次重启可能在 Chromium Cookie 库里留下 dsh-auth-*；累积过多会影响启动。打开后，完全退出 DSH 时会自动备份并清理 localhost / 127.0.0.1 / ::1 下的 dsh-auth-*。',
+        },
+          h(Row, { label: '退出 DSH 后自动清理 dsh-auth Cookie', hint: dshCookieCleanupManaged
+            ? '当前由 DSH Desktop 管理。插件暂停退出清理，并保留你原来的开关设置。'
+            : '默认关闭。需要 Python（可在「外置工具」检查）；清理前会备份，保留最近 5 份。DSH 还在托盘里时不会动 Cookie。' },
+            h(Switch, {
+              on: cleanCookiesOnExit,
+              disabled: dshCookieCleanupManaged,
+              onChange: (v) => setDraft(setPath(draft, 'security.cleanDshCookiesOnExit', v)),
+            })),
+          dshCookieCleanupManaged ? null : cleanCookiesOnExit
+            ? h('div', { className: 'ab-note warn' }, '开启后，完全退出 DSH 时会清理本机 DSH 认证 Cookie；下次打开 DSH 可能需要重新登录。清理日志在插件数据目录的 dsh-cookie-cleanup.log，备份在 dsh-cookie-backups/。')
+            : h('div', { className: 'ab-note' }, '关闭时不做任何清理。DSH 桌面端仍在运行时不会强行改 Cookie 数据库。'),
+        ),
         h(Card, { title: 'SSRF 防护', desc: '限制 ta 下载图片、语音时能访问哪些地址 —— 防止有人用一条链接诱导 ta 去访问你电脑或内网里的服务（路由器管理页、云服务器的 169.254.169.254、本机端口之类）。' },
           h(Row, { label: '防护强度', hint: '部署在服务器上、或者群里有陌生人时，用「严格」' },
             h(Seg, {
@@ -10024,8 +12988,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [level, setLevel] = useState('info')
       const [area, setArea] = useState('')
       const [auto, setAuto] = useState(true)
-      const load = useCallback(() => get('/logs?limit=400&level=' + level + '&area=' + area).then((r) => setItems(r.entries || [])), [level, area])
-      useEffect(() => { load(); if (!auto) return; const t = setInterval(load, 3000); return () => clearInterval(t) }, [load, auto])
+      const load = useCallback(signal => get('/logs?limit=400&level=' + level + '&area=' + area, { signal }).then(r => {
+        if (!signal?.aborted && r.ok !== false) setItems(r.entries || [])
+      }), [level, area])
+      useEffect(() => pollPanel(load, auto ? 3000 : 0), [load, auto])
       return h(Card, { title: '日志', desc: '所有后台动作都在这里，令牌和密码已自动打码。完整日志文件在 %USERPROFILE%\\.dsh\\plugins-data\\aurabot\\logs\\。',
         right: h('div', { className: 'ab-flex' },
           h(Select, { value: level, onChange: setLevel, width: 110, options: [['debug', '全部'], ['info', '一般'], ['warn', '警告'], ['error', '错误']].map(([value, label]) => ({ value, label })) }),
@@ -10036,10 +13002,38 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     }
 
     // ---------------- 首次使用向导 ----------------
-    const WIZ_STEPS = ['你们的 QQ 号', '接 QQ 网关', '启动并同意协议', '连上机器人号', '完成']
+    const WIZ_QQ_STEPS = ['选择接入方式', '你们的 QQ 号', '接 QQ 网关', '启动并同意协议', '连上机器人号', '完成']
+    const WIZ_PLATFORM_STEPS = ['选择接入方式', '填写平台配置', '连接确认', '认主并完成']
+    const WIZ_PLATFORM_MODES = [
+      { id: 'qq', label: 'QQ（旧）', desc: '旧版直连：SnowLuma 或已有 OneBot；兼容旧配置，后续可手动迁移' },
+      { id: 'qq-gateway', label: 'QQ（网关托管）', desc: '先完成一次旧版验号，再自动切换到多平台网关；推荐新装使用' },
+      { id: 'feishu', label: '飞书', desc: '企业自建应用，默认 WebSocket，不需要公网回调；支持扫码一键创建或手动填写凭证' },
+      { id: 'qqbot', label: 'QQ 官方机器人', desc: 'AppID + AppSecret，默认 WebSocket；支持手机 QQ 扫码创建/绑定或手动填写（与个人号 QQ 隔离）' },
+      { id: 'wechat-clawbot', label: '微信 ClawBot', desc: '腾讯官方 iLink 长轮询，面板微信扫码即用（1:1 为主，不做群管）' },
+      { id: 'dingtalk', label: '钉钉', desc: 'DingTalk Stream 长连接，无需公网回调；支持手机钉钉扫码创建或手动填写 Client ID / Secret' },
+      { id: 'wecom', label: '企业微信智能机器人', desc: '企业微信官方 WebSocket 长连接，无需公网回调；支持企业微信扫码或手动填写 Bot ID / Secret（与个人微信隔离）' },
+      { id: 'bridge', label: '通用接入端', desc: '外部程序按 HTTP 长轮询接入，自建平台/脚本用' },
+    ]
 
     function Wizard({ st, draft, setDraft, save, toast, reload, onClose }) {
-      const [step, setStep] = useState(() => { try { return Number(localStorage.getItem('aurabot.wiz') || 0) } catch (e) { return 0 } })
+      const [mode, setMode] = useState(() => {
+        try { return localStorage.getItem('aurabot.wiz.mode') || 'qq' } catch (e) { return 'qq' }
+      })
+      const [step, setStep] = useState(() => {
+        try {
+          if (!localStorage.getItem('aurabot.wiz.v2')) {
+            localStorage.setItem('aurabot.wiz.v2', '1')
+            localStorage.setItem('aurabot.wiz', '0')
+            return 0
+          }
+          return Math.max(0, Number(localStorage.getItem('aurabot.wiz') || 0))
+        } catch (e) { return 0 }
+      })
+      const isQqMode = mode === 'qq' || mode === 'qq-gateway'
+      const gatewayQq = mode === 'qq-gateway'
+      const steps = isQqMode
+        ? (gatewayQq ? [...WIZ_QQ_STEPS.slice(0, -1), '切换并完成'] : WIZ_QQ_STEPS)
+        : WIZ_PLATFORM_STEPS
       const go = (i) => { setStep(i); try { localStorage.setItem('aurabot.wiz', String(i)) } catch (e) {} }
       const f = useField(draft, setDraft)
       const sl = st.snowluma
@@ -10053,19 +13047,238 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [slowAttach, setSlowAttach] = useState(false)
       const [diag, setDiag] = useState(null)
       const [diagBusy, setDiagBusy] = useState(false)
+      const [pdata, setPdata] = useState(null)
+      const [peopleData, setPeopleData] = useState(null)
+      const [platformValues, setPlatformValues] = useState({})
+      const [platformBusy, setPlatformBusy] = useState(false)
+      const [platformError, setPlatformError] = useState('')
+      const [gatewayQqBusy, setGatewayQqBusy] = useState(false)
+      const seededMode = useRef('')
+      const refreshPlatforms = () => get('/platforms').then(setPdata).catch(() => {})
+      const refreshPeople = () => get('/platforms/people').then(setPeopleData).catch(() => {})
+      useEffect(() => { refreshPlatforms(); refreshPeople() }, [])
+      const entry = (pdata?.catalog || []).find((x) => x.id === mode)
+      const platformInst = (pdata?.instances || []).find((x) => !x.legacy && (x.platform === mode ||
+        (mode === 'bridge' && (pdata?.configs?.[x.instance]?.adapter === 'bridge' || pdata?.configs?.[x.instance]?.platform === 'bridge'))))
+      const platformConfig = platformInst ? ((pdata?.configs || {})[platformInst.instance] || {}) : {}
+      const candidatePlatform = platformInst?.platform || mode
+      const platformReady = Boolean(entry)
+      const valueOf = (s) => {
+        const raw = platformValues[s.key]
+        return raw === undefined ? (s.default !== undefined ? s.default : (s.type === 'boolean' ? false : '')) : raw
+      }
+      const setPlatformValue = (key, value) => setPlatformValues((prev) => ({ ...prev, [key]: value }))
+      const chooseMode = (nextMode) => {
+        setMode(nextMode)
+        try { localStorage.setItem('aurabot.wiz.mode', nextMode) } catch (e) {}
+        setPlatformError('')
+        setPlatformValues({})
+        seededMode.current = ''
+        go(0)
+      }
+      const loadOwner = async () => {
+        const [pd, people] = await Promise.all([get('/platforms').catch(() => null), get('/platforms/people').catch(() => null)])
+        if (pd) setPdata(pd)
+        if (people) setPeopleData(people)
+      }
+      const claimPlatform = async (c) => {
+        const r = await post('/platforms/claim', { platform: c.platform, account: c.account })
+        toast(r.message || (r.ok ? '好了' : '没成功'), r.ok === false ? 'err' : 'ok')
+        if (r.ok) { setPdata(r); await loadOwner(); reload() }
+      }
+      const finishPlatform = async () => {
+        const r = await post('/setup/done', { platformOnly: true })
+        toast(r.message || (r.ok ? '完成' : '没成功'), r.ok === false ? 'err' : 'ok')
+        if (r.ok) {
+          try {
+            localStorage.removeItem('aurabot.wiz')
+            localStorage.removeItem('aurabot.wiz.mode')
+            localStorage.removeItem('aurabot.wiz.v2')
+          } catch (e) {}
+          reload(); onClose && onClose()
+        }
+      }
       const qqOk = /^\d{5,11}$/.test(draft.botQQ || '') && /^\d{5,11}$/.test(draft.ownerQQ || '') && draft.botQQ !== draft.ownerQQ
       const external = draft.gateway === 'onebot'
       const verified = conn && login && String(login.uin) === String(st.config.botQQ) && !st.onebot.problem
-      const canNext = [qqOk, external ? Boolean(draft.snowluma.wsUrl || st.config.snowluma.wsUrl) : sl.installed, external || (sl.running && sl.consented), verified, true][step]
+
+      useEffect(() => {
+        if (step >= steps.length) go(steps.length - 1)
+      }, [step, mode])
+
+      // 非 QQ 模式：第一次拿到平台配置时，把已保存的值灌进表单；
+      // 后续轮询 pdata 不覆盖用户正在输入的内容。
+      useEffect(() => {
+        if (isQqMode || !pdata) return
+        const key = mode + ':' + (platformInst?.instance || '')
+        if (seededMode.current === key) return
+        seededMode.current = key
+        const seeded = {}
+        for (const setting of entry?.settings || []) {
+          const saved = platformConfig[setting.key]
+          seeded[setting.key] = setting.type === 'password'
+            ? ''
+            : (saved !== undefined ? saved : (setting.default !== undefined ? setting.default : (setting.type === 'boolean' ? false : '')))
+        }
+        setPlatformValues(seeded)
+      }, [mode, pdata])
+
+      // 连接/认主阶段轮询；只在非 QQ 模式启动。
+      useEffect(() => {
+        if (isQqMode) return undefined
+        const timer = setInterval(() => {
+          refreshPlatforms()
+          if (step >= 2) refreshPeople()
+        }, 2000)
+        return () => clearInterval(timer)
+      }, [mode, step])
+
+      const savePlatformConfig = async () => {
+        if (!platformReady) return toast('这个平台端没有注册', 'err')
+        setPlatformBusy(true)
+        setPlatformError('')
+        try {
+          let inst = platformInst
+          let data = pdata
+          if (!inst) {
+            const added = await post('/platforms/add', { platform: mode, enabled: false })
+            if (added.ok === false) {
+              setPlatformError(added.message || '添加平台失败')
+              toast(added.message || '添加平台失败', 'err')
+              return false
+            }
+            data = added
+            setPdata(added)
+            inst = (added.instances || []).find((x) => x.platform === mode && !x.legacy)
+            if (!inst) {
+              setPlatformError('平台添加后没有找到实例')
+              return false
+            }
+          }
+          const patch = {}
+          for (const setting of entry?.settings || []) {
+            const value = platformValues[setting.key]
+            if (setting.type === 'password' && (value == null || value === '')) continue
+            if (value === undefined) continue
+            patch[setting.key] = setting.type === 'number' ? Number(value) : value
+          }
+          const saved = await post('/platforms/settings', { instance: inst.instance, patch })
+          if (saved.ok === false) {
+            setPlatformError(saved.message || '保存平台配置失败')
+            toast(saved.message || '保存平台配置失败', 'err')
+            return false
+          }
+          setPdata(saved)
+          if (inst.enabled === false) {
+            const enabled = await post('/platforms/toggle', { instance: inst.instance, enabled: true })
+            if (enabled.ok === false) {
+              setPlatformError(enabled.message || '启用平台失败')
+              toast(enabled.message || '启用平台失败', 'err')
+              return false
+            }
+            setPdata(enabled)
+          }
+          setPlatformError('')
+          await refreshPlatforms()
+          return true
+        } catch (error) {
+          setPlatformError(error?.message || '保存平台配置失败')
+          toast(error?.message || '保存平台配置失败', 'err')
+          return false
+        } finally {
+          setPlatformBusy(false)
+        }
+      }
+
+      const qqCanNext = [true, qqOk, external ? Boolean(draft.snowluma.wsUrl || st.config.snowluma.wsUrl) : sl.installed, external || (sl.running && sl.consented), verified, true]
+      const selectedCandidate = (pdata?.candidates || [])
+        .filter((c) => c.platform === candidatePlatform)
+        .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))[0] || null
+      const ownerPerson = (peopleData?.list || []).find((p) => p.owner)
+      const ownerAccounts = ownerPerson?.accounts || []
+      const ownerAccountOnMode = ownerAccounts.find((a) => a.platform === candidatePlatform)
+      const candidateBound = Boolean(selectedCandidate && ownerAccounts.some((a) => a.platform === selectedCandidate.platform && a.account === selectedCandidate.account))
+      const canFinishExternal = Boolean(pdata?.owner && (ownerAccountOnMode || candidateBound))
+      const externalCanNext = [platformReady, platformReady, platformInst?.state === 'connected', canFinishExternal]
+      const canNext = isQqMode ? qqCanNext[step] : externalCanNext[step]
       const next = async () => {
-        if ((step === 0 || step === 1) && !(await save({ ...draft, enabled: true }))) return
-        go(Math.min(step + 1, WIZ_STEPS.length - 1))
-        reload()
+        if (isQqMode) {
+          if ((step === 1 || step === 2) && !(await save({ ...draft, enabled: true }))) return
+          go(Math.min(step + 1, steps.length - 1))
+          reload()
+          return
+        }
+        if (step === 0) {
+          if (!platformReady) return toast('这个平台端没有注册', 'err')
+          go(1)
+          return
+        }
+        if (step === 1) {
+          if (await savePlatformConfig()) go(2)
+          return
+        }
+        if (step === 2) {
+          if (platformInst?.state === 'connected') go(3)
+          else toast('平台还没有连接成功，先看上面的状态和原因', 'err')
+        }
       }
       const useExisting = async () => {
         const r = await post('/setup/done', { existingConnection: true })
         toast(r.message, r.ok ? 'ok' : 'err')
-        if (r.ok) { try { localStorage.removeItem('aurabot.wiz') } catch (e) {} reload(); onClose && onClose() }
+        if (r.ok) {
+          try {
+            localStorage.removeItem('aurabot.wiz')
+            localStorage.removeItem('aurabot.wiz.mode')
+            localStorage.removeItem('aurabot.wiz.v2')
+          } catch (e) {}
+          reload(); onClose && onClose()
+        }
+      }
+      const finishGatewayQq = async () => {
+        if (gatewayQqBusy) return
+        setGatewayQqBusy(true)
+        try {
+          if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
+          const wsUrl = String(draft.snowluma?.wsUrl || st.config?.snowluma?.wsUrl || '').trim()
+          const httpUrl = String(draft.snowluma?.httpUrl || st.config?.snowluma?.httpUrl || '').trim()
+          if (!wsUrl) {
+            toast('网关托管 QQ 需要 OneBot WebSocket 地址，请先在上一页填写并连接', 'err')
+            return
+          }
+          const target = {
+            enabled: true,
+            selfId: String(draft.botQQ || '').trim(),
+            backend: draft.gateway === 'onebot' ? 'onebot' : 'snowluma',
+            wsUrl,
+            ...(httpUrl ? { httpUrl } : {}),
+            ...(draft.snowluma?.wsToken ? { wsToken: String(draft.snowluma.wsToken).trim() } : {}),
+            ...(draft.snowluma?.httpToken ? { httpToken: String(draft.snowluma.httpToken).trim() } : {}),
+          }
+          const pre = await post('/platforms/qq-migration/preflight', { platform: target })
+          if (!pre.ok) {
+            toast(pre.message || '迁移前置检查未通过', 'err')
+            return
+          }
+          const switched = await post('/platforms/qq-migration/start', { targetLegacyQqEnabled: false, platform: target })
+          if (switched.platforms) setPdata(switched.platforms)
+          if (!switched.ok) {
+            toast(switched.message || '切换到网关托管 QQ 失败', 'err')
+            return
+          }
+          const done = await post('/setup/done', { platformOnly: true })
+          toast(done.message || switched.message, done.ok ? 'ok' : 'err')
+          if (!done.ok) return
+          try {
+            localStorage.removeItem('aurabot.wiz')
+            localStorage.removeItem('aurabot.wiz.mode')
+            localStorage.removeItem('aurabot.wiz.v2')
+          } catch (e) {}
+          reload(); onClose && onClose()
+        } catch (error) {
+          toast(error?.message || '切换到网关托管 QQ 失败', 'err')
+        } finally {
+          setGatewayQqBusy(false)
+        }
       }
       // 点了接入之后每 2 秒刷新一次状态；45 秒还没好就提示去看诊断
       useEffect(() => {
@@ -10095,7 +13308,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         setDiagBusy(false)
         setDiag(r)
       }
-      const body = [
+      const qqBody = [
         // 0. QQ 号
         h('div', null,
           h('p', { className: 'ab-desc' }, '大肥鱼需要一个自己的 QQ 号（机器人号），还要知道谁是ta的主人。'),
@@ -10156,30 +13369,321 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         // 4. 完成
         h('div', null,
           h('p', { className: 'ab-desc' }, '都准备好了！最后选一下ta怎么上线：'),
+          gatewayQq ? h('div', { className: 'ab-note', style: { marginBottom: 10 } },
+            '完成后会把默认 QQ 从旧版直连切换到多平台网关；迁移失败会保留旧版连接，不会丢消息。') : null,
           h(Choices, { value: live, onChange: setLive, options: [
             { value: 'dry', label: '先试运行', desc: 'ta会照常思考，但只写进日志、不真的发出去。看几条没问题再在右上角关掉试运行' },
             { value: 'live', label: '直接上线', desc: '马上开始真的回 QQ 消息' },
           ] }),
           h('div', { className: 'ab-flex', style: { marginTop: 12 } },
             h(Btn, { small: true, onClick: async () => { await save({ ...draft, enabled: true, dryRun: false }); const r = await post('/test-send'); toast(r.message); await save({ ...draft, enabled: true, dryRun: live === 'dry' }) } }, '给我发一条自测消息'))),
-      ][step]
+      ]
+
+      const platformField = (s) => {
+        const p = s.key
+        const value = valueOf(s)
+        if (s.type === 'boolean' || s.type === 'switch') return h(Switch, { on: Boolean(value), onChange: (v) => setPlatformValue(p, v) })
+        if (s.type === 'select') return h('select', {
+          className: 'ab-select',
+          value: value ?? '',
+          onChange: (e) => setPlatformValue(p, e.target.value),
+        }, (s.options || []).map((o) => {
+          const item = typeof o === 'string' ? { value: o, label: o } : o
+          return h('option', { key: String(item.value), value: item.value }, item.label || String(item.value))
+        }))
+        if (s.type === 'textarea') return h('textarea', {
+          className: 'ab-textarea',
+          value: value ?? '',
+          placeholder: s.placeholder,
+          onChange: (e) => setPlatformValue(p, e.target.value),
+        })
+        if (s.type === 'number') return h('input', {
+          className: 'ab-input',
+          type: 'number',
+          value: value ?? '',
+          min: s.min,
+          max: s.max,
+          step: s.step,
+          onChange: (e) => setPlatformValue(p, e.target.value),
+        })
+        if (s.type === 'password') return h('input', {
+          className: 'ab-input',
+          type: 'password',
+          value: platformValues[p] ?? '',
+          placeholder: platformInst ? '已保存（不改就留空）' : (s.placeholder || ''),
+          onChange: (e) => setPlatformValue(p, e.target.value),
+        })
+        return h('input', {
+          className: 'ab-input',
+          value: platformValues[p] ?? '',
+          placeholder: s.placeholder,
+          onChange: (e) => setPlatformValue(p, e.target.value),
+        })
+      }
+
+      const selectionStep = h('div', null,
+        h('p', { className: 'ab-desc' }, '先选一种接入方式。QQ（旧）继续走旧版直连 SnowLuma / OneBot；QQ（网关托管）在完成一次验号后自动切换到多平台网关；其他平台在这里直接填凭证并连接。'),
+        h(Choices, {
+          value: mode,
+          onChange: chooseMode,
+          options: WIZ_PLATFORM_MODES.map((m) => ({ value: m.id, label: m.label, desc: m.desc })),
+        }),
+        h('div', { className: 'ab-small ab-muted', style: { marginTop: 10 } },
+          '已配置：',
+          (pdata?.instances || []).filter((x) => !x.legacy).map((x) => platformLabel(x.platform)).join('、') || '暂无'),
+      )
+
+      const configStep = h('div', null,
+        h('p', { className: 'ab-desc' }, '填这个平台的配置。密码字段保存后不会回显；留空表示沿用已保存的值。'),
+        !entry
+          ? h('div', { className: 'ab-note warn' }, '这个平台端没有注册，先重启 DSH 或检查平台目录。')
+          : h('div', null,
+            mode === 'wechat-clawbot' ? h(Fragment, null,
+              h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+                '可直接使用下方「微信扫码登录」授权个人微信（1:1 私聊为主，不做群管，请注意个人账号风控风险）。扫码成功后凭证会自动保存。'),
+              h(WechatClawbotQrBox, {
+                instance: platformInst?.instance || 'wechat-clawbot',
+                baseUrl: String(platformValues.baseUrl || ''),
+                routeTag: String(platformValues.routeTag || ''),
+                hasToken: Boolean(pdata?.configs?.[platformInst?.instance || 'wechat-clawbot']?.botTokenSet),
+                toast,
+                onConfirmed: (r) => {
+                  setPdata(r)
+                  setPlatformValues((prev) => ({
+                    ...prev,
+                    ...(r.botId ? { botId: r.botId } : {}),
+                    ...(r.baseUrl ? { baseUrl: r.baseUrl } : {}),
+                    botToken: '',
+                  }))
+                  reload()
+                },
+              }),
+            ) : null,
+            mode === 'feishu' ? h(Fragment, null,
+              h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+                '可直接使用「飞书扫码创建应用」自动获取 App ID / App Secret（预设私聊、群@、图片/文件/引用基础收发权限，不会自动认主；若提示待发布审批，或需全群旁听/群管理权限，请在飞书开放平台发布后点下一步，或直接在下方手动填写）。'),
+              h(FeishuQrBox, {
+                instance: platformInst?.instance || 'feishu',
+                baseUrl: String(platformValues.baseUrl || ''),
+                hasToken: Boolean(
+                  pdata?.configs?.[platformInst?.instance || 'feishu']?.appId
+                  && pdata?.configs?.[platformInst?.instance || 'feishu']?.appSecretSet,
+                ),
+                toast,
+                onConfirmed: (r) => {
+                  setPdata(r)
+                  setPlatformValues((prev) => ({
+                    ...prev,
+                    ...(r.appId ? { appId: r.appId } : {}),
+                    ...(r.baseUrl ? { baseUrl: r.baseUrl } : {}),
+                    appSecret: '',
+                  }))
+                  reload()
+                },
+                onError: (r) => {
+                  if (!r?.instances) return
+                  setPdata(r)
+                  const instName = platformInst?.instance || 'feishu'
+                  const savedCfg = r.configs?.[instName]
+                  if (savedCfg) {
+                    setPlatformValues((prev) => ({
+                      ...prev,
+                      ...(savedCfg.appId ? { appId: savedCfg.appId } : {}),
+                      ...(savedCfg.baseUrl ? { baseUrl: savedCfg.baseUrl } : {}),
+                      appSecret: '',
+                    }))
+                  }
+                  reload()
+                },
+              }),
+            ) : null,
+            mode === 'qqbot' ? h(Fragment, null,
+              h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+                '可使用「QQ 扫码创建/绑定机器人」获取 qqbot 凭据（仅写入 qqbot，与个人号 qq 完全隔离，不会自动认主）；若扫码接口不可用，可直接在下方手动填写 AppID / AppSecret。'),
+              h(QqbotQrBox, {
+                instance: platformInst?.instance || 'qqbot',
+                hasToken: Boolean(
+                  pdata?.configs?.[platformInst?.instance || 'qqbot']?.appId
+                  && pdata?.configs?.[platformInst?.instance || 'qqbot']?.clientSecretSet,
+                ),
+                toast,
+                onConfirmed: (r) => {
+                  setPdata(r)
+                  setPlatformValues((prev) => ({
+                    ...prev,
+                    ...(r.appId ? { appId: r.appId } : {}),
+                    clientSecret: '',
+                  }))
+                  reload()
+                },
+                onError: (r) => {
+                  if (!r?.instances) return
+                  setPdata(r)
+                  const instName = platformInst?.instance || 'qqbot'
+                  const savedCfg = r.configs?.[instName]
+                  if (savedCfg?.appId) {
+                    setPlatformValues((prev) => ({
+                      ...prev,
+                      appId: savedCfg.appId,
+                      clientSecret: '',
+                    }))
+                  }
+                  reload()
+                },
+              }),
+            ) : null,
+            mode === 'dingtalk' ? h(Fragment, null,
+              h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+                '可使用「钉钉扫码创建机器人」获取凭证并启动 DingTalk Stream 长连接（不会自动认主）；也可直接在下方手动填写 Client ID / Client Secret。'),
+              h(DingtalkQrBox, {
+                instance: platformInst?.instance || 'dingtalk',
+                oapiBaseUrl: String(platformValues.oapiBaseUrl || ''),
+                hasToken: Boolean(
+                  pdata?.configs?.[platformInst?.instance || 'dingtalk']?.clientId
+                  && pdata?.configs?.[platformInst?.instance || 'dingtalk']?.clientSecretSet,
+                ),
+                toast,
+                onConfirmed: (r) => {
+                  setPdata(r)
+                  setPlatformValues((prev) => ({
+                    ...prev,
+                    ...(r.clientId ? { clientId: r.clientId } : {}),
+                    clientSecret: '',
+                  }))
+                  reload()
+                },
+                onError: (r) => {
+                  if (!r?.instances) return
+                  setPdata(r)
+                  const instName = platformInst?.instance || 'dingtalk'
+                  const savedCfg = r.configs?.[instName]
+                  if (savedCfg?.clientId) {
+                    setPlatformValues((prev) => ({
+                      ...prev,
+                      clientId: savedCfg.clientId,
+                      clientSecret: '',
+                    }))
+                  }
+                  reload()
+                },
+              }),
+            ) : null,
+            mode === 'wecom' ? h(Fragment, null,
+              h('div', { className: 'ab-note', style: { marginBottom: 8 } },
+                '可使用「企业微信扫码绑定机器人」获取凭证并连接企业微信官方 WebSocket（仅写入 wecom，与个人微信 wechat-clawbot 隔离，不会自动认主）；也可直接在下方手动填写 Bot ID / Secret。'),
+              h(WecomQrBox, {
+                instance: platformInst?.instance || 'wecom',
+                hasToken: Boolean(
+                  pdata?.configs?.[platformInst?.instance || 'wecom']?.botId
+                  && pdata?.configs?.[platformInst?.instance || 'wecom']?.secretSet,
+                ),
+                toast,
+                onConfirmed: (r) => {
+                  setPdata(r)
+                  setPlatformValues((prev) => ({
+                    ...prev,
+                    ...(r.botId ? { botId: r.botId } : {}),
+                    secret: '',
+                  }))
+                  reload()
+                },
+                onError: (r) => {
+                  if (!r?.instances) return
+                  setPdata(r)
+                  const instName = platformInst?.instance || 'wecom'
+                  const savedCfg = r.configs?.[instName]
+                  if (savedCfg?.botId) {
+                    setPlatformValues((prev) => ({
+                      ...prev,
+                      botId: savedCfg.botId,
+                      secret: '',
+                    }))
+                  }
+                  reload()
+                },
+              }),
+            ) : null,
+            (entry.settings || []).map((s) => h(Row, { key: s.key, label: s.label || s.key, hint: s.hint }, platformField(s))),
+            !(entry.settings || []).length ? h('div', { className: 'ab-small ab-muted' }, '这个平台端没有可填的设置。') : null,
+            platformError ? h('div', { className: 'ab-note err', style: { marginTop: 8 } }, platformError) : null,
+            h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } },
+              platformInst ? '保存后会重新加载这个实例。' : '保存后会创建实例并启用。'),
+          ),
+      )
+
+      const connectStep = h('div', null,
+        h('p', { className: 'ab-desc' }, '正在等待平台连接。连接成功后，下一步用你的账号给机器人发一条私聊。'),
+        platformInst
+          ? h('div', null,
+            h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8, marginBottom: 8 } },
+              h('i', { className: cx('ab-dot', platformInst.state === 'connected' ? 'ok' : platformInst.state === 'connecting' ? 'warn' : 'err') }),
+              h('b', null, platformInst.state === 'connected' ? '已连接' : platformInst.state === 'connecting' ? '连接中…' : '未连接'),
+              platformInst.self?.account ? h('span', { className: 'ab-small ab-muted' }, platformInst.self.account) : null),
+            platformInst.detail ? h('div', { className: 'ab-note warn' }, platformInst.detail) : null,
+            h('div', { className: 'ab-flex', style: { marginTop: 10 } },
+              h(Btn, { small: true, onClick: async () => { await refreshPlatforms(); await refreshPeople() } }, '重新检测')),
+          )
+          : h('div', { className: 'ab-note warn' }, '还没有创建平台实例，请返回上一步保存配置。'),
+        mode === 'bridge' ? h('div', { className: 'ab-note', style: { marginTop: 10 } }, '通用桥需要外部程序先调用 /hello 和 /inbound，候选账号才会出现。') : null,
+      )
+
+      const candidateRows = (pdata?.candidates || [])
+        .filter((c) => c.platform === candidatePlatform)
+        .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
+      const bindStep = h('div', null,
+        h('p', { className: 'ab-desc' }, '用要当主人的账号，给机器人发一条私聊。'),
+        pdata?.owner
+          ? h('div', null,
+            ownerAccountOnMode || candidateBound
+              ? h('div', { className: 'ab-note', style: { marginBottom: 10 } }, '当前平台账号已经绑定到主人，可以完成向导。')
+              : h('div', { className: 'ab-note warn' },
+                '当前平台账号还没有绑定到主人。先让主人账号发 /bind，再用这个账号发 /bind-code <口令>；绑定完成后这里会自动更新。'),
+            h('div', { className: 'ab-flex', style: { marginTop: 8 } },
+              h(Btn, { small: true, onClick: async () => { await refreshPeople(); await refreshPlatforms() } }, '刷新绑定状态')),
+          )
+          : h('div', null,
+            candidateRows.length
+              ? candidateRows.map((c) => h('div', { key: c.platform + ':' + c.account, className: 'ab-flex', style: { alignItems: 'center', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--ab-line)' } },
+                h('span', null, platformLabel(c.platform) + ' · ' + (c.name || c.account) + '（' + c.account + '）'),
+                h('div', { className: 'ab-spacer' }),
+                h(Btn, { small: true, kind: 'primary', disabled: platformBusy, onClick: () => claimPlatform(c) }, '确认这是我')))
+              : h('div', { className: 'ab-small ab-muted' }, '还没有收到私聊。先让账号给机器人发一句话，再等这里自动刷新。'),
+            mode === 'bridge' ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '外部程序需要先 POST /platform/<实例>/hello，再 POST /platform/<实例>/inbound。') : null,
+            h('div', { className: 'ab-flex', style: { marginTop: 8 } },
+              h(Btn, { small: true, onClick: async () => { await refreshPlatforms(); await refreshPeople() } }, '刷新候选'))),
+        mode === 'bridge' && pdata?.owner ? h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '通用桥候选账号来自外部程序的 /inbound；如果还没出现，先检查外部程序是否已经调用 /hello 和 /inbound。') : null,
+      )
+
+      const externalSteps = [selectionStep, configStep, connectStep, bindStep]
+      const body = isQqMode ? [selectionStep, ...qqBody][step] : externalSteps[step]
       return h('div', { className: 'ab-card', style: { padding: '20px 22px' } },
-        h('div', { className: 'ab-flex', style: { marginBottom: 6 } }, h('h3', { style: { margin: 0, fontSize: 16 } }, '设置向导'), h('span', { className: 'ab-muted ab-small' }, '第 ' + (step + 1) + ' / ' + WIZ_STEPS.length + ' 步 · ' + WIZ_STEPS[step]), h('div', { className: 'ab-spacer' }),
+        h('div', { className: 'ab-flex', style: { marginBottom: 6 } }, h('h3', { style: { margin: 0, fontSize: 16 } }, '设置向导'), h('span', { className: 'ab-muted ab-small' }, '第 ' + (step + 1) + ' / ' + steps.length + ' 步 · ' + steps[step]), h('div', { className: 'ab-spacer' }),
           st.config.setupDone && onClose ? h(Btn, { small: true, kind: 'ghost', onClick: onClose }, '关闭向导') : null),
         !st.config.setupDone ? h('details', { style: { marginTop: 10 } }, h('summary', { className: 'ab-small' }, '换电脑了？从备份恢复'), h('div', { style: { marginTop: 10 } }, h(Backup, { toast, st }))) : null,
-        h('div', { className: 'ab-wiz-bar' }, WIZ_STEPS.map((s, i) => h('button', { key: s, type: 'button', className: cx('seg', i < step && 'done', i === step && 'on'), onClick: () => i <= step && go(i), title: s }, h('span', null, s)))),
-        verified && !st.config.setupDone ? h('div', { className: 'ab-note', style: { marginTop: 12 } }, '机器人号已经连接并核对通过。', ' ', h(Btn, { small: true, onClick: useExisting }, '使用现有连接，进入面板')) : null,
+        h('div', { className: 'ab-wiz-bar' }, steps.map((s, i) => h('button', { key: s, type: 'button', className: cx('seg', i < step && 'done', i === step && 'on'), onClick: () => i <= step && go(i), title: s }, h('span', null, s)))),
+        mode === 'qq' && verified && !st.config.setupDone ? h('div', { className: 'ab-note', style: { marginTop: 12 } }, '机器人号已经连接并核对通过。', ' ', h(Btn, { small: true, onClick: useExisting }, '使用现有连接，进入面板')) : null,
         h('div', { style: { minHeight: 220, marginTop: 14 } }, body),
         h('div', { className: 'ab-flex', style: { marginTop: 16, borderTop: '1px solid var(--ab-line)', paddingTop: 12 } },
           step > 0 ? h(Btn, { kind: 'ghost', onClick: () => go(step - 1) }, '上一步') : null,
           h('div', { className: 'ab-spacer' }),
-          step < WIZ_STEPS.length - 1
-            ? h(Btn, { kind: 'primary', disabled: !canNext, onClick: next }, '下一步')
-            : h(Btn, { kind: 'primary', onClick: async () => {
-              if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
-              const r = await post('/setup/done'); toast(r.message, r.ok ? 'ok' : 'err')
-              if (r.ok) { try { localStorage.removeItem('aurabot.wiz') } catch (e) {} reload(); onClose && onClose() }
-            } }, '完成，让大肥鱼上线')))
+          step < steps.length - 1
+            ? h(Btn, { kind: 'primary', disabled: !canNext, onClick: next }, !isQqMode && step === 1 ? '保存并连接' : '下一步')
+            : isQqMode
+              ? gatewayQq
+                ? h(Btn, { kind: 'primary', disabled: !canNext || gatewayQqBusy, onClick: finishGatewayQq }, gatewayQqBusy ? '正在切换…' : '完成并切换到网关托管')
+                : h(Btn, { kind: 'primary', onClick: async () => {
+                  if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
+                  const r = await post('/setup/done'); toast(r.message, r.ok ? 'ok' : 'err')
+                  if (r.ok) {
+                    try {
+                      localStorage.removeItem('aurabot.wiz')
+                      localStorage.removeItem('aurabot.wiz.mode')
+                      localStorage.removeItem('aurabot.wiz.v2')
+                    } catch (e) {}
+                    reload(); onClose && onClose()
+                  }
+                } }, '完成，让大肥鱼上线')
+              : h(Btn, { kind: 'primary', disabled: !canNext, onClick: finishPlatform }, '完成并进入面板')))
     }
 
     // ---------------- 面板主体 ----------------
@@ -10239,7 +13743,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             localStorage.setItem('aurabot.navlast', JSON.stringify(last))
             localStorage.setItem('aurabot.content-tab-v1', '1')
           }
-          return localStorage.getItem('aurabot.tab') || 'overview'
+          const saved = localStorage.getItem('aurabot.tab')
+          // 详细设置是临时页，不能从 localStorage 恢复；否则刷新后标签栏又冒出来。
+          if (saved === 'connect') { localStorage.removeItem('aurabot.tab'); return 'platforms' }
+          return saved || 'overview'
         } catch (e) { return 'overview' }
       })
       const [toastMsg, setToastMsg] = useState(null)
@@ -10262,7 +13769,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [wizardOpen, setWizardOpen] = useState(false)
       const [boot, setBoot] = useState(null)         // /panel/bootstrap 成功摘要
       const [bootErr, setBootErr] = useState(null)   // { code, message }：TIMEOUT / BOOTSTRAPPING / CONNECT / AUTH / STATE / CONFIG
-      const [ready, setReady] = useState(false)      // bootstrap + /state 水合 + /panel/config 草稿全部就绪
+      const [ready, setReady] = useState(false)      // bootstrap 与配置草稿已就绪
       const [lastSyncAt, setLastSyncAt] = useState(0) // 最近一次 pulse 成功时间（失败时保留旧数据并标注更新时间）
       const toastTimer = useRef(null)
       const dirtyRef = useRef(false)
@@ -10278,95 +13785,291 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         clearTimeout(toastTimer.current)
         toastTimer.current = setTimeout(() => setToastMsg(null), 3200)
       }
-      // /state 只做一次性水合（旧消费页仍按需读取）：不再回灌草稿——草稿唯一来源是 /panel/config。
-      const reload = useCallback(async () => {
-        const r = await sharedGet('/state')
-        if (!r || r.ok === false) { setErr(r && r.message ? r.message : '读不到插件状态'); return r }
-        if (Number(r.startedAt)) pluginStartRef.current = Number(r.startedAt)
-        setErr('')
-        setSt(r)
-        return r
-      }, [])
       const bootRef = useRef(null)          // 最近一次有效的 bootstrap/pulse 摘要（bootId/版本/导航版本）
       const configRevRef = useRef(null)     // 当前草稿基线对应的 configRevision
       const draftSnapRef = useRef(null)     // 最近一次权威配置快照（/panel/config 或保存回执）
-      const readRegistry = useRef(new Set()) // 在途轻量读取的 AbortController，卸载时统一放弃
+      const readRegistry = useRef(new Set()) // 卸载或宿主切换时取消在途读取
+      const jobsRef = useRef(new Map())
+      const reads = useCallback((path, timeout) => sharedPanelGet(path, {
+        registry: readRegistry.current, jobs: jobsRef.current, timeout,
+      }), [])
+      const readEpoch = useRef(0)
+      const displayedEpoch = readEpoch.current
+      const configReadEpoch = useRef(0)
       const retryRef = useRef(null)
-      // 草稿基线初始化/刷新：只认 /panel/config。没在编辑时直接采纳快照；正在编辑时保留本地草稿，
-      // 但权威快照仍存进 draftSnapRef 供保存回执对账，st.config 同步为最新已知值（展示用）。
-      const loadConfigDraft = useCallback(async () => {
-        const r = await sharedPanelGet('/panel/config', { registry: readRegistry.current })
+      const pulseAfterOverview = useRef(null)
+      const [overviewError, setOverviewError] = useState('')
+      const [startupStatus, setStartupStatus] = useState(null)
+      const writablePanel = useRef(false)
+      const attachStartupRef = useRef(null)
+      const detachStartupRef = useRef(null)
+      const startupTab = useRef(tab)
+      startupTab.current = tab
+      const activePreview = st?.overviewPreview
+      useEffect(() => {
+        if (!activePreview) return undefined
+        const timer = setTimeout(() => {
+          discardOverviewPreview(activePreview)
+          setSt(prev => prev?.overviewPreview === activePreview ? { ...prev, overviewPreview: null } : prev)
+        }, Math.max(0, activePreview.at + OVERVIEW_PREVIEW_MS - Date.now()))
+        return () => clearTimeout(timer)
+      }, [activePreview])
+      const overviewReconciled = useRef(false)
+      const invalidatePanel = useCallback(() => {
+        writablePanel.current = false
+        readEpoch.current++
+        detachStartupRef.current?.()
+        discardPanelStartup()
+        setReady(false)
+        setBoot(null)
+        setStartupStatus(null)
+        discardOverviewPreview()
+        bootRef.current = null
+        configRevRef.current = null
+        overviewReconciled.current = false
+        jobsRef.current.clear()
+        for (const ctl of readRegistry.current) ctl.abort()
+      }, [])
+      const recoverPanel = useCallback(() => {
+        invalidatePanel()
+        toast('插件刚刚重启过：界面正在切换到新实例，未保存的草稿已保留，请重新核对后再保存。', 'err')
+        attachStartupRef.current?.()
+      }, [invalidatePanel])
+      const denyPanelAccess = useCallback((error) => {
+        invalidatePanel()
+        setBootErr(error)
+      }, [invalidatePanel])
+      const loadState = useCallback(async () => {
+        const epoch = readEpoch.current
+        const startBoot = bootRef.current?.bootId
+        const r = await reads('/state', 12000)
+        if (epoch !== readEpoch.current || startBoot !== bootRef.current?.bootId) return r
+        if (r?.code === 'AUTH') { denyPanelAccess(r); return r }
+        if (!r || r.ok === false) { setErr(r?.message || '读不到插件状态'); return r }
+        if (Number(r.startedAt)) pluginStartRef.current = Number(r.startedAt)
+        setErr('')
+        setSt(draftSnapRef.current ? { ...r, config: clone(draftSnapRef.current) } : r)
+        return r
+      }, [reads, denyPanelAccess])
+      // 正在编辑时保留草稿和群设置基线。接收顺位单独对齐，避免覆盖平台绑定自动追加的账号。
+      const loadConfigDraft = useCallback(async (prepared) => {
+        const epoch = configReadEpoch.current
+        const bootEpoch = readEpoch.current
+        const r = prepared || await reads('/panel/config')
+        if (epoch !== configReadEpoch.current || bootEpoch !== readEpoch.current) return r
+        if (r?.code === 'AUTH') { denyPanelAccess(r); return r }
         if (!r || r.ok === false) return r
+        if (bootRef.current?.bootId && r.bootId && r.bootId !== bootRef.current.bootId) {
+          if (writablePanel.current) recoverPanel()
+          return { ok: false, message: '插件已重新启动，正在重新读取配置' }
+        }
+        if (r.configRevision != null && configRevRef.current != null && r.configRevision < configRevRef.current) return r
         const snap = clone(r.config || {})
+        if (recentOverview && (!previewMatches(recentOverview, r) || snap.setupDone !== true)) discardOverviewPreview()
+        const prevServerOrder = draftSnapRef.current?.ownerPrimary?.fallbackOrder
+        const nextServerOrder = snap.ownerPrimary?.fallbackOrder
+        const resetOverviewStats = (r.configRevision != null && r.configRevision !== configRevRef.current) || snap.setupDone !== true
         if (r.configRevision != null) configRevRef.current = r.configRevision
         draftSnapRef.current = snap
-        setSt((prev) => (prev ? { ...prev, config: clone(snap) } : prev))
+        setSt(prev => prev ? {
+          ...prev, config: clone(snap),
+          ...(resetOverviewStats ? { overviewStats: null, overviewPreview: null } : {}),
+        } : prev)
         setDraft((current) => {
           if (!dirtyRef.current || !current) {
             draftBaseRef.current = clone(snap)
             return clone(snap)
           }
+          const base = draftBaseRef.current
+          if (!current.ownerPrimary || !base?.ownerPrimary || !Array.isArray(nextServerOrder)) return current
+          const curOrder = normalizeOwnerPriorityOrder(current.ownerPrimary.fallbackOrder)
+          const baselineOrder = normalizeOwnerPriorityOrder(base.ownerPrimary.fallbackOrder)
+          if (JSON.stringify(curOrder) === JSON.stringify(baselineOrder)) {
+            draftBaseRef.current = { ...base, ownerPrimary: { ...base.ownerPrimary, fallbackOrder: clone(nextServerOrder) } }
+            return { ...current, ownerPrimary: { ...current.ownerPrimary, fallbackOrder: clone(nextServerOrder) } }
+          }
+          // 显式清空按原草稿保存。非空自定义顺位追加服务端在编辑期间新增的绑定。
+          if (!curOrder.length || !Array.isArray(prevServerOrder)) return current
+          const existing = new Set([...prevServerOrder, ...curOrder].map(ownerOptionKey))
+          const added = nextServerOrder.filter((item) => !existing.has(ownerOptionKey(item)))
+          if (added.length) return { ...current, ownerPrimary: { ...current.ownerPrimary, fallbackOrder: [...curOrder, ...clone(added)] } }
           return current
         })
         return r
-      }, [])
-      // 启动序列：外壳先渲染 → /panel/bootstrap（3 秒截止 + 指数退避）→ 并行水合 /state 与 /panel/config。
-      // bootstrap 前不打 /state；未就绪时按可识别状态提示（超时/启动中/连不上/权限受限）。
+      }, [reads, denyPanelAccess, recoverPanel])
+      const loadOverview = useCallback(async () => {
+        const epoch = readEpoch.current
+        const bootId = bootRef.current?.bootId
+        const revision = configRevRef.current
+        const current = () => epoch === readEpoch.current && bootId === bootRef.current?.bootId && revision === configRevRef.current
+        setOverviewError('')
+        const r = await reads('/panel/overview' + (revision == null ? '' : '?revision=' + revision))
+        if (!current()) return
+        if (r?.bootId && r.bootId !== bootId) { recoverPanel(); return }
+        if (!r || r.ok === false) {
+          if (r?.code === 'AUTH') { denyPanelAccess(r); return }
+          setOverviewError(r?.message || '读不到概览数据')
+          return
+        }
+        if (r.configRevision != null && revision != null && r.configRevision !== revision) {
+          discardOverviewPreview()
+          // 摘要携带的版本只用于发现变更。由配置端点核对一次，读到新基线后 effect 会重取摘要。
+          if (r.configRevision > revision && !overviewReconciled.current) {
+            overviewReconciled.current = true
+            await loadConfigDraft()
+            if (!current()) return
+          }
+          setOverviewError('配置与概览的数据版本未对齐，请重试。')
+          return
+        }
+        overviewReconciled.current = false
+        const { stats, mood, stickers, diary, personas, persona, outbox, avatar, sessionCount, sessionTitles } = r
+        if (bootRef.current?.setupDone === true && bootId && r.bootId === bootId
+          && Number.isInteger(revision) && r.configRevision === revision && stats) {
+          // 只保留数字统计。会话标题、身份和配置从来不写入这个短时预览。
+          const counts = Object.fromEntries(overviewCounts.filter(([key]) => Number.isFinite(stats[key]))
+            .map(([key]) => [key, stats[key]]))
+          recentOverview = { at: Date.now(), bootId, revision, stats: counts }
+        }
+        setSt(prev => prev?.partial ? {
+          ...prev, stats, ...(mood ? { mood } : {}), stickers, diary,
+          personas: personas || [], persona, outbox, avatar, sessionCount, sessionTitles,
+          overviewStats: stats ? null : prev.overviewStats, overviewPreview: null, overviewReady: true, overviewRevision: revision,
+        } : prev)
+      }, [reads, loadConfigDraft, recoverPanel, denyPanelAccess])
+      const retryOverview = useCallback(() => {
+        overviewReconciled.current = false
+        return loadOverview()
+      }, [loadOverview])
+      const reload = useCallback(async () => {
+        const [r] = await Promise.all([loadState(), loadConfigDraft()])
+        return r
+      }, [loadState, loadConfigDraft])
+      // bootstrap 和脱敏配置足以启用导航与表单，详细状态另行加载。
       useEffect(() => {
         let stopped = false
-        let timer = null
-        let delay = 2000
-        const clear = () => { if (timer) { clearTimeout(timer); timer = null } }
-        const attempt = async () => {
-          if (stopped) return
-          const r = await sharedPanelGet('/panel/bootstrap', { registry: readRegistry.current })
-          if (stopped) return
-          if (!r || r.ok === false) {
-            setBootErr({ code: (r && r.code) || 'CONNECT', message: (r && r.message) || '暂时连不上插件' })
-            if ((r && r.code) === 'AUTH') return // 权限受限：自动重试没有意义，等用户/管理员处理
-            delay = Math.min(delay * 2, 15000)
-            timer = setTimeout(attempt, delay)
-            return
-          }
-          bootRef.current = r
-          setBoot(r)
-          const [sr, cr] = await Promise.all([reload(), loadConfigDraft()])
-          if (stopped) return
-          if (!sr || sr.ok === false || !cr || cr.ok === false) {
-            const msg = !sr || sr.ok === false ? (sr && sr.message) || '读不到插件状态' : (cr && cr.message) || '读不到插件配置'
-            setBootErr({ code: !sr || sr.ok === false ? 'STATE' : 'CONFIG', message: msg })
-            delay = Math.min(delay * 2, 15000)
-            timer = setTimeout(attempt, delay)
-            return
-          }
-          setBootErr(null)
-          setReady(true)
+        let lease = null
+        let retryHydration = false
+        const detach = () => {
+          lease?.release()
+          lease = null
         }
-        retryRef.current = () => { clear(); delay = 2000; attempt() }
-        attempt()
-        return () => { stopped = true; clear(); retryRef.current = null }
-      }, [])
-      // 卸载时放弃所有在途轻量读取（bootstrap/pulse/config）
+        const attach = () => {
+          if (stopped) return
+          detach()
+          const epoch = ++readEpoch.current
+          const current = () => !stopped && epoch === readEpoch.current
+          const candidate = startupTab.current === 'overview' ? recentOverviewNow() : null
+          let invalidated = 0
+          let hydrating = false
+          retryHydration = false
+          setBootErr(null)
+          setStartupStatus(null)
+          const rejectHydration = (error) => {
+            if (!current()) return
+            retryHydration = true
+            setBootErr({ code: 'CONFIG', message: error?.message || '读不到插件配置' })
+            setStartupStatus({ terminal: true })
+          }
+          const hydrate = async (r, config, startupCycle) => {
+            const hydrationStarted = startupCycle == null ? null : panelNow()
+            const cr = await loadConfigDraft(config)
+            if (!current()) return
+            if (!cr || cr.ok === false || configRevRef.current !== cr.configRevision) { rejectHydration(cr); return }
+            const summary = r.connections || []
+            const setupDone = r.setupDone === true && cr.config?.setupDone === true
+            const overviewStats = setupDone ? bootstrapOverviewStats(cr.overviewStats) : null
+            setSt({
+              partial: true,
+              config: clone(draftSnapRef.current || cr.config),
+              version: r.version,
+              connections: summary,
+              onebot: connectionsToOnebot(summary, {}) || {},
+              platforms: panelPlatforms(summary),
+              snowluma: r.snowluma,
+              overviewStats,
+              overviewPreview: setupDone && !overviewStats && previewMatches(candidate, cr) ? candidate : null,
+              personas: [],
+              mood: { label: '状态正在读取' },
+              modules: r.modules || [],
+            })
+            setOverviewError('')
+            setBootErr(null)
+            setStartupStatus(null)
+            writablePanel.current = true
+            setReady(true)
+            recordStartupTiming(startupCycle, 'hydrated', {
+              elapsedMs: hydrationStarted == null ? undefined : Math.round((panelNow() - hydrationStarted) * 10) / 10,
+              hasOverviewStats: Boolean(overviewStats),
+            })
+          }
+          lease = acquirePanelStartup({ onUpdate: (state) => {
+            if (!current()) return
+            const { boot: nextBoot, config, error, slow, terminal, recovering, inFlight, ready: complete, startupCycle } = state
+            setBootErr(error)
+            setStartupStatus({ slow, terminal, recovering, inFlight })
+            if (nextBoot !== bootRef.current) {
+              bootRef.current = nextBoot
+              setBoot(nextBoot)
+            }
+            if (error?.code === 'AUTH' || state.invalidated !== invalidated) {
+              invalidated = state.invalidated
+              writablePanel.current = false
+              discardOverviewPreview()
+            }
+            if (candidate && nextBoot && (nextBoot.bootId !== candidate.bootId
+                || nextBoot.configRevision > candidate.revision || nextBoot.setupDone === false)) {
+              discardOverviewPreview(candidate)
+            }
+            if (complete && !hydrating) {
+              hydrating = true
+              hydrate(nextBoot, config, startupCycle).catch(rejectHydration)
+            }
+          } })
+        }
+        attachStartupRef.current = attach
+        detachStartupRef.current = detach
+        retryRef.current = () => { if (retryHydration) attach(); else lease?.retry() }
+        attach()
+        return () => {
+          stopped = true
+          writablePanel.current = false
+          detach()
+          attachStartupRef.current = null
+          detachStartupRef.current = null
+          retryRef.current = null
+        }
+      }, [loadConfigDraft])
       useEffect(() => () => {
+        readEpoch.current++
+        jobsRef.current.clear()
         for (const ctl of readRegistry.current) { try { ctl.abort() } catch (e) { /* 已结束的忽略 */ } }
         readRegistry.current.clear()
+        clearTimeout(toastTimer.current)
       }, [])
-      // 轮询收敛：根轮询读 /panel/pulse（稳定期 12 秒，bootstrap 后预热期 2 秒）；
+      // bootstrap 已提供当前状态，先放行页面必需读取，再启动 pulse。
       // 页面隐藏时停止，恢复时立即补一次；连续失败按退避放缓（保留最近成功结果并靠 lastSyncAt 标注）。
       useEffect(() => {
         if (!ready) return undefined
         let stopped = false
         let timer = null
+        let initial = true
         let failures = 0
+        let pendingRead = false
         const mountedAt = Date.now()
+        const current = () => !stopped && displayedEpoch === readEpoch.current
         const clear = () => { if (timer) { clearTimeout(timer); timer = null } }
-        const schedule = (ms) => { if (!stopped) { clear(); timer = setTimeout(tick, ms) } }
+        const schedule = (ms) => { if (current()) { clear(); timer = setTimeout(tick, ms) } }
         const tick = async () => {
-          if (stopped) return
-          if (document.visibilityState === 'hidden') return
-          const r = await sharedPanelGet('/panel/pulse', { registry: readRegistry.current })
-          if (stopped) return
+          if (!current() || pendingRead || document.visibilityState === 'hidden') return
+          initial = false
+          clear()
+          pendingRead = true
+          const r = await reads('/panel/pulse')
+          pendingRead = false
+          if (!current() || document.visibilityState === 'hidden') return
           if (!r || r.ok === false) {
+            if (r?.code === 'AUTH') { denyPanelAccess(r); return }
             failures++
             schedule(Math.min(12000 * Math.pow(2, Math.min(failures - 1, 2)), 30000))
             return
@@ -10375,12 +14078,11 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setLastSyncAt(Date.now())
           const prevBoot = bootRef.current
           if (prevBoot && r.bootId && r.bootId !== prevBoot.bootId) {
-            // 宿主重启：旧在途响应全部失效；保留草稿并提示重新核对；重新走一遍 bootstrap+水合
-            toast('插件刚刚重启过：界面正在切换到新实例，未保存的草稿已保留，请重新核对后再保存。', 'err')
-            setReady(false)
-            setBoot(null)
-            bootRef.current = null
-            if (retryRef.current) retryRef.current()
+            recoverPanel()
+            return
+          }
+          if (r.configRevision != null && configRevRef.current != null && r.configRevision < configRevRef.current) {
+            schedule(2000)
             return
           }
           // 轻量合并：controls（总开关/试运行/调试）与 connections 快照就地更新到 st；草稿一律不动
@@ -10397,31 +14099,53 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             setSt((prev) => {
               if (!prev) return prev
               const onebot = connectionsToOnebot(r.connections, prev.onebot)
-              return { ...prev, connections: r.connections, ...(onebot ? { onebot } : {}) }
+              if (prev.partial) return { ...prev, platforms: panelPlatforms(r.connections), connections: r.connections, onebot: onebot || {}, snowluma: r.snowluma }
+              const platforms = (prev.platforms || []).map((item) => {
+                const live = r.connections.find((row) => row.platform === item.platform
+                  && (row.instanceId === (item.instanceId || item.instance) || (item.legacy && isLegacyConnection(row))))
+                if (!live) return item
+                const state = connectionStage(live.stage)
+                return { ...item, ...(state ? { state } : {}), ...(live.enabled != null ? { enabled: live.enabled } : {}) }
+              })
+              return { ...prev, platforms, connections: r.connections, ...(onebot ? { onebot } : {}) }
             })
           }
           if (r.setupDone != null && bootRef.current) bootRef.current = { ...bootRef.current, setupDone: Boolean(r.setupDone) }
-          // 配置版本变化：草稿没在编辑时按草稿规则刷新（来源仍是 /panel/config）；在编辑的延后到保存/离开时对账
-          if (r.configRevision != null && configRevRef.current != null && r.configRevision !== configRevRef.current && !dirtyRef.current) loadConfigDraft()
+          // 配置版本变化时读取新的快照，草稿是否更新由 loadConfigDraft 按字段判断。
+          if (r.configRevision != null && configRevRef.current != null && r.configRevision !== configRevRef.current) loadConfigDraft()
           else if (r.configRevision != null && configRevRef.current == null) configRevRef.current = r.configRevision
           // 导航版本变化：合并一次 bootstrap 刷新
           if (r.navigationRevision != null && bootRef.current && bootRef.current.navigationRevision != null && r.navigationRevision !== bootRef.current.navigationRevision) {
-            sharedPanelGet('/panel/bootstrap', { registry: readRegistry.current }).then((b) => {
-              if (!stopped && b && b.ok !== false) { setBoot(b); bootRef.current = b }
+            reads('/panel/bootstrap').then((b) => {
+              if (!current()) return
+              if (b?.code === 'AUTH') { denyPanelAccess(b); return }
+              if (b?.bootId && b.bootId !== prevBoot?.bootId) { recoverPanel(); return }
+              if (b && b.ok !== false && b.bootId === prevBoot?.bootId && bootRef.current?.bootId === prevBoot?.bootId) {
+                setBoot(b)
+                bootRef.current = b
+              }
             })
           }
           schedule(Date.now() - mountedAt < 10000 ? 2000 : 12000)
         }
-        const onVis = () => {
-          if (document.visibilityState === 'hidden') { clear(); return }
-          clear()
-          tick()
-        }
+        const onVis = () => { if (document.visibilityState === 'hidden') clear(); else tick() }
+        pulseAfterOverview.current = () => { if (initial) void tick() }
         document.addEventListener('visibilitychange', onVis)
-        tick()
-        return () => { stopped = true; clear(); document.removeEventListener('visibilitychange', onVis) }
-      }, [ready])
-      const go = (id) => { setTab(id); try { localStorage.setItem('aurabot.tab', id) } catch (e) {} }
+        schedule(PANEL_INITIAL_PULSE_DELAY_MS)
+        return () => {
+          stopped = true
+          pulseAfterOverview.current = null
+          clear()
+          document.removeEventListener('visibilitychange', onVis)
+        }
+      }, [ready, displayedEpoch, recoverPanel, denyPanelAccess])
+      const go = (id) => {
+        setTab(id)
+        try {
+          if (id === 'connect') localStorage.removeItem('aurabot.tab')
+          else localStorage.setItem('aurabot.tab', id)
+        } catch (e) {}
+      }
       // 标签多、一屏放不下：滚轮横着滚，选中的标签自动滚进视野
       const tabsRef = useRef(null)
       useEffect(() => {
@@ -10444,38 +14168,46 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         loadConfigDraft() // 顺手把基线对齐到最新权威快照（没在编辑时直接采纳）
       }
       const saveImpl = async (override, options = {}) => {
-        const sourceDraft = clone(override || draft)
-        const { allow, commandAllow, capabilityAllow, ...rest } = sourceDraft
-        // 基线来自 /panel/config 快照；只提交本次编辑过的顶层字段，没变的键不回传
-        //（整表字段照旧整键发送，mergeFromPanel 语义不变）。
+        discardOverviewPreview()
+        const bootEpoch = readEpoch.current
         const baseline = draftBaseRef.current || st.config
         const changed = (a, b) => JSON.stringify(a) !== JSON.stringify(b)
-        const expected = {}
-        const body = {}
-        for (const k of Object.keys(rest)) {
-          if (k === 'memberFilter' || k === 'group' || k === 'memory') continue // 这几个有单独的基线比对，见下
-          if (changed(rest[k], baseline ? baseline[k] : undefined)) body[k] = rest[k]
+        const { body: scopedBody, paths: scopedPaths } = options
+        const submittedDraft = scopedBody ? clone(draft) : null
+        const body = scopedBody || {}
+        if (!scopedBody) {
+          const { allow, commandAllow, capabilityAllow, ...rest } = clone(override || draft)
+          // 基线来自 /panel/config 快照；只提交本次编辑过的顶层字段，没变的键不回传
+          //（整表字段照旧整键发送，mergeFromPanel 语义不变）。
+          const expected = {}
+          for (const k of Object.keys(rest)) {
+            if (k === 'memberFilter' || k === 'group' || k === 'memory') continue // 这几个有单独的基线比对，见下
+            if (changed(rest[k], baseline ? baseline[k] : undefined)) body[k] = rest[k]
+          }
+          if (body.ownerPrimary) body.ownerPrimary = prepareSaveBody({ ownerPrimary: body.ownerPrimary }, baseline).ownerPrimary
+          // 未编辑的群设置不回写；编辑过的带上草稿基线，避免悄悄撤销 QQ 命令。
+          if (changed(rest.memberFilter, baseline.memberFilter)) { body.memberFilter = rest.memberFilter; expected.memberFilter = baseline.memberFilter }
+          if (changed(allow?.groups, baseline.allow?.groups)) {
+            body.allow = { groups: allow.groups }
+            expected.groups = baseline.allow.groups
+          }
+          if (changed(rest.group?.moduleOnlyGroups, baseline.group?.moduleOnlyGroups)) expected.groups = baseline.allow.groups
+          if (changed(rest.group, baseline.group)) { body.group = rest.group; expected.group = baseline.group }
+          if (changed(rest.memory, baseline.memory)) {
+            const mem = clone(rest.memory || {})
+            if (changed(mem.groupExtraction, baseline.memory?.groupExtraction)) expected.groupExtraction = baseline.memory?.groupExtraction || {}
+            else delete mem.groupExtraction
+            if (changed(mem.passiveGroups, baseline.memory?.passiveGroups)) expected.passiveGroups = baseline.memory?.passiveGroups
+            else delete mem.passiveGroups
+            if (Object.keys(mem).length) body.memory = mem
+          }
+          if (Object.keys(expected).length) body._groupSettingsBase = expected
         }
-        // 未编辑的群设置不回写；编辑过的带上草稿基线，避免悄悄撤销 QQ 命令。
-        if (changed(rest.memberFilter, baseline.memberFilter)) { body.memberFilter = rest.memberFilter; expected.memberFilter = baseline.memberFilter }
-        if (changed(allow?.groups, baseline.allow?.groups)) {
-          body.allow = { groups: allow.groups }
-          expected.groups = baseline.allow.groups
-        }
-        if (changed(rest.group?.moduleOnlyGroups, baseline.group?.moduleOnlyGroups)) expected.groups = baseline.allow.groups
-        if (changed(rest.group, baseline.group)) { body.group = rest.group; expected.group = baseline.group }
-        if (changed(rest.memory, baseline.memory)) {
-          const mem = clone(rest.memory || {})
-          if (changed(mem.groupExtraction, baseline.memory?.groupExtraction)) expected.groupExtraction = baseline.memory?.groupExtraction || {}
-          else delete mem.groupExtraction
-          if (changed(mem.passiveGroups, baseline.memory?.passiveGroups)) expected.passiveGroups = baseline.memory?.passiveGroups
-          else delete mem.passiveGroups
-          if (Object.keys(mem).length) body.memory = mem
-        }
-        if (Object.keys(expected).length) body._groupSettingsBase = expected
         // 提交前使先前的配置 GET 过期（读到一半的旧快照不许再被当成新基线）
-        bustPanelGet('/panel/config')
+        configReadEpoch.current++
+        bustPanelGet('/panel/config', jobsRef.current)
         const r = await post('/save', body)
+        if (bootEpoch !== readEpoch.current) return false
         if (r.ok === false) {
           if (typeof r.message === 'string' && r.message.indexOf('连不上插件') === 0) {
             // 回执未知（网络中断/超时）：先重读权威快照显示最新已知状态，保留草稿，由用户决定是否重试
@@ -10491,9 +14223,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           toast(r.message || '保存失败', 'err'); return false
         }
         setSaveConflict('')
-        if (r.bootId === undefined) {
+        if (r.bootId === undefined && !scopedBody) {
           // 旧宿主响应（没有回执扩展）：沿用原行为，整份快照回灌
           draftBaseRef.current = clone(r.config)
+          draftSnapRef.current = clone(r.config)
           dirtyRef.current = false
           setSt(r)
           setDraft(clone(r.config))
@@ -10504,77 +14237,88 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           // 宿主已重启：本次回执失效，保留草稿并提示重新核对
           toast('插件刚刚重启过：这次保存是否已生效需要重新核对（未保存的草稿已保留）。', 'err')
           await reload()
-          await loadConfigDraft()
           return false
         }
         // 新回执：基线整体推进到回执版本；已确认字段（committedPaths）以权威快照为准，
         // unchangedPaths 只清脏标记（值本来就一致），其余本地草稿（含提交期间的新改动）原样保留。
-        if (r.configRevision != null) configRevRef.current = r.configRevision
-        const snap = clone(r.config || draftSnapRef.current || {})
+        const hasNewerConfig = r.configRevision != null && configRevRef.current != null && r.configRevision < configRevRef.current
+        const revisionAdvanced = !hasNewerConfig && r.configRevision != null && r.configRevision !== configRevRef.current
+        if (!hasNewerConfig && r.configRevision != null) configRevRef.current = r.configRevision
+        const snap = clone((hasNewerConfig ? draftSnapRef.current : r.config) || draftSnapRef.current || {})
+        draftSnapRef.current = snap
         const committed = (r.committedPaths || []).map(ptrToDots)
-        // #520：dirty 基线不能直接用脱敏 snap，否则草稿里填过的 secret 永远和它不相等，
-        // 「有改动还没保存」一直显示。基线用本次完整草稿，但已提交字段以服务端归一化快照为准，
-        // 并清空 secret 原文（保留 *Set 标志），避免明文留在草稿里、后续保存覆盖别处轮换的新 key。
-        // options.preserveDraft：按渠道局部保存时，草稿里其他渠道的未保存内容必须保留；
-        // 基线只推进本次 committedPaths，不能整体替换其它渠道的草稿。
-        let savedDraft = maskSecretFields(clone(override || draft))
-        let nextDraft = savedDraft
-        if (options.preserveDraft) {
-          nextDraft = clone(draft)
-          let nextBaseline = clone(draftBaseRef.current || {})
-          for (const dots of committed) {
-            nextDraft = setPath(nextDraft, dots, getPath(snap, dots))
-            nextBaseline = setPath(nextBaseline, dots, getPath(snap, dots))
-          }
-          copySecretFlags(nextDraft, snap)
-          maskSecretFields(nextBaseline)
-          copySecretFlags(nextBaseline, snap)
-          draftBaseRef.current = nextBaseline
+        if (scopedBody) {
+          // Match only the fields we sent. A later edit of even the same field wins.
+          // The selected channel's secret flag can also change when its endpoint changes.
+          const receiptPaths = [...new Set(scopedPaths.flatMap(dots => {
+            const flag = dots.replace(/\.[^.]+$/, match => match + 'Set')
+            return getPath(snap, flag) === undefined ? [dots] : [dots, flag]
+          }).concat(options.secretFlag && getPath(snap, options.secretFlag) !== undefined ? [options.secretFlag] : []))]
+          const apply = (value, keepEdits) => receiptPaths.reduce((next, dots) => {
+            const saved = getPath(snap, dots)
+            if (saved === undefined || (keepEdits && changed(getPath(value, dots), getPath(submittedDraft, dots)))) return next
+            return setPath(next, dots, saved)
+          }, value)
+          draftBaseRef.current = apply(draftBaseRef.current || baseline, false)
+          setDraft(current => apply(current, true))
         } else {
+          // #520：dirty 基线不能直接用脱敏 snap，否则草稿里填过的 secret 永远和它不相等，
+          // 「有改动还没保存」一直显示。基线用本次完整草稿，但已提交字段以服务端归一化快照为准，
+          // 并清空 secret 原文（保留 *Set 标志），避免明文留在草稿里、后续保存覆盖新密钥。
+          let savedDraft = maskSecretFields(clone(hasNewerConfig ? snap : override || draft))
           for (const dots of committed) savedDraft = setPath(savedDraft, dots, getPath(snap, dots))
+          if (Array.isArray(snap.ownerPrimary?.fallbackOrder)) savedDraft = setPath(savedDraft, 'ownerPrimary.fallbackOrder', clone(snap.ownerPrimary.fallbackOrder))
           maskSecretFields(savedDraft)
           copySecretFlags(savedDraft, snap)
           draftBaseRef.current = savedDraft
-          nextDraft = savedDraft
+          setDraft((current) => {
+            if (current === draft) return clone(savedDraft)
+            let next = clone(current)
+            maskSecretFields(next, draft)
+            copySecretFlags(next, snap)
+            if (Array.isArray(snap.ownerPrimary?.fallbackOrder) && !changed(current.ownerPrimary?.fallbackOrder, draft.ownerPrimary?.fallbackOrder)) {
+              next = setPath(next, 'ownerPrimary.fallbackOrder', clone(snap.ownerPrimary.fallbackOrder))
+            }
+            return next
+          })
+          dirtyRef.current = false
         }
-        // 用新对象触发 useMemo（它的依赖只有 draft）；保存期间用户又改的部分原样保留，
-        // 已经提交的旧 secret 也要从 current 清掉，避免下次整段回传覆盖别处轮换的新 key。
-        setDraft((current) => {
-          if (current === draft) return clone(nextDraft)
-          let next = clone(current)
-          if (options.preserveDraft) {
-            for (const dots of committed) next = setPath(next, dots, getPath(snap, dots))
-          }
-          maskSecretFields(next, draft)
-          copySecretFlags(next, snap)
-          return next
-        })
-        dirtyRef.current = options.preserveDraft ? JSON.stringify(nextDraft) !== JSON.stringify(draftBaseRef.current) : false
-        setSt((prev) => (prev ? { ...prev, config: clone(snap) } : prev))
+        setSt(prev => prev ? {
+          ...prev, config: clone(snap),
+          ...(revisionAdvanced || snap.setupDone !== true ? { overviewStats: null, overviewPreview: null } : {}),
+        } : prev)
         toast(r.message || '保存好了', 'ok')
         // 不再立即 loadConfigDraft：它内部会用脱敏快照覆盖基线，再次把 dirty 钉死。
         return true
       }
       const savingRef = useRef(false)
       const save = async (override) => {
-        if (savingRef.current) return false
+        if (!ready || !writablePanel.current || displayedEpoch !== readEpoch.current || savingRef.current) return false
         savingRef.current = true
         try { return await saveImpl(override) }
         catch (error) { toast('保存失败：' + (error && error.message ? error.message : error), 'err'); return false }
         finally { savingRef.current = false }
       }
       saveRef.current = save
-      // 断联通知页按渠道独立保存：只把选中的渠道放进提交对象，其它渠道完全不出现，
-      // 由 mergeFromPanel 保留原值；preserveDraft 让未保存的其它 Tab 草稿不被回执冲掉。
-      const saveChannel = async (channelName, patch = null) => {
-        const patched = clone(draft)
-        const channels = clone((draft.qqDisconnectNotice || {}).channels || {})
-        const channel = channels[channelName] || {}
-        channels[channelName] = patch ? { ...channel, ...patch } : channel
-        patched.qqDisconnectNotice = { ...(patched.qqDisconnectNotice || {}), channels: { [channelName]: channels[channelName] } }
-        if (savingRef.current) return false
+      const saveChannel = async (channelName, patch = null, binding = null) => {
+        if (!ready || !writablePanel.current || displayedEpoch !== readEpoch.current || savingRef.current) return false
+        if (channelName !== 'settings' && !NOTICE_CHANNELS.some(c => c.id === channelName)) return false
+        const prefix = channelName === 'settings' ? 'qqDisconnectNotice' : `qqDisconnectNotice.channels.${channelName}`
+        const current = getPath(draft, prefix) || {}
+        const baseline = getPath(draftBaseRef.current || st.config, prefix) || {}
+        const values = patch ? { ...patch } : Object.fromEntries(Object.entries(current).filter(([key, value]) =>
+          key !== 'channels' && !key.endsWith('Set') && JSON.stringify(value) !== JSON.stringify(baseline[key])))
+        if (binding) for (const key of ['appId', 'clientSecret', 'apiBase', 'tokenUrl']) {
+          if (current[key] !== undefined && current[key] !== baseline[key]) values[key] = current[key]
+        }
+        const paths = Object.keys(values).map(key => `${prefix}.${key}`)
+        if (!paths.length) return true
+        const secret = ({ telegram: 'botToken', qqbot: 'clientSecret', webhook: 'token' })[channelName]
+        const secretFlag = secret ? `${prefix}.${secret}Set` : null
         savingRef.current = true
-        try { return await saveImpl(patched, { preserveDraft: true }) }
+        const body = setPath({}, prefix, clone(values))
+        if (binding) body._qqNoticeBinding = binding
+        try { return await saveImpl(undefined, { body, paths, secretFlag }) }
         catch (error) { toast('保存失败：' + (error && error.message ? error.message : error), 'err'); return false }
         finally { savingRef.current = false }
       }
@@ -10601,26 +14345,54 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         const onKey = (e) => {
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && dirtyRef.current) {
             e.preventDefault()
-            saveRef.current && saveRef.current()
+            if (writablePanel.current) saveRef.current?.()
           }
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
       }, [])
 
-      // 外壳先渲染：挂载即显示标题、基础导航、加载/失败提示与重试入口；bootstrap 返回前内容区只画中性骨架。
+      const wantsWizard = Boolean(st?.config && (!st.config.setupDone || wizardOpen))
+      const currentRevision = configRevRef.current
+      const embeddedPanel = boot?.modules?.some(m => m.running && (m.hasSettings || m.hasPanel)
+        && (m.tab === tab || (m.tab === 'persona' && tab === 'character')))
+      useEffect(() => {
+        if (!ready || !st?.partial) return
+        if (!boot?.overviewSummary || wantsWizard || !LIGHT_PANEL_TABS.has(tab)) {
+          void loadState()
+          return
+        }
+        if (tab === 'overview' && (!st.overviewReady || st.overviewRevision !== currentRevision)) {
+          const epoch = readEpoch.current
+          void loadOverview().finally(() => {
+            if (epoch === readEpoch.current) pulseAfterOverview.current?.()
+          })
+        }
+        // 轻量页仍需补齐当前可见的第三方嵌入面板。
+        if (embeddedPanel) void loadState()
+      }, [ready, st?.partial, st?.overviewReady, st?.overviewRevision, currentRevision, boot?.overviewSummary, wantsWizard, tab, embeddedPanel, loadState, loadOverview])
+
+      // 外壳先渲染；旧版接口已确认完成向导时，可以提前占好统计卡位置。
       // 向导与上次页面（aurabot.navlast）都只在收到有效 setupDone 并完成水合后才挂载/恢复。
       if (!ready || !st || !draft) {
+        const denied = bootErr?.code === 'AUTH'
+        const terminal = denied || startupStatus?.terminal
+        const recovering = startupStatus?.recovering
+        const slow = startupStatus?.slow
+        const showOverviewCards = !bootErr && tab === 'overview' && boot?.setupDone === true
         const hintMap = {
-          TIMEOUT: '读取超时：插件 ' + Math.round(PANEL_READ_TIMEOUT / 1000) + ' 秒内没有应答。',
-          BOOTSTRAPPING: '插件正在启动：核心还没就绪，会自动重试。',
+          TIMEOUT: '读取超时，暂未收到插件响应。',
+          BOOTSTRAPPING: '插件正在启动，面板暂未就绪。',
           CONNECT: '暂时连不上插件：接口还没就绪或网络中断。',
           AUTH: '权限受限：当前身份没有打开 Aurabot 面板的权限。',
           STATE: '暂时读不到插件状态。',
           CONFIG: '暂时读不到插件配置。',
         }
-        const hint = bootErr ? (hintMap[bootErr.code] || bootErr.message || '暂时连不上插件') : ''
-        const canRetry = Boolean(bootErr && bootErr.code !== 'AUTH' && retryRef.current)
+        const hint = recovering ? '插件连接较慢。' : bootErr ? (hintMap[bootErr.code] || bootErr.message || '暂时连不上插件') : ''
+        const canRetry = Boolean(!denied && (bootErr || slow) && retryRef.current)
+        const retryButton = canRetry ? h(Btn, { small: true, kind: 'primary', disabled: startupStatus?.inFlight, onClick: () => retryRef.current?.() }, '重试') : null
+        const retryHint = denied ? '请联系宿主管理员确认权限。' : terminal ? '自动重试已结束。'
+          : recovering ? '面板会自动恢复，也可以手动重试。' : '正在尝试恢复连接。'
         const shellTabs = TABS
         const shellCur = shellTabs.find((t) => t.id === tab) || shellTabs[0]
         return h('div', { className: 'ab-root' },
@@ -10637,28 +14409,49 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
                 h('div', { className: 'ab-switch-row' }, h('span', { className: 'ab-muted' }, '试运行'), h(Switch, { on: false, disabled: true, onChange: () => {} })),
                 h('div', { className: 'ab-switch-row' }, h('span', { className: 'ab-muted' }, '调试'), h(Switch, { on: false, disabled: true, onChange: () => {} })))),
             h(NavBar, { tabs: shellTabs, cur: shellCur, go, dirtyOf: () => false, subRef: tabsRef, mark: () => null }),
-            h('div', { className: 'ab-boot-note' },
+            h('div', { className: cx('ab-boot-note', (terminal || recovering) && 'err'), role: terminal ? 'alert' : 'status' },
               bootErr
                 ? h(Fragment, null, h('b', null, hint), h('div', { className: 'ab-spacer' }),
-                    canRetry ? h(Btn, { small: true, kind: 'primary', onClick: () => retryRef.current && retryRef.current() }, '重试') : null,
-                    h('span', { className: 'ab-muted ab-small' }, bootErr.code === 'AUTH' ? '请联系宿主管理员确认权限。' : '会自动重试，也可以点「重试」马上再试一次。'))
-                : h(Fragment, null, h('span', null, '大肥鱼正在游过来…'), h('i', { className: 'ab-spin' }),
+                    retryButton,
+                    h('span', { className: 'ab-muted ab-small' }, retryHint))
+                : h(Fragment, null, h('span', null, slow ? '读取较慢，正在连接插件…' : '大肥鱼正在游过来…'), h('i', { className: 'ab-spin' }), retryButton,
                     h('span', { className: 'ab-muted ab-small' }, boot && boot.setupDone === false ? '首次使用：读完就进设置向导。' : ''))),
-            h('div', { className: 'ab-card', style: { marginTop: 14, padding: '18px 20px', display: 'grid', gap: 10 } },
-              h('div', { className: 'ab-skel', style: { height: 18, width: '38%' } }),
-              h('div', { className: 'ab-skel', style: { height: 96 } }),
-              h('div', { className: 'ab-skel', style: { height: 96 } }))),
+            showOverviewCards ? overviewStatCards()
+              : h('div', { className: 'ab-card', style: { marginTop: 14, padding: '18px 20px', display: 'grid', gap: 10 } },
+                  h('div', { className: 'ab-skel', style: { height: 18, width: '38%' } }),
+                  h('div', { className: 'ab-skel', style: { height: 96 } }),
+                  h('div', { className: 'ab-skel', style: { height: 96 } }))),
           toastMsg ? h('div', { className: cx('ab-toast', toastMsg.kind), role: 'status' }, toastMsg.text) : null,
         )
       }
       const cfg = st.config
-      const conn = st.onebot.state === 'connected'
-      const status = !cfg.enabled ? { cls: '', text: '休息中（总开关关着）' } : !conn ? { cls: 'err', text: 'QQ 没连上' } : cfg.debug ? { cls: 'warn', text: '在线 · 调试' } : cfg.dryRun ? { cls: 'warn', text: '在线 · 试运行' } : { cls: 'ok', text: '在线' }
-      const persona = st.personas.find((p) => p.id === cfg.persona.current)
-      const props = { st, boot, draft, setDraft: setD, toast, reload, save, saveChannel, testChannel, go, openWizard: () => setWizardOpen(true), voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
-      const showWizard = !cfg.setupDone || wizardOpen
+      const { qqDirectEnabled, qqConnected, qqBackend, mainConnected, mainPlatform } = platformConnectionSummary(st)
+      const mainPlatformName = mainPlatform ? platformLabel(mainPlatform) : '平台'
+      const status = !cfg.enabled
+        ? { cls: '', text: '休息中（总开关关着）' }
+        : !mainConnected
+          ? { cls: 'err', text: mainPlatform ? mainPlatformName + ' 没连上' : '平台未连接' }
+          : cfg.debug
+            ? { cls: 'warn', text: '在线 · 调试' }
+            : cfg.dryRun
+              ? { cls: 'warn', text: '在线 · 试运行' }
+              : { cls: 'ok', text: '在线' }
+      const sl = st.snowluma || {}
+      const backendPill = !qqDirectEnabled
+        ? null
+        : qqBackend === 'snowluma'
+          ? (st.snowluma ? h('span', { className: 'ab-pill' }, 'SnowLuma ' + (sl.installed ? (sl.running ? '运行中' : '没启动') : '未安装')) : null)
+          : qqBackend === 'onebot'
+            ? h('span', { className: 'ab-pill' }, 'OneBot ' + (qqConnected ? '已连接' : '未连接'))
+            : null
+      const persona = (st.personas || []).find((p) => p.id === cfg.persona?.current)
+      const waitingForAvatar = tab === 'overview' && st.partial && boot?.overviewSummary && !wantsWizard && !st.overviewReady
+      const props = { st, boot, draft, setDraft: setD, toast, reload, saveChannel, testChannel, go, openWizard: () => setWizardOpen(true),
+        overviewError: boot?.overviewSummary ? overviewError : err, retryOverview: boot?.overviewSummary ? retryOverview : loadState,
+        voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
+      const showWizard = wantsWizard
       // 标签页：内置的按模块在不在跑决定显示；自己写的模块有设置或面板的各占一页
-      const mods = st.modules || []
+      const mods = st.partial ? (boot?.modules || []) : (st.modules || [])
       const running = (id) => { const m = mods.find((x) => x.id === id); return Boolean(m && m.running) }
       // 哪些模块的界面已经有内置页：标签页自己的 id，或者在 TAB_MODS 里给某个内置页供内容的模块
       // （memory 的界面就在「心情与记忆」「人物记忆」里，purpose 在「主动搭话」里）。
@@ -10668,8 +14461,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       // （设置照样在内置标签页里改）。为什么允许内置模块带面板：面板只按「有没有声明 panel」判断，
       // 内置模块自己写了 panel.js 也应该能显示，不然那文件永远没入口。
       const hasUi = (m) => !hasBuiltinPage(m.id) && (m.running === 'user' && !m.builtin
-        ? Boolean((m.settings || []).length || m.panel)
-        : m.running === 'builtin' && Boolean(m.panel))
+        ? Boolean(m.hasSettings || (m.settings || []).length || m.hasPanel || m.panel)
+        : m.running === 'builtin' && Boolean(m.hasPanel || m.panel))
       // 写了 tab 的模块嵌进那个内置标签页；没写（或写的页不存在）的单独一页
       // 旧模块的 tab: 'persona' 原本嵌在「人格」，继续放回原页。
       const tabOf = (m) => {
@@ -10687,15 +14480,26 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       }))
       const tabs = TABS.filter((t) => !TAB_MODS[t.id] || TAB_MODS[t.id].some(running))
       tabs.splice(tabs.findIndex((t) => t.id === 'logs'), 0, ...extTabs)
+      // 「QQ详细设置」是临时页：只从通讯平台的 QQ 卡片进入，离开后自动从标签栏消失。
+      if (tab === 'connect') {
+        const platformsAt = tabs.findIndex((t) => t.id === 'platforms')
+        tabs.splice(platformsAt >= 0 ? platformsAt + 1 : tabs.length, 0, { id: 'connect', label: 'QQ详细设置', navGroup: 'system' })
+      }
       const curTab = tabs.find((t) => t.id === tab) || tabs[0]
       const voiceExtensions = curTab.id === 'voice' ? mods.filter(m => hasUi(m) && tabOf(m) === 'voice') : []
       const body = curTab.ext ? ExtPage : {
-        overview: Overview, manage: Manage, connect: Connect, character: Persona, access: Access, group: Group, model: Model, voice: VoiceTab,
+        overview: Overview, manage: Manage, platforms: Platforms, tools: Tools, connect: Connect, character: Persona, access: Access, group: Group, model: Model, voice: VoiceTab,
         stickers: Stickers, imagegen: ImageGen, video: Video, diary: Diary, speakup: SpeakUp, autotelic: Autotelic, pet: PetPanel, mood: Mood, memory: MemoryTab, song: Song, content: ContentTab, local: LocalApi, browser: Browser, security: Security, market: Market, modules: Modules, logs: Logs, about: About, backup: Backup,
       }[curTab.id] || Overview
+      // 依赖完整状态的页面独立显示等待提示，导航与配置型页面保持可用。
+      const needsDetails = st.partial && !LIGHT_PANEL_TABS.has(curTab.id)
+      const waitingForDetails = (title, message, onClose) => h(Card, { title },
+        h('span', { className: 'ab-muted', role: err ? 'alert' : 'status' }, err || message),
+        err ? h(Btn, { small: true, onClick: () => { setErr(''); void loadState() } }, '重试') : null,
+        onClose ? h(Btn, { small: true, kind: 'ghost', onClick: onClose }, '关闭向导') : null)
       // 哪些标签有没保存的改动
       // group 键补上 files/forward：整理合并转发/发文件是聊天页的独立配置域，不补则改动不显示未保存标记
-      const TAB_KEYS = { character: ['personaLook'], connect: ['snowluma', 'botQQ'], access: ['ownerQQ', 'ownerName', 'ownerLevel', 'approvalNotify', 'approvalViaQQ', 'qqApi', 'longTasks', 'profilePerms', 'subagentBackground'], group: ['group', 'merge', 'titleFilter', 'memberFilter', 'chat', 'files', 'forward'], model: ['model', 'chatModels'], voice: ['voice'], stickers: ['stickers'], imagegen: ['imageGen'], video: ['video', 'local'], diary: ['diary', 'qzoneSocial'], speakup: ['speakUp', 'ext'], autotelic: [], pet: [], mood: ['mood', 'memory'], song: ['song'], content: ['bili', 'douyin', 'heybox'], local: ['local'], browser: ['browser'], security: ['security', 'update'] }
+      const TAB_KEYS = { platforms: ['platforms'], tools: [], character: ['personaLook'], connect: ['snowluma', 'botQQ'], access: ['ownerQQ', 'ownerName', 'ownerLevel', 'ownerPrimary', 'approvalNotify', 'approvalViaQQ', 'qqApi', 'longTasks', 'profilePerms', 'subagentBackground'], group: ['group', 'merge', 'titleFilter', 'memberFilter', 'chat', 'files', 'forward'], model: ['model', 'chatModels'], voice: ['voice'], stickers: ['stickers'], imagegen: ['imageGen'], video: ['video', 'local'], diary: ['diary', 'qzoneSocial'], speakup: ['speakUp', 'ext'], autotelic: [], pet: [], mood: ['mood', 'memory'], song: ['song'], content: ['bili', 'douyin', 'heybox'], local: ['local'], browser: ['browser'], security: ['security', 'update'] }
       const tabDirty = (id) => {
         if (!dirty) return false
         // 对基线（/panel/config 快照）比对，不对比 st.config——pulse 只更新展示，不代表草稿基线
@@ -10710,20 +14514,26 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       return h('div', { className: 'ab-root' },
         h('div', { className: 'ab-wrap' },
           h('div', { className: 'ab-hero' },
-            h('button', { type: 'button', className: 'ab-avatar-btn', title: '点击换头像', onClick: () => pickAvatar(toast, reload) }, h('img', { className: 'ab-avatar', src: avatarSrc(st), alt: '头像' }), h('span', { className: 'ab-avatar-tip' }, '换头像')),
+            h('button', { type: 'button', className: 'ab-avatar-btn', title: '点击换头像', onClick: () => pickAvatar(toast, reload) },
+              waitingForAvatar
+                ? h('span', { className: 'ab-avatar', style: { display: 'grid', placeItems: 'center', fontSize: 34 }, 'aria-hidden': true }, '🐋')
+                : h('img', { className: 'ab-avatar', src: avatarSrc(st), alt: '头像' }),
+              h('span', { className: 'ab-avatar-tip' }, '换头像')),
             h('div', { className: 'ab-hero-main' },
               h('h1', null, (st.onebot.login && st.onebot.login.nickname) || '大肥鱼'),
-              h('div', { className: 'ab-sub' }, 'QQ ' + cfg.botQQ + ' · ' + (persona ? persona.name : '默认人格') + ' · ' + st.mood.label),
+              h('div', { className: 'ab-sub' }, (cfg.botQQ ? 'QQ ' + cfg.botQQ + ' · ' : '') + (persona ? persona.name : '默认人格') + ' · ' + st.mood.label),
               h('div', { className: 'ab-pills' },
                 h('span', { className: 'ab-pill' }, h('i', { className: cx('ab-dot', status.cls) }), status.text),
-                h('span', { className: 'ab-pill' }, 'SnowLuma ' + (st.snowluma.installed ? (st.snowluma.running ? '运行中' : '没启动') : '未安装')),
+                backendPill,
                 h('span', { className: 'ab-pill' }, 'Aurabot v' + st.version),
                 lastSyncAt ? h('span', { className: 'ab-pill', title: '面板状态上次成功刷新的时间' }, '状态 ' + timeAgo(lastSyncAt)) : null)),
             h('div', { className: 'ab-hero-side' },
               h('div', { className: 'ab-switch-row' }, h('span', null, '总开关'), h(Switch, { on: cfg.enabled, onChange: (v) => quickToggle('enabled', v) })),
               h('div', { className: 'ab-switch-row' }, h('span', { className: 'ab-muted' }, '试运行'), h(Switch, { on: cfg.dryRun, onChange: (v) => toggleRun('dryRun', v), title: '开着时只写日志，不真的发到 QQ（记忆照写）' })),
               h('div', { className: 'ab-switch-row' }, h('span', { className: 'ab-muted' }, '调试'), h(Switch, { on: cfg.debug, onChange: (v) => toggleRun('debug', v), title: '调试：不真发，也不写任何记忆和聊天流水，只在日志里看。开它会自动关掉试运行' })))),
-          showWizard ? h(Wizard, { st, draft, setDraft: setD, save, toast, reload, onClose: () => setWizardOpen(false) }) : null,
+          showWizard ? (st.partial
+            ? waitingForDetails('设置向导', '正在读取向导所需状态…', cfg.setupDone ? () => setWizardOpen(false) : null)
+            : h(Wizard, { st, draft, setDraft: setD, save, toast, reload, onClose: () => setWizardOpen(false) })) : null,
           showWizard ? null : h(NavBar, {
             tabs, cur: curTab, go, dirtyOf: tabDirty, subRef: tabsRef,
             mark: (t) => {
@@ -10735,9 +14545,11 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           }),
           showWizard ? null : h(SnowLumaCompatBanner, { st, go }),
           saveConflict ? h('div', { className: 'ab-note err', role: 'alert' }, saveConflict, h(Btn, { small: true, onClick: discardDraft }, '读取最新设置')) : null,
-          showWizard ? null : h(TabBoundary, { key: curTab.id, onHome: () => go('overview') }, h(body, { ...props, mod: curTab.ext, extensions: voiceExtensions })),
+          showWizard ? null : needsDetails
+            ? waitingForDetails('详情状态', '正在读取详情…')
+            : h(TabBoundary, { key: curTab.id, onHome: () => go('overview') }, h(body, { ...props, mod: curTab.ext, extensions: voiceExtensions })),
           // dsh-image 已经嵌进「生图」页的「接口格式」里了，这里再渲染一次就是同一张卡出现两遍。
-          showWizard || curTab.ext || curTab.id === 'voice' ? null : mods.filter((m) => hasUi(m) && tabOf(m) === curTab.id && !(curTab.id === 'imagegen' && m.id === 'dsh-image')).map((m) => h('div', { key: 'embed-' + m.id, style: { marginTop: 14 } }, h(ExtPage, { ...props, mod: m.id, embedded: true }))),
+          showWizard || st.partial || curTab.ext || curTab.id === 'voice' ? null : mods.filter((m) => hasUi(m) && tabOf(m) === curTab.id && !(curTab.id === 'imagegen' && m.id === 'dsh-image')).map((m) => h('div', { key: 'embed-' + m.id, style: { marginTop: 14 } }, h(ExtPage, { ...props, mod: m.id, embedded: true }))),
           dirty && !showWizard ? h('div', { className: 'ab-savebar' }, h('span', { className: 'msg' }, '有改动还没保存'),
             h('span', { className: 'ab-muted ab-small' }, h('span', { className: 'ab-kbd' }, 'Ctrl'), ' + ', h('span', { className: 'ab-kbd' }, 'S')),
             h(Btn, { kind: 'ghost', onClick: discardDraft }, '撤销'),
@@ -10747,17 +14559,66 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
-    function ReplyDraftStatus({ sessionId, turn }) {
-      const start = turn?.start?.seq, end = turn?.end?.seq
+    const replyStatusSessions = new Map()
+
+    function queueReplyStatuses(sessionId, entry) {
+      if (entry.timer !== null || entry.controller || entry.denied || entry.checked >= entry.wanted) return
+      // Let the visible turns of one session mount before issuing their shared request.
+      entry.timer = setTimeout(async () => {
+        entry.timer = null
+        const controller = new AbortController()
+        const through = entry.wanted
+        entry.controller = controller
+        const r = await panelGet('/reply-status?sessionId=' + encodeURIComponent(sessionId), { controller })
+        if (replyStatusSessions.get(sessionId) !== entry) return
+        entry.controller = null
+        entry.checked = through
+        if (r?.code === 'AUTH') {
+          entry.denied = true
+          entry.rows = []
+        } else if (!controller.signal.aborted && r?.ok === true && Array.isArray(r.statuses)) {
+          entry.rows = r.statuses
+          const latest = entry.rows.at(-1)?.seq
+          if (Number.isSafeInteger(latest)) entry.checked = Math.max(entry.checked, latest)
+        }
+        for (const notify of entry.listeners) notify()
+        queueReplyStatuses(sessionId, entry)
+      }, 16)
+    }
+
+    function watchReplyStatus(sessionId, start, end, receive) {
+      let entry = replyStatusSessions.get(sessionId)
+      if (!entry) {
+        entry = { checked: -1, wanted: -1, rows: [], listeners: new Set(), controller: null, timer: null, denied: false }
+        replyStatusSessions.set(sessionId, entry)
+      }
+      let last = null
+      const notify = () => {
+        const row = entry.rows.findLast(value => value?.seq >= start && value.seq <= end) || null
+        if (last?.seq === row?.seq && last?.state === row?.state && last?.reason === row?.reason
+          && last?.before === row?.before && last?.after === row?.after && last?.elapsedMs === row?.elapsedMs) return
+        last = row
+        receive(row)
+      }
+      entry.wanted = Math.max(entry.wanted, end)
+      entry.listeners.add(notify)
+      notify()
+      queueReplyStatuses(sessionId, entry)
+      return () => {
+        entry.listeners.delete(notify)
+        if (entry.listeners.size) return
+        replyStatusSessions.delete(sessionId)
+        clearTimeout(entry.timer)
+        entry.controller?.abort()
+      }
+    }
+
+    function ReplyDraftBadge({ sessionId, start, end }) {
       const [result, setResult] = useState(null)
       const identity = JSON.stringify([sessionId, start, end])
       useEffect(() => {
-        let alive = true
         setResult(null)
-        if (!sessionId || start == null || end == null) return
-        get('/reply-status?sessionId=' + encodeURIComponent(sessionId) + '&startSeq=' + start + '&endSeq=' + end)
-          .then(r => { if (alive && r.ok && r.status) setResult({ identity, value: r.status }) })
-        return () => { alive = false }
+        return watchReplyStatus(sessionId, start, end, value => setResult(value ? { identity, value } : null))
       }, [identity])
       if (result?.identity !== identity) return null
       const status = result.value
@@ -10777,6 +14638,19 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           Number.isFinite(status.elapsedMs) ? ' · ' + (status.elapsedMs / 1000).toFixed(1) + ' 秒' : ''))
     }
 
+    function ScopedReplyDraftStatus({ sessionId, turn, start, end, useChat }) {
+      const eligible = useChat(snapshot => snapshot.locations?.getTurn?.(turn)?.some(key =>
+        snapshot.nodes?.get(key)?.data?.source?.kind === 'aurabot') === true)
+      return eligible ? h(ReplyDraftBadge, { sessionId, start, end }) : null
+    }
+
+    function ReplyDraftStatus({ sessionId, turn, useChat }) {
+      const start = turn?.start?.seq, end = turn?.end?.seq
+      if (!sessionId || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start
+        || !Number.isSafeInteger(turn.turn) || typeof useChat !== 'function') return null
+      return h(ScopedReplyDraftStatus, { sessionId, turn: turn.turn, start, end, useChat })
+    }
+
     function apply(ctx) {
       const slots = ctx.get('slots')
       if (slots === undefined) return
@@ -10790,6 +14664,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     exports.inject = inject
     exports.AurabotPage = AurabotPage
     exports.WhaleIcon = WhaleIcon
+    exports.createAuthPollLoop = createAuthPollLoop
     return module.exports
   },
 })

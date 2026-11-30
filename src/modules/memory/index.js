@@ -6,12 +6,18 @@ import { createMemoryStore, memoryLine, looksLikeRuleMemory, parseValidityDate, 
 export { looksLikeRuleMemory } from '../../features/memory.js'
 // 记忆星图：算法全在 memory-graph.js（原样搬自记忆中枢 0.9.2 的 graph.mjs，纯函数）。
 // 这里只用它的建边/布局/亮度和 tier 值域映射，不搬中枢的 assoc.mjs 和 pipeline.mjs。
-import { buildEdges, layoutGraph3d, brightness, regionOf, FADING_THRESHOLD, LAYOUT_VERSION, toStarTier, toHostTier, STAR_TIER_LABEL } from '../../features/memory-graph.js'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { brightness, regionOf, FADING_THRESHOLD, LAYOUT_VERSION, toStarTier, toHostTier, STAR_TIER_LABEL } from '../../features/memory-graph.js'
+import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { Worker } from 'node:worker_threads'
 import { join } from 'node:path'
-import { dataDir } from '../../core/store.js'
+import { dataDir, writeAtomicAsync } from '../../core/store.js'
 import { personaScope, personaNow, personaDataDir, personaDataRoots, readPersona, safeId } from '../../persona/personas.js'
 import { defineTool, str } from '../../tools/tools.js'
+import { isOwnerPrivateChat } from '../../chat/access.js'
+import { formatChatId, normalizeChatId, parseChatId } from '../../gateway/address.js'
+
+const GRAPH_LAYOUT_TIMEOUT_MS = 15_000
 
 /** 把「2026-03-05」或「2026-03-01..2026-03-31」解析成检索用的时间窗；裸的年月算整月。 */
 function parsePeriod(text) {
@@ -32,12 +38,14 @@ export default {
   id: 'memory',
   name: '记忆',
   version: '1.0.0',
+  api: 3,
+  platforms: ['*'],
   description: '长期记忆：记事、想起、每日整理、小档案和相处经验',
   // 面板拆页后记忆有自己的页（beta 原先挂在心情页）
   tab: 'memory',
   files: ['features/memory.js', 'features/memory-rules.js', 'features/memory-store.js', 'features/memory-vector.js'],
   setup(api, { fetchImpl, registerNativePreview } = {}) {
-    const { hub, http } = api.core
+    const { hub, http, identity, routeOwner, resolveOwnerRoute } = api.core
     // 每个人格一个记忆库，目录见 personas.js。同一个目录只开一个实例（老用户还没认领时大家共用根目录那一个）；
     // 库的每个方法都在调用它的人格下跑，里面读流水、取角色名都按这个人格，整理到一半切人格也不会串。
     const stores = new Map() // 目录 → 记忆库
@@ -46,7 +54,7 @@ export default {
     const blocked = (qq) => (noMemory ||= new Set(personaDataRoots(api.config()).flatMap(({ id }) => storeOf(id).noMemoryIds()))).has(qq)
     function storeOf(pid) {
       const directory = personaDataDir(api.config(), pid)
-      if (!stores.has(directory)) stores.set(directory, createMemoryStore({ dsh: api.dsh, getConfig: api.config, hub, log: api.log, fetchImpl, setConfig: api.setConfig, directory, blocked }))
+      if (!stores.has(directory)) stores.set(directory, createMemoryStore({ dsh: api.dsh, getConfig: api.config, hub, log: api.log, fetchImpl, setConfig: api.setConfig, identity, directory, blocked }))
       const key = pid + '|' + directory
       if (!scoped.has(key)) scoped.set(key, new Proxy(stores.get(directory), { get: (t, k) => (typeof t[k] === 'function' ? (...args) => personaScope.run(pid, () => t[k](...args)) : t[k]) }))
       return scoped.get(key)
@@ -112,15 +120,15 @@ export default {
       return [
         defineTool({
           name: 'lookup_person',
-          description: '查你对某个人的整体印象和人物关系。聊到不在眼前的人、别人问你觉得谁怎么样时用；具体的事用 recall_memory。who 写名字、称呼或 QQ 号。',
-          properties: { who: str('名字、称呼或 QQ 号') },
+          description: '查你对某个人的整体印象和人物关系。聊到不在眼前的人、别人问你觉得谁怎么样时用；具体的事用 recall_memory。who 写名字、称呼或账号。',
+          properties: { who: str('名字、称呼或账号') },
           required: ['who'],
           execute: async ({ who }) => memory.lookupPerson(chat, who, senders()),
         }),
-        ...(chat.kind === 'group' || String(chat.userId) === String(api.config().ownerQQ || '') ? [defineTool({
+        ...(chat.kind === 'group' || isOwnerPrivateChat(identity, chat) ? [defineTool({
           name: 'chat_impression',
-          description: chat.kind === 'group' ? '想一想你对这个群的印象：气氛、常聊什么、怎么相处。' : '查你对某个群的印象。group 写群号或群名，不写就列出有印象的群。',
-          properties: chat.kind === 'group' ? {} : { group: str('群号或群名，可选') },
+          description: chat.kind === 'group' ? '想一想你对这个群的印象：气氛、常聊什么、怎么相处。' : '查你对某个群的印象。group 写群名称或群地址，不写就列出有印象的群。',
+          properties: chat.kind === 'group' ? {} : { group: str('群名称或群地址，可选') },
           execute: async ({ group }) => memory.lookupChat(chat, group),
         })] : []),
         defineTool({
@@ -139,7 +147,9 @@ export default {
             // 非主人不能用 about 参数冒充「主人」：标签固定为「群名片(QQ)」，避免只显示 [主人]
             const senderLabel = chat.userId ? `${chat.nickname || '群友'}(${chat.userId})` : (chat.nickname || '')
             const aboutName = owner ? (about || chat.nickname || '') : senderLabel
-            return memory.add({ text: raw, aboutName, about: chat.userId || '', importance: importance ?? 0.5, source: 'tool', chatId: current, acquaintedOnly: true })
+            const plat = chat.platform || parseChatId(current)?.platform || ''
+            const aboutId = chat.sender?.person || (chat.userId && plat && identity?.lookup?.(plat, String(chat.userId))) || chat.userId || ''
+            return memory.add({ text: raw, aboutName, about: aboutId, importance: importance ?? 0.5, source: 'tool', chatId: current, acquaintedOnly: true })
           },
         }),
         defineTool({
@@ -150,20 +160,28 @@ export default {
           execute: async ({ query, period }) => {
             // 群聊 / 非主人私聊里只翻「这个人自己」的记忆，不能把主人的私事翻出来。
             // F2：群聊的 onlyAbout 必须是本轮说话的人（以前 chat.userId 为空 → 完全不按人物过滤，能翻到不在场的人）。
-            const owner = chat.kind === 'private' && String(chat.userId) === String(api.config().ownerQQ || '')
-            const speakers = owner ? []
+            const owner = isOwnerPrivateChat(identity, chat)
+            const plat = chat.platform || parseChatId(current)?.platform || ''
+            const selfPerson = chat.sender?.person || (chat.userId && plat && identity?.lookup?.(plat, String(chat.userId))) || ''
+            const rawSpeakers = owner ? []
               : chat.kind === 'group'
                 // 群聊 = 本轮所有说话人；拿不到本轮记录就退回 hub 能提供的说话人（都拿不到时 fail closed）
                 ? (typeof hub.turnSenders === 'function'
                     ? hub.turnSenders(sessionId)
                     : (typeof hub.speakersOf === 'function' ? hub.speakersOf(sessionId) || [] : []))
-                : (chat.userId ? [String(chat.userId)] : [])
+                : [...new Set([String(chat.userId || ''), String(selfPerson || '')].filter(Boolean))]
+            const speakers = owner ? [] : [...new Set(rawSpeakers.flatMap((s) => {
+              const id = String(s || '').trim()
+              if (!id) return []
+              const looked = plat && typeof identity?.lookup === 'function' ? identity.lookup(plat, id) : ''
+              return looked && looked !== id ? [id, looked] : [id]
+            }))]
             const onlyAbout = owner ? undefined : speakers
-            const about = owner ? chat.userId : (chat.kind === 'group' ? speakers : chat.userId)
+            const about = owner ? (chat.sender?.person || chat.userId) : speakers
             const window = period ? parsePeriod(period) : null
             if (period && !window) return { ok: false, message: 'period 没认出来，写 2026-03-05 或 2026-03-01..2026-03-31' }
             const vectorHits = await memory.vectorHits(query)
-            const hits = await memory.recallAsync(String(query || ''), { about, onlyAbout, requireAbout: !owner, excludeAbout: owner ? '' : api.config().ownerQQ, includeGroup: owner, groupChatId: chat.kind === 'group' ? current : '', limit: 8, where: current + '（翻记忆）', vectorHits, period: window ?? undefined })
+            const hits = await memory.recallAsync(String(query || ''), { about, onlyAbout, requireAbout: !owner, excludeAbout: owner ? '' : (identity?.owner?.() || ''), includeGroup: owner, groupChatId: chat.kind === 'group' ? current : '', limit: 8, where: current + '（翻记忆）', vectorHits, period: window ?? undefined })
             return hits.length ? { ok: true, message: hits.map((h) => memoryLine(h.it)).join('；') } : { ok: true, message: '没想起相关的事' }
           },
         }),
@@ -186,10 +204,23 @@ export default {
     // 面板「联想预览」：走真正的 recall 路径，能看见 A→B→C 到底带出了什么、第几跳、打了几折。
     // /memories 用的是 list()，不经过联想扩散，所以那边看不到跳数。
     api.route('/memory/assoc/preview', async (req) => {
-      const q = String(http.query(req).q || '').trim()
+      const query = http.query(req) || {}
+      const q = String(query.q || '').trim()
       if (!q) return { ok: false, message: '给个查询词' }
-      const owner = String(api.config().ownerQQ || '')
-      const chatId = owner ? `private:${owner}` : ''
+      const owner = identity?.owner?.() || ''
+      const routed = typeof resolveOwnerRoute === 'function' ? resolveOwnerRoute({ purpose: 'proactive' }) : null
+      const defPlat = parseChatId('private:0')?.platform || ''
+      const defAcc = owner && defPlat ? identity?.accountOn?.(owner, defPlat) : ''
+      const firstAcc = owner && typeof identity?.accountsOf === 'function' ? (identity.accountsOf(owner) || [])[0] : null
+      const firstChat = firstAcc?.platform && firstAcc?.account ? formatChatId({ instance: firstAcc.platform, kind: 'private', id: firstAcc.account }) : ''
+      const requestedWhere = String(query.chatId || '').trim()
+      const rawChatId = (requestedWhere ? (normalizeChatId(requestedWhere) || requestedWhere) : '')
+        || (routed && !routed.blocked ? routed.chatId : '')
+        || (typeof api.ownerChat === 'function' ? api.ownerChat() : '')
+        || (typeof routeOwner === 'function' ? routeOwner() : '')
+        || (defAcc ? `private:${defAcc}` : '')
+        || firstChat
+      const chatId = rawChatId ? (normalizeChatId(rawChatId) || rawChatId) : ''
       let vec = []
       try { vec = await memory.vectorHits(q) } catch (error) {}
       // shown: false —— 预览不能算「真想起过」，否则你点几下预览就把记忆加深了、还乱涨 critical 计数
@@ -265,7 +296,44 @@ export default {
         } catch { return null }
       }
       const readGraph = () => { const file = graphFile(); if (!file) return {}; try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return {} } }
-      const writeGraph = (s) => { const file = graphFile(); if (!file) return; try { writeFileSync(file, JSON.stringify(s)) } catch (error) { api.log.warn?.('星图状态保存失败：' + error.message) } }
+      let graphJob = null
+      let cancelLayout = null
+      let closed = false
+      api.onDispose?.(() => {
+        closed = true
+        cancelLayout?.(new Error('记忆模块已卸载'))
+      })
+
+      function graphLayout(items, prev, day) {
+        return new Promise((resolve, reject) => {
+          const running = new Worker(new URL('../../features/memory-graph-worker.js', import.meta.url),
+            { workerData: { items, prev, day }, execArgv: [] })
+          let settled = false
+          const finish = (error, result) => {
+            if (settled) return false
+            settled = true
+            clearTimeout(timer)
+            cancelLayout = null
+            if (error) reject(error)
+            else resolve(result)
+            return true
+          }
+          const cancel = error => {
+            if (finish(error)) void running.terminate().catch(() => {})
+          }
+          // 先于面板请求截止，结束本轮布局并让后续请求重新计算。
+          const timer = setTimeout(() => {
+            const error = new Error('星图布局超时，请稍后重试')
+            error.code = 'GRAPH_LAYOUT_TIMEOUT'
+            cancel(error)
+          }, GRAPH_LAYOUT_TIMEOUT_MS)
+          timer.unref()
+          cancelLayout = cancel
+          running.once('message', result => finish(null, result))
+          running.once('error', finish)
+          running.once('exit', () => finish(new Error('星图布局进程已结束')))
+        })
+      }
 
       /** 组装一颗星：记忆条目 + 中枢算法要的清晰度参数（tier 翻成 short/long/core）。 */
       const starOf = (m, meta) => {
@@ -273,7 +341,7 @@ export default {
         return { ...m, tier: toStarTier(m.tier), S: mt.tau, lastHit: mt.lastHit || m.lastHit }
       }
 
-      const buildGraph = (day = 0) => {
+      async function computeGraph(day, file, isCurrent) {
         const meta = new Map((memory.metaAll() || []).map((x) => [x.id, x]))
         const live = (memory.list('') || []).filter((m) => !m.invalidAt)
         // 「归档星云」= 过时/归档的记忆（中枢原本从 memory.archived() 拿）
@@ -281,11 +349,19 @@ export default {
           ...m, archivedAt: m.invalidAt, tier: toStarTier(m.tier),
         }))
         const items = [...live, ...archived].map((m) => starOf(m, meta))
-        const edges = buildEdges(items)
-        const prev = readGraph()
-        const out = layoutGraph3d(items, { edges, prev: prev.layout || null, now: Date.now(), day })
-        // 布局结果存下来，下次打开星图不用重算（和中枢一样的行为）
-        writeGraph({ ...prev, layout: out, at: Date.now(), version: LAYOUT_VERSION })
+        let prev = {}
+        if (file) {
+          try { prev = JSON.parse(await readFile(file, 'utf8')) || {} } catch {}
+        }
+        if (!isCurrent()) return { ok: false, message: '记忆已变化，请重新读取星图' }
+        const { edges, out } = await graphLayout(items, prev.layout || null, day)
+        if (!isCurrent()) return { ok: false, message: '记忆已变化，请重新读取星图' }
+        if (file) {
+          try {
+            await writeAtomicAsync(file, JSON.stringify({ ...prev, layout: out, at: Date.now(), version: LAYOUT_VERSION }), { isCurrent })
+          } catch (error) { api.log.warn?.('星图状态保存失败：' + error.message) }
+        }
+        if (!isCurrent()) return { ok: false, message: '记忆已变化，请重新读取星图' }
         // stars 是面板直接渲染的数据：条目 + 坐标 + 亮度。layoutGraph3d 只回 positions，
         // 这里把两者合起来，省得面板自己去查表。
         const now2 = Date.now()
@@ -330,6 +406,27 @@ export default {
         }
         // edges 给渲染器画关系线用（kind: person/tag/similar/conflict，和中枢的语义一致）。
         return { ok: true, version: out.version, radius: out.radius, layout, stats: stat, groups: out.groups, clusters: out.clusters, childOf: out.childOf, settle: out.settle, edges, stars }
+      }
+
+      function buildGraph(day = 0) {
+        const persona = personaNow(api.config())
+        const store = storeOf(persona)
+        const revision = store.graphRevision()
+        const file = graphFile()
+        const key = JSON.stringify([persona, revision, file, day])
+        if (graphJob) {
+          if (graphJob.key === key) return graphJob.result
+          return { ok: false, message: '星图正在计算，请稍后刷新' }
+        }
+        const isCurrent = () => !closed && personaNow(api.config()) === persona && store.graphRevision() === revision
+        const result = computeGraph(day, file, isCurrent)
+          .catch(error => {
+            api.log.warn?.('星图布局计算失败：' + error.message)
+            return { ok: false, message: error.code === 'GRAPH_LAYOUT_TIMEOUT' ? error.message : '星图布局暂不可用' }
+          })
+          .finally(() => { graphJob = null })
+        graphJob = { key, result }
+        return result
       }
 
       api.route('/memory/graph', async (req) => {
@@ -446,7 +543,8 @@ export default {
       })
       api.route('/memory/graph/sync', async () => buildGraph())
       api.route('/memory/graph/optimize', async () => {
-        const r = buildGraph()
+        const r = await buildGraph()
+        if (r.ok === false) return r
         const moved = (r?.settle && r.settle.maxMove) || 0
         return { ...r, message: moved > 2 ? `已优化星团位置，最大移动 ${Math.round(moved)}` : '星团位置已经是最优的' }
       })
@@ -492,9 +590,19 @@ export default {
         return memory.setAutoRecall(Boolean(body.on))
       })
     }
-    api.route('/persona/overview', async () => ({ ok: true, list: memory.personaOverview() }))
-    api.route('/persona/graph', async () => ({ ok: true, ...memory.personaGraph() }))
-    api.route('/memory/platforms', async () => ({ ok: true, list: memory.platformStats() }))
+    const changedHistory = () => ({ ok: false, message: '聊天流水已更新，请刷新后重试' })
+    api.route('/persona/overview', async () => {
+      const list = await memory.personaOverviewAsync()
+      return list ? { ok: true, list } : changedHistory()
+    })
+    api.route('/persona/graph', async () => {
+      const graph = await memory.personaGraphAsync()
+      return graph ? { ok: true, ...graph } : changedHistory()
+    })
+    api.route('/memory/platforms', async () => {
+      const list = await memory.platformStatsAsync()
+      return list ? { ok: true, list } : changedHistory()
+    })
     api.route('/memory/related', async (req) => {
       const { id, kind } = http.query(req)
       return { ok: true, list: memory.recommendations({ id, kind }) }
@@ -548,19 +656,16 @@ export default {
       const q = http.query(req)
       const limit = Math.min(200, Math.max(1, Math.trunc(Number(q.limit) || 50)))
       const offset = Math.max(0, Math.trunc(Number(q.offset) || 0))
-      const all = memory.timeline({ kind: q.kind, platform: q.platform, chatId: q.chatId, level: q.level, about: q.about })
-      // 筛选选项基于完整时间轴，不受当前筛选影响，否则选了群之后其他群就消失了
-      const facetBase = (q.kind || q.platform || q.chatId || q.level || q.about) ? memory.timeline({}) : all
-      const list = all.slice(offset, offset + limit)
+      // 同一快照同时计算当前页与筛选项，避免为 facets 再读一遍库。
+      const { items: list, total, facets } = memory.timeline({
+        kind: q.kind, platform: q.platform, chatId: q.chatId, level: q.level, about: q.about, includeFacets: true,
+      }, { offset, limit })
       return {
         ok: true,
         list,
-        total: all.length,
-        hasMore: offset + list.length < all.length,
-        facets: {
-          chats: [...new Set(facetBase.map((g) => g.chatId).filter(Boolean))],
-          platforms: [...new Set(facetBase.flatMap((g) => g.platforms || []))].sort(),
-        },
+        total,
+        hasMore: offset + list.length < total,
+        facets,
       }
     })
     api.route('/memory/gists/delete', async (req) => memory.deleteGist((await http.body(req)).id))
@@ -644,10 +749,14 @@ export default {
       return { ok: true, message: '相处经验已保存' }
     })
     api.route('/memory/backlog', async () => ({ ok: true, ...await memory.backlog() }))
+    api.route('/memory/audit-shared', async () => {
+      const audit = await memory.auditShared()
+      return audit ? { ok: true, ...audit } : changedHistory()
+    })
     api.route('/memory/extract', async (req) => {
       const b = await http.body(req)
       // 立即整理一次：连今天的也提炼（今天的聊天流水不删，写日记还要用）
-      return memory.consolidate({ includeToday: b.includeToday !== false })
+      return memory.consolidate({ includeToday: b.includeToday !== false, retryRejected: true })
     })
     // 语义检索（Embedding RAG）：状态 / 连通性测试 / 清空重建
     api.route('/memory/vector/status', async () => ({ ok: true, ...memory.vectorStatus() }))

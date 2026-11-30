@@ -85,6 +85,8 @@ async function oldQqProcesses() {
 }
 
 export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest'
+const STATUS_SNAPSHOT_TTL_MS = 60_000
+const STATUS_SNAPSHOT_RENEW_AFTER_MS = 25_000 // 30 秒看门狗留出探测完成的时间
 
 function readJsonSafe(file) {
   try {
@@ -257,6 +259,10 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
   let tokenPw = ''
   let lastAttach = { at: 0, ok: false, message: '' }
   let lowIntegrity = false
+  let observedInstall = null
+  let observedRunning = null
+  let statusProbe = 0
+  let runningProbe = null
   // 认不出号、靠事后核对才注入的进程：{ pid, at }；核对发现不是机器人号的进程 pid 记进 rejected，以后不再碰
   let pendingVerify = null
   const rejected = new Set()
@@ -270,6 +276,36 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     return Number.isInteger(n) && n > 0 && n < 65536 ? n : 15099
   }
   const base = () => `http://127.0.0.1:${port()}`
+
+  const invalidateRunning = () => { statusProbe++; observedRunning = null }
+  function detect() {
+    const dir = cfg().dir
+    const result = detectInstall(dir)
+    if (observedInstall?.dir !== dir || observedInstall?.installed !== result.installed) invalidateRunning()
+    observedInstall = { dir, installed: result.installed, at: Date.now() }
+    return result
+  }
+
+  function currentInstall(now, maxAge) {
+    return observedInstall?.dir === cfg().dir && now - observedInstall.at < maxAge ? observedInstall : null
+  }
+
+  // 面板只复用现有观察。目录、端口变更或观察过期时，等待后台检查。
+  function statusSnapshot(maxAge = STATUS_SNAPSHOT_TTL_MS) {
+    const now = Date.now()
+    const inst = currentInstall(now, maxAge)
+    if (!inst) return null
+    if (!inst.installed) return { installed: false, running: false }
+    if (!observedRunning || observedRunning.dir !== inst.dir || observedRunning.port !== port()
+      || now - observedRunning.at >= maxAge) return null
+    return { installed: true, running: observedRunning.running }
+  }
+
+  async function refreshStatusSnapshot() {
+    if (runningProbe || statusSnapshot(STATUS_SNAPSHOT_RENEW_AFTER_MS)) return
+    const inst = currentInstall(Date.now(), STATUS_SNAPSHOT_RENEW_AFTER_MS) || detect()
+    if (inst.installed) await running()
+  }
 
   async function api(path, { method = 'GET', body, auth = true } = {}) {
     const headers = { 'content-type': 'application/json' }
@@ -309,13 +345,39 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     return token
   }
 
-  async function running() {
-    try {
-      const r = await fetch(base() + '/api/status', { signal: AbortSignal.timeout(3000) })
-      return r.status > 0
-    } catch (error) {
-      return false
+  function running() {
+    const dir = cfg().dir
+    const webPort = port()
+    if (runningProbe && runningProbe.id === statusProbe && runningProbe.dir === dir && runningProbe.port === webPort) {
+      return runningProbe.promise
     }
+    const probe = { id: ++statusProbe, dir, port: webPort, promise: null }
+    probe.promise = (async () => {
+      let active = false
+      try {
+        const r = await fetch(`http://127.0.0.1:${webPort}/api/status`, { signal: AbortSignal.timeout(3000) })
+        active = r.status > 0
+        void r.body?.cancel().catch(() => {})
+      } catch (error) {}
+      if (probe.id === statusProbe && dir === cfg().dir && webPort === port()) {
+        const at = Date.now()
+        // 控制台无响应不推翻刚确认存活的 OneBot 网关，但也不续期该观察。
+        const gatewayStillFresh = observedRunning?.reusedGateway === true && observedRunning.dir === dir
+          && observedRunning.port === webPort && at - observedRunning.at < STATUS_SNAPSHOT_TTL_MS
+        if (active || !gatewayStillFresh) observedRunning = { dir, port: webPort, running: active, at }
+      }
+      return active
+    })().finally(() => {
+      if (runningProbe === probe) runningProbe = null
+    })
+    runningProbe = probe
+    return probe.promise
+  }
+
+  function recordReusedGateway(dir, webPort) {
+    if (dir !== cfg().dir || webPort !== port()) return
+    invalidateRunning()
+    observedRunning = { dir, port: webPort, running: true, at: Date.now(), reusedGateway: true }
   }
 
   async function start({ probe = {} } = {}) {
@@ -325,7 +387,9 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     const probeWaitPortFree = probe.waitPortFree || waitPortFree
     const probeGatewayHealthy = probe.gatewayHealthy || gatewayHealthy
     const spawnChild = probe.spawn || spawn
-    const inst = detectInstall(cfg().dir)
+    const dir = cfg().dir
+    const webPort = port()
+    const inst = detect()
     if (!inst.installed) return { ok: false, message: inst.reason }
     if (await probeRunning()) return { ok: true, message: 'SnowLuma 已经在运行' }
     // 上一轮 DSH 退出时 SnowLuma 可能还没退干净：先看网关/端口，别在端口没释放时硬启
@@ -333,6 +397,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     // ⚠ botQQ 在配置顶层（snowluma 段里没有），这里要和 endpoint() 用同一个来源
     const ep = readOneBotEndpoint(cfg().dir, getConfig().botQQ)
     if (await probeGatewayHealthy(ep)) {
+      recordReusedGateway(dir, webPort)
       log.info('检测到还活着的 SnowLuma 网关，直接复用（不再启动第二个实例）')
       return { ok: true, message: 'SnowLuma 已经在跑（直接复用）' }
     }
@@ -343,6 +408,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
       log.info(`OneBot 端口 ${hp.port} 还被占用（上一个 SnowLuma 还没退干净），等它释放…`)
       const freed = await probeWaitPortFree(hp, { timeoutMs: 20000 })
       if (await probeGatewayHealthy(ep)) {
+        recordReusedGateway(dir, webPort)
         log.info('端口释放后网关已经有响应，直接复用')
         return { ok: true, message: 'SnowLuma 已经在跑（直接复用）' }
       }
@@ -377,6 +443,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     }
     // 控制台端口：用 env 覆盖，SnowLuma 会按它起 WebUI（不改它的 runtime.json）
     env.SNOWLUMA_WEBUI_PORT = String(port())
+    invalidateRunning()
     try {
       child = spawnChild(exe, ['./index.mjs'], { cwd: inst.dir, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: false })
     } catch (error) {
@@ -400,12 +467,13 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     // 起不来是以 error 事件抛的，没人听就是未捕获异常，会把 DSH 整个带走（#135 同类）
     me.on('error', (error) => {
       log.warn('SnowLuma 启动失败：', error.message)
-      if (child === me) { child = null; childPid = 0 }
+      if (child === me) { child = null; childPid = 0; invalidateRunning() }
     })
     me.on('exit', (code) => {
       log.warn(`SnowLuma 退出了（code ${code}）`)
       // 重置密码时旧进程晚一步退出：别把刚启动的新进程也当成退出了
       if (child !== me) return
+      invalidateRunning()
       child = null
       childPid = 0
     })
@@ -420,6 +488,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
 
   function stop() {
     if (!child) return { ok: false, message: '不是插件启动的 SnowLuma（或已经停了），请在它自己的窗口里关' }
+    invalidateRunning()
     try {
       child.kill()
     } catch (error) {}
@@ -454,6 +523,22 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
       row.versionLabel = info.label
     }
     return rows
+  }
+
+  /** 读取 SnowLuma 自己的 OneBot 配置（含原生 statusCommand）。 */
+  async function readOneBotConfig(uin = getConfig().botQQ) {
+    const id = String(uin || '').trim()
+    if (!/^\d+$/.test(id)) throw new Error('机器人 QQ 号无效，读不到 SnowLuma 配置')
+    const j = await api(`/api/config/${encodeURIComponent(id)}`)
+    return j.config && typeof j.config === 'object' ? j.config : null
+  }
+
+  /** 写回 SnowLuma 配置；SnowLuma 会热重载当前会话。 */
+  async function writeOneBotConfig(config, uin = getConfig().botQQ) {
+    const id = String(uin || '').trim()
+    if (!/^\d+$/.test(id)) throw new Error('机器人 QQ 号无效，改不了 SnowLuma 配置')
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('SnowLuma 配置无效')
+    return api(`/api/config/${encodeURIComponent(id)}`, { method: 'POST', body: config })
   }
 
   const QQ_NT_HINT = '如果 QQ 是老版本（非 NT），SnowLuma 注入不了，请升级到 QQ NT 版（9.9 及以上）'
@@ -617,14 +702,18 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
   }
 
   return {
-    detect: () => detectInstall(cfg().dir),
+    detect,
     /** 版本兼容性：面板据此提示升级（见 ./compat.js） */
     compat: () => snowlumaCompat(detectInstall(cfg().dir).version),
     endpoint: () => readOneBotEndpoint(cfg().dir, getConfig().botQQ),
     running,
+    statusSnapshot,
+    refreshStatusSnapshot,
     start,
     stop,
     processes,
+    readOneBotConfig,
+    writeOneBotConfig,
     /** 系统里 SnowLuma 接不了的老版 QQ（只用于提示） */
     oldQqProcesses,
     attachBot,
@@ -650,6 +739,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     webuiUrl: () => base() + '/',
     dispose() {
       // DSH 退出时连带停掉自己启动的 SnowLuma
+      invalidateRunning()
       try { child?.kill() } catch (error) {}
     },
   }

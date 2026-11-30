@@ -161,14 +161,14 @@ test('显式关过（ext.purpose.enabled=false）不被播种覆盖', async () =
   } finally { h.cleanup() }
 })
 
-test('speakUp.enabled=false 的用户（新装语义）：不播种标记，引擎按默认开语义运行', async () => {
+test('旧主动搭话明确关闭的用户继续关闭，目的引擎可显式重新开启', async () => {
   const h = makeMods({ speakUp: { enabled: false } })
   try {
     await h.mods.boot()
     const ext = h.cfg().ext?.purpose || {}
     assert.equal(ext.seededFromSpeakup, undefined, '没有 speakUp 在用就不打迁移标记')
-    // Q1：默认开是键语义（缺省=开），不依赖 speakUp 状态
-    assert.equal(purposeConfig(h.cfg()).enabled, true)
+    assert.equal(purposeConfig(h.cfg()).enabled, false)
+    assert.equal(purposeConfig({ ...h.cfg(), ext: { purpose: { enabled: true } } }).enabled, true)
   } finally { h.cleanup() }
 })
 

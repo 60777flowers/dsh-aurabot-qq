@@ -4,10 +4,11 @@ import { normalizeMemberFilter } from '../chat/member-filter.js'
 
 import { randomUUID } from 'node:crypto'
 import { normalizeChatEfforts } from '../chat/effort-command.js'
-import { dataDir, readJson, writeJson } from './store.js'
+import { dataDir, readJson, writeJson, writeJsonAtomicFsync } from './store.js'
 import { DEFAULT_GROUP_POLICY } from '../chat/group-policy.js'
-import { LEVELS, PROFILE_PERM_KEYS, PROFILE_PERM_LEVELS, profilePermDefault } from '../chat/access.js'
+import { LEVELS, PROFILE_PERM_KEYS, PROFILE_PERM_LEVELS, profilePermDefault, resolveFriendTarget } from '../chat/access.js'
 import { normalizeChatModels } from '../chat/chat-model.js'
+import { normalizeChatId, parseChatId } from '../gateway/address.js'
 import { DELEGATED_COMMANDS, isDelegatedCommandKey } from '../chat/delegated-commands.js'
 import { DIARY_AUDIENCES } from '../features/qzone-audience.js'
 import { DEFAULT_TIER_DAYS } from '../features/memory-rules.js'
@@ -18,14 +19,30 @@ const VISION_EFFORTS = ['low', 'high', 'max']
 
 export const DEFAULTS = {
   enabled: false, // 总开关：关着一句都不发
+  legacyQqEnabled: true, // 默认 QQ 仍由旧版直连托管，由 QQ 迁移流程切换。
   dryRun: true, // 试运行：只记日志不真发
   debug: false, // 调试：不真发 + 不写记忆/流水，只在日志里看（和试运行互斥）
   setupDone: false, // 首次使用向导走完了没有
   communityMigrated: {}, // 搬到社区库的模块处理过没有（id → installed / skipped / kept），只处理一次
   botQQ: '', // 机器人 QQ 号（向导里填）
   ownerQQ: '', // 主人 QQ 号（向导里填）
+  ownerPersonId: '', // 只读系统字段：身份库认领的主人 PersonId（由宿主同步，面板不可改）
   ownerName: '主人',
   ownerLevel: 'full', // full | social | chat
+  multiPlatformPrivateSession: false,
+  sharedSteerEnabled: true,
+  sharedSteerMaxPerTurn: 0,
+  sharedReplyOnSteer: false,
+  sharedReplyOnSteerMode: 'all',
+  ownerPrimary: {
+    mode: 'fixed', // 'fixed'（固定主账号）| 'recent'（跟随最近私聊平台）
+    platform: '',
+    instance: '',
+    account: '',
+    fallback: false, // A 类普通主动消息在主账号不可达时是否允许跨平台回退
+    noticeFallback: true, // B 类系统重要通知在主账号不可达时是否允许跨平台回退
+    fallbackOrder: [], // 账号接收优先级列表（从高到低）：[{ platform, instance, account }, ...]
+  },
   approvalNotify: true, // DSH 要授权时把请求发到主人私聊
   // 什么情况往主人 QQ 上报：enabled 是总开关，approval = 工具要授权，question = 她要向人提问选选项。
   // workspaces 按工作区单独覆盖：{ "<工作区路径>": { approval?: bool, question?: bool } }，没写的项跟随总开关。
@@ -60,6 +77,12 @@ export const DEFAULTS = {
   // 用什么接 QQ：snowluma = 插件帮你管 SnowLuma（Windows）；onebot = 接你已有的 OneBot v11 机器人（NapCat、LLOneBot、Lagrange、Docker 里的 SnowLuma……），
   // 这时只按下面 snowluma.httpUrl / wsUrl / token 去连，不启动、不注入任何东西
   gateway: 'snowluma',
+  // 多平台（P0 起预留）：键是实例名（qq、qq#2、feishu……），值见 contracts.d.ts §9 InstanceConfig。
+  // 现在还没有网关消费它——旧字段 gateway + snowluma.* 照常可读、行为不变；
+  // normalize 时会把旧字段换算成 platforms.qq 一份（见下方 normalizePlatforms），G1 接手后以新字段为准。
+  platforms: {},
+  // 面板 UI 状态（不进平台适配器配置，避免折叠卡片触发网关重配）
+  ui: { platformsCollapsed: {} },
   workspaceDir: '', // QQ 会话放在哪个文件夹（DSH 里的「Aurabot · QQ」工作区）；留空 = 默认（用户目录下 Aurabot\\qq-chats）
   // 发文件（#52）：默认开但限制很多——她只能把 QQ 工作区（workspaceDir）和 dirs 里列的目录中的文件当文件发出去；
   // 单个文件有大小上限；主人私聊里能触发，群里只在主人开口那一轮能触发（可以发给白名单里的人和群）。日志里会记下发了什么。
@@ -72,7 +95,8 @@ export const DEFAULTS = {
   //   X-Forwarded-For 的最后一跳作为真实来源。留空 = 从不相信任何转发头（最安全）。
   // publicHostname：面板经反代对外时的域名（如 panel.example.com），可填多个、逗号分隔；CSRF 同源校验把
   //   这个域名的 Origin 也算同源。留空 = 只有回环 Origin 算同源。
-  security: { dangerConfirm: true, ssrfMode: 'strict', panelRemoteAccess: false, trustedProxy: '', publicHostname: '' },
+  // cleanDshCookiesOnExit：退出 DSH 后清理 localhost 上的 dsh-auth-* 累积 Cookie；默认关。
+  security: { dangerConfirm: true, ssrfMode: 'strict', panelRemoteAccess: false, trustedProxy: '', publicHostname: '', cleanDshCookiesOnExit: false },
   // 浏览器（全局）：useDshSidebar = 需要浏览器的模块（逛网页 / 刷抖音 / 小红书 / 小黑盒验证）
   // 连 DSH 侧边浏览器的共享实例（ego，画面在 DSH 右侧实时可见），不为每个模块各开一个独立窗口。
   browser: { useDshSidebar: false },
@@ -218,6 +242,7 @@ export const DEFAULTS = {
   },
   diary: {
     enabled: true,
+    qzoneWebCompat: false, // 日记与空间互动共用；只在明确开启后走 Web CGI
     timesPerDay: 2,
     windowStart: '10:00',
     windowEnd: '23:30',
@@ -233,6 +258,15 @@ export const DEFAULTS = {
   },
   // 本地接口：数据目录 local/ 里的脚本接管这几项（文件要在、开关要开）
   local: { tts: false, image: false, song: false, asr: false, video: false, videoTimeoutMin: 20 },
+  // 外置工具：只存可执行文件路径；留空则自动查找。
+  tools: {
+    ffmpeg: { path: '' },
+    ffprobe: { path: '' },
+    python: { path: '' },
+    uv: { path: '' },
+    git: { path: '' },
+    cloudflared: { path: '' },
+  },
   bili: {
     enabled: false,
     sessdata: '', // B 站 Cookie 里的 SESSDATA（登录凭证）
@@ -261,7 +295,7 @@ export const DEFAULTS = {
     like: false, // 顺手点赞
     vision: false, // 可选：ffmpeg 抽帧交给视觉模型
     visionFrames: 6,
-    ffmpegPath: '', // 留空从 PATH 查找
+    ffmpegPath: '', // 旧配置兼容字段；加载时会迁移到 tools.ffmpeg.path
     shotChance: 0.35, // 刷完发截图给主人；0 = 不自动发
     shotLibrary: 300,
     // 想发到群里的时候不直接发：先攒成待批，私聊问主人「发几号」。默认关，开了才考虑。
@@ -487,7 +521,7 @@ function deepMerge(base, over) {
   return out
 }
 
-const BIG = 1e6 // 没有天然上限的数值：只防手滑填出离谱值，不当真限制
+export const BIG = 1e6 // 没有天然上限的数值：只防手滑填出离谱值，不当真限制
 const num = (v, d, lo, hi) => {
   const n = Number(v)
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d
@@ -495,6 +529,46 @@ const num = (v, d, lo, hi) => {
 const bool = (v, d) => (typeof v === 'boolean' ? v : d)
 const qq = (v) => String(v ?? '').replace(/\D/g, '')
 const qqList = (v) => [...new Set((Array.isArray(v) ? v : String(v || '').split(/[\s,，;；]+/)).map(qq).filter(Boolean))]
+// 白名单不再只认 QQ 号：保留旧数字号，同时允许规范 ChatId（feishu:group:oc_x）和 PersonId。
+const allowList = (v) => {
+  const raw = Array.isArray(v) ? v : String(v || '').split(/[\s,，;；]+/)
+  const out = []
+  for (const item of raw) {
+    const s = String(item ?? '').trim()
+    if (!s) continue
+    if (/^\d+$/.test(s) || /^p-[0-9a-z]+$/.test(s)) { out.push(s); continue }
+    try { const id = normalizeChatId(s); if (id) out.push(id) } catch {}
+  }
+  return [...new Set(out)]
+}
+// B站群分享目标：兼容旧数字 QQ 群号与规范平台群地址（feishu:group:oc_x / qq:group:123）。
+const groupShareTarget = (v) => {
+  const s = String(v ?? '').trim()
+  if (!s) return ''
+  if (/^\d+$/.test(s)) return s
+  try {
+    const parsed = parseChatId(s)
+    if (parsed?.kind === 'group' && parsed.id) return normalizeChatId(s) || ''
+  } catch {}
+  return ''
+}
+const privateGrantList = (v) => {
+  const raw = Array.isArray(v) ? v : []
+  const out = []
+  for (const item of raw) {
+    const s = String(item ?? '').trim()
+    if (!s) continue
+    if (/^\d{5,}$/.test(s) || /^p-[0-9a-z]+$/.test(s)) { out.push(s); continue }
+    try {
+      const parsed = parseChatId(s)
+      if (parsed?.kind === 'private') {
+        const canon = normalizeChatId(s)
+        if (canon) out.push(canon)
+      }
+    } catch {}
+  }
+  return [...new Set(out)]
+}
 const hhmm = (v, d) => (/^\d{1,2}:\d{2}$/.test(String(v)) ? String(v) : d)
 // 严格校验 'YYYY-MM-DD'（面板手填/配置文件手改都可能乱），非法日期当没填。
 const dateKey = (v) => {
@@ -541,15 +615,79 @@ function normalizeNotice(v, legacyNotify) {
   return out
 }
 
-export function normalize(raw) {
-  const c = deepMerge(DEFAULTS, raw)
+// 旧字段 → platforms.qq 的读入换算（P0）：gateway + snowluma.{httpUrl,wsUrl,httpToken,wsToken,dir,…}
+//   → platforms.qq.{enabled, backend, wsUrl, httpUrl, httpToken, wsToken, dir,…}。
+// 只做读入派生：旧字段原样保留、现有代码仍读旧字段，行为不变；G1 起以新字段为准。
+// 用户已手写 platforms.qq 时以用户的为准，不覆盖。
+function normalizePlatforms(raw, gateway) {
+  const out = {}
+  const written = isObj(raw?.platforms) ? raw.platforms : {}
+  // 用户手写的实例原样保留（enabled、caps、behavior、平台设置都不动）
+  for (const [k, v] of Object.entries(written)) if (isObj(v)) out[k] = { ...v }
+  if (!out.qq) {
+    const s = isObj(raw?.snowluma) ? raw.snowluma : {}
+    const qq = { enabled: bool(raw?.enabled, false), backend: gateway === 'onebot' ? 'onebot' : 'snowluma' }
+    for (const key of ['httpUrl', 'wsUrl', 'httpToken', 'wsToken', 'dir', 'webuiPort', 'webuiPassword']) {
+      if (s[key] !== undefined) qq[key] = s[key]
+    }
+    out.qq = qq
+  }
+  // 与适配器使用相同的优先级，保留面板显式清空目录的结果。
+  const snowlumaDir = out.qq.snowlumaDir ?? out.qq.dir
+  if (snowlumaDir != null) {
+    const dir = String(snowlumaDir).trim()
+    out.qq.snowlumaDir = dir
+    out.qq.dir = dir
+  }
+  return out
+}
+
+export function normalizeFallbackOrderList(rawList) {
+  if (!Array.isArray(rawList)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of rawList) {
+    if (!isObj(item)) continue
+    const platform = String(item.platform ?? '').trim()
+    const account = String(item.account ?? '').trim()
+    const instance = String(item.instance ?? '').trim() || platform
+    if (!platform || !account) continue
+    const key = `${platform}\0${instance}\0${account}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ platform, instance, account })
+    if (out.length >= 50) break
+  }
+  return out
+}
+
+function normalizeOwnerPrimary(raw) {
+  const src = isObj(raw) ? raw : {}
+  const mode = src.mode === 'recent' ? 'recent' : 'fixed'
+  const platform = mode === 'recent' ? '' : String(src.platform ?? '').trim()
+  const instance = mode === 'recent' ? '' : String(src.instance ?? '').trim()
+  const account = mode === 'recent' ? '' : String(src.account ?? '').trim()
+  return {
+    mode,
+    platform,
+    instance,
+    account,
+    fallback: src.fallback === true,
+    noticeFallback: src.noticeFallback !== false,
+    fallbackOrder: normalizeFallbackOrderList(src.fallbackOrder),
+  }
+}
+
+export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   c.enabled = bool(c.enabled, false)
+  c.legacyQqEnabled = bool(c.legacyQqEnabled, true)
   c.dryRun = bool(c.dryRun, true)
   c.debug = bool(c.debug, false)
   if (c.debug) c.dryRun = true
   c.conversationContext = { enabled: bool(c.conversationContext?.enabled, false) }
   c.botQQ = qq(c.botQQ)
   c.ownerQQ = qq(c.ownerQQ)
+  c.ownerPersonId = typeof c.ownerPersonId === 'string' || typeof c.ownerPersonId === 'number' ? String(c.ownerPersonId).trim() : ''
   c.approvalNotify = bool(c.approvalNotify, true)
   // 老配置只有 approvalNotify：没写过 notice 时用它当审批上报的默认值，免得更一次版本被重新打开
   c.notice = normalizeNotice(isObj(raw?.notice) ? raw.notice : null, raw?.approvalNotify)
@@ -603,6 +741,12 @@ export function normalize(raw) {
   delete qb.accessToken
   delete qb.targetType
   delete qb.targetId
+  c.platforms = normalizePlatforms(raw, c.gateway)
+  // 面板折叠只是 UI 状态：只保留 true 的实例，默认展开；不参与平台/网关比较。
+  if (!isObj(c.ui)) c.ui = {}
+  if (!isObj(c.ui.platformsCollapsed)) c.ui.platformsCollapsed = {}
+  c.ui.platformsCollapsed = Object.fromEntries(Object.entries(c.ui.platformsCollapsed)
+    .filter(([k, v]) => typeof k === 'string' && k.length <= 80 && v === true))
   // 只认绝对路径（Windows 的 D:\\… 或 Linux 的 /…），别的当没填
   c.workspaceDir = String(c.workspaceDir || '').trim()
   if (c.workspaceDir && !/^([a-zA-Z]:[\\/]|\/)/.test(c.workspaceDir)) c.workspaceDir = ''
@@ -617,23 +761,24 @@ export function normalize(raw) {
   c.model.visionReasoningEffort = VISION_EFFORTS.includes(c.model.visionReasoningEffort) ? c.model.visionReasoningEffort : 'low'
   c.setupDone = bool(c.setupDone, false)
   c.ownerLevel = LEVELS.includes(c.ownerLevel) ? c.ownerLevel : 'full'
+  c.multiPlatformPrivateSession = c.multiPlatformPrivateSession === true
+  c.sharedSteerEnabled = bool(c.sharedSteerEnabled, true)
+  const steerMax = ['number', 'string'].includes(typeof c.sharedSteerMaxPerTurn) ? Number(c.sharedSteerMaxPerTurn) : NaN
+  c.sharedSteerMaxPerTurn = Number.isFinite(steerMax) && steerMax >= 0 && steerMax <= 100 ? Math.floor(steerMax) : 0
+  c.sharedReplyOnSteer = bool(c.sharedReplyOnSteer, false)
+  c.sharedReplyOnSteerMode = c.sharedReplyOnSteerMode === 'first' ? 'first' : 'all'
+  c.ownerPrimary = normalizeOwnerPrimary(c.ownerPrimary)
   c.longTasks = bool(c.longTasks, true)
   c.subagentBackground = bool(c.subagentBackground, false)
   c.chatModels = normalizeChatModels(c.chatModels)
   c.chatEfforts = normalizeChatEfforts(c.chatEfforts)
   c.profilePerms = Object.fromEntries(PROFILE_PERM_KEYS.map((k) => [k, PROFILE_PERM_LEVELS.includes(c.profilePerms?.[k]) ? c.profilePerms[k] : profilePermDefault(k)]))
-  c.capabilityAllow = Object.fromEntries(['image', 'song', 'video'].map((key) => {
-    const ids = Array.isArray(c.capabilityAllow?.[key]) ? c.capabilityAllow[key] : []
-    return [key, [...new Set(ids.map(String).map((id) => id.trim()).filter((id) => /^\d{5,}$/.test(id)))]]
-  }))
+  c.capabilityAllow = Object.fromEntries(['image', 'song', 'video'].map((key) => [key, privateGrantList(c.capabilityAllow?.[key])]))
   const commandKeys = [...new Set([...DELEGATED_COMMANDS, ...Object.keys(c.commandAllow || {}).filter(isDelegatedCommandKey)])]
-  c.commandAllow = Object.fromEntries(commandKeys.map((key) => {
-    const ids = Array.isArray(c.commandAllow?.[key]) ? c.commandAllow[key] : []
-    return [key, [...new Set(ids.map(String).map((id) => id.trim()).filter((id) => /^\d{5,}$/.test(id)))]]
-  }))
+  c.commandAllow = Object.fromEntries(commandKeys.map((key) => [key, privateGrantList(c.commandAllow?.[key])]))
   // 旧版 douyinDm 是「回别人私信」的权限，含义已不同（现在是主动发私信），老配置一律回到默认「仅主人」
   if (isObj(raw?.profilePerms) && 'douyinDm' in raw.profilePerms) c.profilePerms.douyinDm = profilePermDefault('douyinDm')
-  c.allow = { private: qqList(c.allow.private), groups: qqList(c.allow.groups) }
+  c.allow = { private: allowList(c.allow.private), groups: allowList(c.allow.groups) }
   // 发文件：开关、大小上限、额外允许的目录（只认绝对路径；空行忽略）
   if (!isObj(c.files)) c.files = {}
   if (!isObj(c.security)) c.security = {}
@@ -643,6 +788,7 @@ export function normalize(raw) {
   c.security.panelRemoteAccess = bool(c.security.panelRemoteAccess, false)
   c.security.trustedProxy = String(c.security.trustedProxy || '').trim()
   c.security.publicHostname = String(c.security.publicHostname || '').trim().toLowerCase()
+  c.security.cleanDshCookiesOnExit = bool(c.security.cleanDshCookiesOnExit, false)
   // 浏览器后端开关（老配置没有 browser 段也要补出默认值）
   if (!isObj(c.browser)) c.browser = {}
   c.browser.useDshSidebar = bool(c.browser.useDshSidebar, false)
@@ -697,10 +843,10 @@ export function normalize(raw) {
   if (!isObj(g.ownerBrief)) g.ownerBrief = { enabled: true, lines: 24, groups: [] }
   g.ownerBrief.enabled = bool(g.ownerBrief.enabled, true)
   g.ownerBrief.lines = num(g.ownerBrief.lines, 24, 1, 30)
-  g.ownerBrief.groups = qqList(g.ownerBrief.groups)
+  g.ownerBrief.groups = allowList(g.ownerBrief.groups)
   // 群聊里的本机工具：默认关；只有明确写了 owner 才开（all 已移除，写 all 也按 off 处理）
   g.ownerTools = g.ownerTools === 'owner' ? 'owner' : 'off'
-  g.ownerToolsGroups = qqList(g.ownerToolsGroups)
+  g.ownerToolsGroups = allowList(g.ownerToolsGroups)
   c.memory.adaptStyle = c.memory.adaptStyle !== false
   c.voice.autoChance = num(c.voice.autoChance, 0.15, 0, 1)
   c.voice.autoMaxChars = num(c.voice.autoMaxChars, 80, 1, BIG)
@@ -785,6 +931,7 @@ export function normalize(raw) {
   const lookProvider = typeof lookModel.provider === 'string' ? lookModel.provider.trim() : ''
   const lookName = typeof lookModel.model === 'string' ? lookModel.model.trim() : ''
   c.personaLook = { visionModel: lookProvider && lookName ? { provider: lookProvider, model: lookName } : { provider: '', model: '' } }
+  c.diary.qzoneWebCompat = c.diary.qzoneWebCompat === true
   c.diary.timesPerDay = num(c.diary.timesPerDay, 2, 0, 48)
   c.diary.windowStart = hhmm(c.diary.windowStart, '10:00')
   c.diary.windowEnd = hhmm(c.diary.windowEnd, '23:30')
@@ -813,7 +960,12 @@ export function normalize(raw) {
   c.speakUp.reminderEnabled = bool(c.speakUp.reminderEnabled, false)
   c.speakUp.reminderLimit = Math.min(10, Math.max(1, Math.round(num(c.speakUp.reminderLimit, 5, 1, 10))))
   c.speakUp.reminderRetry = bool(c.speakUp.reminderRetry, true)
-  c.speakUp.allow = [...new Set((Array.isArray(c.speakUp.allow) ? c.speakUp.allow : []).map((q) => String(q).trim()).filter((q) => /^\d{5,}$/.test(q)))]
+  c.speakUp.allow = [...new Set((Array.isArray(c.speakUp.allow) ? c.speakUp.allow : [])
+    .map((q) => {
+      const t = resolveFriendTarget(q)
+      return t ? (t.legacy ? t.raw : t.canon) : ''
+    })
+    .filter(Boolean))]
   const q = c.qzoneSocial
   q.enabled = bool(q.enabled, true)
   q.replyOwn = bool(q.replyOwn, true)
@@ -831,17 +983,25 @@ export function normalize(raw) {
   c.mood.emotions = normalizeEmotions(c.mood.emotions)
   for (const k of ['tts', 'image', 'song', 'asr', 'video']) c.local[k] = bool(c.local[k], false)
   c.local.videoTimeoutMin = num(c.local.videoTimeoutMin, 20, 1, BIG)
+  if (!isObj(c.tools)) c.tools = {}
+  for (const id of ['ffmpeg', 'ffprobe', 'python', 'uv', 'git', 'cloudflared']) {
+    if (!isObj(c.tools[id])) c.tools[id] = {}
+    c.tools[id].path = String(c.tools[id].path || '').trim()
+  }
   const b = c.bili
   Object.assign(b, splitBiliCookie(b))
   for (const k of ['enabled', 'autoBrowse', 'offpeak', 'comment', 'reply', 'shareToOwner', 'like', 'vision', 'danmakuEnabled', 'autoDanmaku']) b[k] = bool(b[k], DEFAULTS.bili[k])
   b.visionFrames = Math.round(num(b.visionFrames, 6, 1, 100))
-  b.ffmpegPath = String(b.ffmpegPath || '').trim()
+  // 旧 B 站独立 ffmpeg 路径迁移到外置工具；以后只保留 tools.ffmpeg.path。
+  const legacyFfmpeg = String(b.ffmpegPath || '').trim()
+  if (legacyFfmpeg && !c.tools.ffmpeg.path) c.tools.ffmpeg.path = legacyFfmpeg
+  b.ffmpegPath = ''
   b.shotChance = num(b.shotChance, 0.35, 0, 1)
   b.shotLibrary = Math.round(num(b.shotLibrary, 300, 1, BIG))
   if (!isObj(b.groupShare)) b.groupShare = {}
   b.groupShare.enabled = bool(b.groupShare.enabled, false)
-  b.groupShare.groupId = qq(b.groupShare.groupId)
-  b.groupShare.groups = [...new Set((Array.isArray(b.groupShare.groups) ? b.groupShare.groups : []).map(qq).filter(Boolean))].slice(0, 20)
+  b.groupShare.groupId = groupShareTarget(b.groupShare.groupId)
+  b.groupShare.groups = [...new Set((Array.isArray(b.groupShare.groups) ? b.groupShare.groups : []).map(groupShareTarget).filter(Boolean))].slice(0, 20)
   b.groupShare.dailyLimit = Math.round(num(b.groupShare.dailyLimit, 3, 0, BIG))
   b.groupShare.pendingTtlHours = Math.round(num(b.groupShare.pendingTtlHours, 24, 1, 24 * 30))
   b.groupShare.queueLimit = Math.round(num(b.groupShare.queueLimit, 1, 1, 20))
@@ -1213,6 +1373,14 @@ export function normalize(raw) {
 
 // 面板里不回传原文的字段：路径（几层都行）
 const SECRETS = [['voice', 'fishApiKey'], ['snowluma', 'webuiPassword'], ['snowluma', 'httpToken'], ['snowluma', 'wsToken'], ['imageGen', 'apiKey'], ['imageGen', 'minimax', 'apiKey'], ['voice', 'asrApi', 'apiKey'], ['memory', 'vector', 'apiKey'], ['memory', 'rerank', 'apiKey'], ['song', 'neteaseCookie'], ['bili', 'cookie'], ['bili', 'sessdata'], ['bili', 'biliJct'], ['heybox', 'cookie'], ['bridge', 'token'], ['video', 'minimax', 'apiKey'], ['video', 'custom', 'headers'], ['voice', 'volcano', 'apiKey'], ['voice', 'breeze', 'key'], ['voice', 'breeze', 'password'], ['voice', 'minimax', 'apiKey'], ['backup', 'remote', 'token'], ['backup', 'remote', 'webdav', 'password'], ['qqDisconnectNotice', 'channels', 'telegram', 'botToken'], ['qqDisconnectNotice', 'channels', 'webhook', 'token'], ['qqDisconnectNotice', 'channels', 'qqbot', 'clientSecret']]
+export const PLATFORM_SECRET_KEYS = Object.freeze([
+  'botToken', 'appSecret', 'clientSecret', 'encryptKey', 'verificationToken', 'botSecret',
+  'secret', 'token', 'httpToken', 'wsToken',
+  'appToken', 'signingSecret', 'encodingAesKey', 'corpSecret', 'aesKey',
+  'apiKey', 'accessToken', 'refreshToken', 'password', 'privateKey', 'webhookSecret',
+])
+// SnowLuma 平台实例的控制台密码需要走面板脱敏和保留旧值的逻辑。
+const PANEL_PLATFORM_SECRET_KEYS = [...PLATFORM_SECRET_KEYS, 'webuiPassword', 'snowlumaPassword']
 // 扩展模块设置里的密码类字段（模块加载时登记）：['ext', 模块id, 字段]
 const extraSecrets = new Map()
 export function registerSecretField(path) { extraSecrets.set(path.join('\u0000'), path) }
@@ -1293,6 +1461,20 @@ const FILE = () => dataDir('config.json')
 /** 在某次更新里新增、会替她公开发东西的功能。以后再加这类功能，把配置键名加到这里。 */
 export const OPT_IN_ON_UPDATE = ['qzoneSocial', 'bili', 'douyin']
 
+/** 读取未经 normalize() 的原始配置文件对象，供迁移快照保留键存在性。 */
+export function readRawConfig() {
+  const raw = readJson(FILE(), {})
+  return isObj(raw) ? raw : {}
+}
+
+/** 原子 + fsync 写入原始配置对象（不经 normalize 重写多余字段），供迁移提交与精确回滚。 */
+export function writeRawConfigAtomic(rawObj) {
+  if (!isObj(rawObj)) throw new Error('原始配置必须是对象')
+  writeJsonAtomicFsync(FILE(), rawObj)
+  configRevisionCounter++
+  return loadConfig()
+}
+
 export function loadConfig() {
   const raw = readJson(FILE(), {})
   // 老配置（向导上线前就填好了两个号）直接算向导已完成
@@ -1302,10 +1484,10 @@ export function loadConfig() {
   return normalize(raw)
 }
 
-export function ownerAuthorizationRevision(cfg) {
-  const binding = cfg.ownerAuthorization
-  return cfg.ownerQQ && binding?.owner === cfg.ownerQQ && typeof binding.revision === 'string'
-    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(binding.revision) ? binding.revision : ''
+const AUTH_UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u
+
+export function authOwnerKey(cfg) {
+  return String(cfg?.ownerPersonId || cfg?.ownerQQ || '').trim()
 }
 
 // vector.mode 是 normalize 里的不可枚举派生值；JSON.stringify 会丢掉它，
@@ -1318,7 +1500,14 @@ function withVectorMode(c) {
   return { ...c, memory: { ...c.memory, vector: { ...c.memory.vector, mode } } }
 }
 
-export function saveConfig(cfg, previous = loadConfig()) {
+export function ownerAuthorizationRevision(cfg) {
+  const key = authOwnerKey(cfg)
+  const binding = cfg?.ownerAuthorization
+  return key && binding?.owner === key && typeof binding.revision === 'string'
+    && AUTH_UUID_RE.test(binding.revision) ? binding.revision : ''
+}
+
+function normalizePersistedConfig(cfg, previous, opts) {
   // 非枚举的 vector.mode 经 spread/structuredClone 会丢；调用方没显式带 mode 时，
   // 沿用上一份权威配置的 mode，避免一次无关保存把「本地」又推回 baseUrl 推断的 remote（#520 复审）。
   const input = (() => {
@@ -1328,11 +1517,43 @@ export function saveConfig(cfg, previous = loadConfig()) {
     return { ...(cfg || {}), memory: { ...(cfg?.memory || {}), vector: { ...(cfg?.memory?.vector || {}), mode: prevMode } } }
   })()
   const c = normalize(input)
+  const prev = isObj(previous) ? previous : {}
+  const key = authOwnerKey(c)
   // Only the previous authoritative configuration can carry an authorization forward.
-  if (c.ownerQQ) {
-    const revision = c.ownerQQ === previous.ownerQQ ? ownerAuthorizationRevision(previous) : ''
-    c.ownerAuthorization = { owner: c.ownerQQ, revision: revision || randomUUID() }
-  } else delete c.ownerAuthorization
+  if (key) {
+    const prevPersonId = typeof prev.ownerPersonId === 'string' || typeof prev.ownerPersonId === 'number'
+      ? String(prev.ownerPersonId).trim()
+      : ''
+    const prevQQ = qq(prev.ownerQQ)
+    const prevKey = authOwnerKey(prev)
+    const prevRevision = ownerAuthorizationRevision(prev)
+    // 场景 A（同主人平滑升级）：仅当宿主已核验 identity 中旧 ownerQQ 确实归属新 ownerPersonId 后，才允许继承原 revision
+    const smoothUpgrade = Boolean(
+      opts?.verifiedOwnerUpgrade === true
+      && !prevPersonId
+      && c.ownerPersonId
+      && c.ownerQQ
+      && c.ownerQQ === prevQQ
+      && prev.ownerAuthorization?.owner === prevQQ
+      && prevRevision
+    )
+    // 场景 B（普通同主延续）：主体键及 ownerPersonId/ownerQQ 未变化且存在有效前置绑定时延续原 revision；其余换主/恢复重建一律轮换
+    const sameOwner = Boolean(
+      key === prevKey
+      && c.ownerPersonId === prevPersonId
+      && c.ownerQQ === prevQQ
+      && prevRevision
+    )
+    const revision = (smoothUpgrade || sameOwner) ? prevRevision : ''
+    c.ownerAuthorization = { owner: key, revision: revision || randomUUID() }
+  } else {
+    delete c.ownerAuthorization
+  }
+  return c
+}
+
+export function saveConfig(cfg, previous = loadConfig(), opts = {}) {
+  const c = normalizePersistedConfig(cfg, previous, opts)
   writeJson(FILE(), withVectorMode(c))
   return c
 }
@@ -1349,9 +1570,10 @@ export function configRevision() { return configRevisionCounter }
  * （归一化后的配置），既有调用方（含模块 API setConfig）不受影响。
  */
 export function commitConfig(cfg, previous = loadConfig()) {
-  const c = saveConfig(cfg, previous)
+  const c = normalizePersistedConfig(cfg, previous)
   // JSON.stringify 看不到不可枚举的 vector.mode；比较时要把它带上，否则只切本地/在线会被当成没变化。
   if (previous && JSON.stringify(withVectorMode(c)) === JSON.stringify(withVectorMode(previous))) return previous
+  writeJson(FILE(), withVectorMode(c))
   configRevisionCounter++
   return c
 }
@@ -1378,6 +1600,14 @@ export function publicConfig(cfg) {
     p[k] = ''
   }
   for (const e of c.imageGen.fallbacks || []) { e.apiKeySet = Boolean(e.apiKey); e.apiKey = '' }
+  for (const platObj of Object.values(c.platforms || {})) {
+    if (!isObj(platObj)) continue
+    for (const k of PANEL_PLATFORM_SECRET_KEYS) {
+      if (!Object.hasOwn(platObj, k)) continue
+      platObj[`${k}Set`] = Boolean(platObj[k])
+      platObj[k] = ''
+    }
+  }
   return c
 }
 
@@ -1411,6 +1641,21 @@ export function mergeFromPanel(current, incoming) {
     delete p[`${k}Set`]
     delete p[`${k}Hint`]
   }
+  for (const [inst, platObj] of Object.entries(next.platforms || {})) {
+    if (!isObj(platObj)) continue
+    const incPlat = isObj(incoming?.platforms?.[inst]) ? incoming.platforms[inst] : null
+    const curPlat = isObj(current?.platforms?.[inst]) ? current.platforms[inst] : null
+    for (const k of PANEL_PLATFORM_SECRET_KEYS) {
+      if (incPlat && Object.hasOwn(incPlat, k)) {
+        const v = incPlat[k]
+        if (v === null) platObj[k] = ''
+        else if (v === undefined || v === '') platObj[k] = curPlat?.[k] ?? ''
+      } else if (curPlat && Object.hasOwn(curPlat, k) && !Object.hasOwn(platObj, k)) {
+        platObj[k] = curPlat[k]
+      }
+      delete platObj[`${k}Set`]
+    }
+  }
   if (Array.isArray(incoming?.imageGen?.fallbacks)) {
     const old = new Map((current.imageGen?.fallbacks || []).map(e => [e.id, e]))
     next.imageGen.fallbacks = incoming.imageGen.fallbacks.map(e => ({ ...e, apiKey: e.apiKey === null ? '' : (e.apiKey || old.get(e.id)?.apiKey || '') }))
@@ -1419,6 +1664,18 @@ export function mergeFromPanel(current, incoming) {
   next.douyin.owner = { ...next.douyin.owner, ...Object.fromEntries(['secUid', 'uid', 'nickname', 'confirmedInput'].map((k) => [k, current.douyin?.owner?.[k] ?? ''])) }
   // 联动密钥只由插件生成，面板不能改
   next.bridge.token = current.bridge?.token || ''
+  // 默认 QQ 的托管状态由迁移流程切换。
+  next.legacyQqEnabled = bool(current.legacyQqEnabled, true)
+  // 共享会话由通讯平台专用接口校验宿主能力后写入。
+  next.multiPlatformPrivateSession = current.multiPlatformPrivateSession === true
+  next.sharedSteerEnabled = current.sharedSteerEnabled
+  next.sharedSteerMaxPerTurn = current.sharedSteerMaxPerTurn
+  next.sharedReplyOnSteer = current.sharedReplyOnSteer === true
+  next.sharedReplyOnSteerMode = current.sharedReplyOnSteerMode === 'first' ? 'first' : 'all'
+  // 主人身份编号仅由宿主按身份库同步，面板不可篡改
+  next.ownerPersonId = typeof current?.ownerPersonId === 'string' || typeof current?.ownerPersonId === 'number'
+    ? String(current.ownerPersonId).trim()
+    : ''
   // B 站：只改了其中一个值时，另一个保留；整串粘进来的会在 normalize 里拆开
   if (incoming?.bili && (incoming.bili.sessdata || incoming.bili.biliJct)) next.bili.cookie = ''
   if (incoming?.memory?.groupExtraction) next.memory.groupExtraction = incoming.memory.groupExtraction
@@ -1427,5 +1684,101 @@ export function mergeFromPanel(current, incoming) {
   if (incoming?.chatModels?.privates) next.chatModels.privates = incoming.chatModels.privates
   if (incoming?.chatModels?.groups) next.chatModels.groups = incoming.chatModels.groups
   if (incoming?.allow) next.allow = { ...current.allow, ...incoming.allow }
-  return normalize(next)
+  if (isObj(incoming?.ownerPrimary)) {
+    const before = normalizeOwnerPrimary(current?.ownerPrimary)
+    const inc = incoming.ownerPrimary
+    const targetMode = (inc.mode !== undefined ? inc.mode : before.mode) === 'recent' ? 'recent' : 'fixed'
+    if (targetMode === 'recent') {
+      next.ownerPrimary = {
+        ...next.ownerPrimary,
+        mode: 'recent',
+        platform: '',
+        instance: '',
+        account: '',
+      }
+    } else {
+      const nextPlat = inc.platform !== undefined ? String(inc.platform ?? '').trim() : before.platform
+      const platChanged = inc.platform !== undefined && nextPlat !== before.platform
+      let nextInst = inc.instance !== undefined
+        ? String(inc.instance ?? '').trim()
+        : (platChanged ? '' : before.instance)
+      if (nextPlat === '' && inc.instance === undefined) nextInst = ''
+      const instChanged = inc.instance !== undefined && nextInst !== before.instance
+      let nextAcc = inc.account !== undefined
+        ? String(inc.account ?? '').trim()
+        : ((platChanged || instChanged || (!nextPlat && !nextInst)) ? '' : before.account)
+      if (inc.account !== undefined && String(inc.account ?? '').trim() === '') nextAcc = ''
+      next.ownerPrimary = {
+        ...next.ownerPrimary,
+        mode: 'fixed',
+        platform: nextPlat,
+        instance: nextInst,
+        account: nextAcc,
+      }
+    }
+  }
+  const normalized = normalize(next)
+  // A blank panel secret means “keep” only for the same destination and Bot identity.
+  // This merge is also used for draft tests and OpenID binding; never forward an inherited secret to a new destination.
+  for (const [name, secret, identity] of [
+    ['telegram', 'botToken', ['apiBase']],
+    ['qqbot', 'clientSecret', ['appId', 'apiBase', 'tokenUrl']],
+  ]) {
+    const patch = incoming?.qqDisconnectNotice?.channels?.[name]
+    const old = current?.qqDisconnectNotice?.channels?.[name]
+    const channel = normalized.qqDisconnectNotice.channels[name]
+    if (patch && old && identity.some(key => Object.hasOwn(patch, key) && old[key] !== channel[key])
+      && !(typeof patch[secret] === 'string' && patch[secret].trim())) channel[secret] = ''
+  }
+  return normalized
+}
+
+const LEGACY_NEUTRAL_KEYS = [
+  'ownerQQ', 'ownerName', 'ownerLevel', 'ownerPrimary',
+  'persona', 'personas', 'model', 'chatModels', 'chatEfforts', 'memory',
+  'merge', 'forward', 'cost', 'diary', 'group', 'titleFilter', 'allow',
+  'capabilityAllow', 'commandAllow', 'longTasks', 'subagentBackground',
+  'local', 'stickers', 'mood', 'purpose', 'autotelic', 'schedule',
+]
+
+/** 判断旧版（QQ 版）配置是否仍在启用，供跨版导入跳过 sessions.json 等热冲突项。 */
+export function isLegacyQQEnabled(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  return raw.enabled === true || raw.platforms?.qq?.enabled === true
+}
+
+/** 供 QQ 迁移快照/恢复使用的关键标量与对象字段定义（集中在 config.js，满足 I3 单一定义约束）。 */
+export const QQ_SNAPSHOT_SCALAR_KEYS = Object.freeze([
+  'enabled',
+  'botQQ',
+  'ownerQQ',
+  'ownerPersonId',
+  'multiPlatformPrivateSession',
+])
+export const QQ_SNAPSHOT_OBJECT_KEYS = Object.freeze(['gateway', 'snowluma', 'ownerPrimary'])
+
+/** 提取参与 QQ 托管 revision 判定的配置字段切片。 */
+export function qqOwnershipConfigSnapshot(c) {
+  return [
+    c?.enabled,
+    c?.legacyQqEnabled,
+    c?.gateway,
+    c?.botQQ,
+    c?.ownerQQ,
+    c?.ownerPersonId,
+    c?.platforms?.qq,
+    c?.ownerPrimary,
+    c?.snowluma,
+    c?.multiPlatformPrivateSession,
+  ]
+}
+
+/** 提取旧配置中与平台/网关/鉴权无关的可迁移字段；排除网关、SnowLuma 密码/令牌及凭据。 */
+export function pickPlatformNeutralConfig(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const key of LEGACY_NEUTRAL_KEYS) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined) out[key] = structuredClone(raw[key])
+  }
+  return out
 }

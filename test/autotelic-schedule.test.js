@@ -29,7 +29,7 @@ function at(dayOffset = 0, h = 10, m = 0) {
 
 function tmpFile(t, name = 'schedule.json') {
   const dir = mkdtempSync(join(tmpdir(), 'autotelic-sched-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
   return join(dir, name)
 }
 
@@ -93,7 +93,10 @@ test('computeNextFire：区间随机 + 安静时段推离', () => {
   assert.ok(new Date(at3).getHours() >= 8, '不落安静时段')
   // 当日额度用尽 → 次日起点（08:00）
   const at4 = computeNextFire({ now: noon, cfg, lastRunAt: noon, countToday: 3, random: () => 0 })
-  assert.equal(new Date(at4).getDate(), new Date(noon).getDate() + 1)
+  const nextMorning = new Date(at(1, 8, 0))
+  assert.equal(new Date(at4).getFullYear(), nextMorning.getFullYear())
+  assert.equal(new Date(at4).getMonth(), nextMorning.getMonth())
+  assert.equal(new Date(at4).getDate(), nextMorning.getDate())
   assert.equal(new Date(at4).getHours(), 8)
 })
 

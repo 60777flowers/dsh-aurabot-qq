@@ -23,3 +23,17 @@ test('错填不保存任何项目；多个面板同时改名单会提示冲突',
   assert.notEqual((await save({ dryRun: !saved.dryRun })).ok, false)
   assert.deepEqual(app.getConfig().memberFilter, next)
 })
+test('两种限制方式可保存；非法模式不会连带修改其他配置', async () => {
+  for (const mode of ['observe', 'ignore']) {
+    const before = structuredClone(app.getConfig())
+    const memberFilter = { enabled: true, rules: [{ userId: '50000005', scope: 'all', groups: [], mode }] }
+    const saved = await save({ memberFilter, _groupSettingsBase: { memberFilter: before.memberFilter } })
+    assert.notEqual(saved.ok, false)
+    assert.deepEqual(app.getConfig().memberFilter, memberFilter)
+  }
+  const before = structuredClone(app.getConfig())
+  const bad = await save({ enabled: !before.enabled, memberFilter: { ...before.memberFilter,
+    rules: [{ ...before.memberFilter.rules[0], mode: 'unknown' }] } })
+  assert.equal(bad.code, 'invalid_member_filter')
+  assert.deepEqual(app.getConfig(), before)
+})

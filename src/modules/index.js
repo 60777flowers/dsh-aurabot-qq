@@ -4,6 +4,7 @@ import stickers from './stickers/index.js'
 import voice from './voice/index.js'
 import mood from './mood/index.js'
 import memory from './memory/index.js'
+import chatTools from './chat-tools/index.js'
 import qqTools from './qq-tools/index.js'
 import qqApi from './qq-api/index.js'
 import imagegen from './imagegen/index.js'
@@ -18,7 +19,9 @@ import song from './song/index.js'
 import profile from './profile/index.js'
 import contacts from './contacts/index.js'
 import video from './video/index.js'
+import groupAdmin from './group-admin/index.js'
 import imageRecovery from './image-recovery/index.js'
 import inputRejectionNotice from './input-rejection-notice/index.js'
+import videoUnderstand from './video-understand/index.js'
 
-export const BUILTINS = [stickers, voice, mood, memory, qqTools, qqApi, imagegen, diary, qzoneSocial, purpose, autotelic, bili, song, profile, contacts, video, imageRecovery, inputRejectionNotice]
+export const BUILTINS = [stickers, voice, mood, memory, chatTools, qqTools, qqApi, imagegen, diary, qzoneSocial, purpose, autotelic, bili, song, profile, contacts, video, groupAdmin, imageRecovery, inputRejectionNotice, videoUnderstand]

@@ -13,13 +13,13 @@ const sameScope = (a, b) => Boolean(a && b && a.chatId === b.chatId && a.persona
  * Beta preview for the currently selected persona and the owner's exact QQ private chat.
  * The host keeps the transport side of this object. Modules get only forModule().
  */
-export function createPersonaMemoryRuntime({ getConfig }) {
+export function createPersonaMemoryRuntime({ getConfig, identity }) {
   let subscription = null
   let nativePreview = null
 
   function scope(chatId) {
     const cfg = getConfig()
-    const owner = String(cfg.ownerQQ || '')
+    const owner = String(identity?.accountOn?.(identity.owner(), 'qq') || '')
     const personaId = safeId(cfg.persona?.current)
     const botQQ = String(cfg.botQQ || '')
     if (cfg.safeMode || cfg.debug || !dataOwner(cfg) || !personaId || !/^\d+$/.test(owner) || chatId !== `private:${owner}`) return null

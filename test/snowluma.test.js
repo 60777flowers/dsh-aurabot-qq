@@ -63,6 +63,35 @@ test('生成的密码满足 SnowLuma 规则', () => {
   }
 })
 
+test('SnowLuma 摘要只读取有效观察，切换端口和超期时不会沿用旧值', async (t) => {
+  let config = { ...cfg, snowluma: { ...cfg.snowluma, webuiPort: 15001 } }
+  const manager = createSnowLumaManager({ getConfig: () => config, log: { info() {}, warn() {}, debug() {} } })
+  const oldProbe = Promise.withResolvers()
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', () => ++reads === 1 ? oldProbe.promise : Promise.resolve({ status: 401 }))
+  assert.equal(manager.statusSnapshot(), null)
+  assert.equal(manager.detect().installed, true)
+  assert.equal(manager.statusSnapshot(), null)
+  const old = manager.running()
+
+  config = { ...config, snowluma: { ...config.snowluma, webuiPort: 15002 } }
+  oldProbe.resolve({ status: 200 })
+  assert.equal(await old, true)
+  assert.equal(manager.statusSnapshot(), null)
+  assert.equal(await manager.running(), true)
+  assert.deepEqual(manager.statusSnapshot(), { installed: true, running: true })
+  assert.deepEqual(manager.statusSnapshot(), { installed: true, running: true })
+  assert.equal(reads, 2, '读取缓存不会额外探测')
+
+  const expiredAt = Date.now() + 61_000
+  t.mock.method(Date, 'now', () => expiredAt)
+  assert.equal(manager.statusSnapshot(), null)
+  config = { ...config, snowluma: { ...config.snowluma, dir: join(dir, 'missing') } }
+  assert.equal(manager.detect().installed, false)
+  assert.deepEqual(manager.statusSnapshot(), { installed: false, running: false })
+  assert.equal(reads, 2)
+})
+
 test('第一次启动：插件自动生成控制台密码并能登录', async () => {
   const r = await mgr.start()
   assert.equal(r.ok, true, r.message)

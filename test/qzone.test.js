@@ -62,6 +62,33 @@ test('remove：缺 tid 直接报错，不调用 OneBot', async () => {
   assert.equal(onebot.calls.length, 0)
 })
 
+test('syncHistory：本地记录的 tid 都已找到时不翻完整空间历史', async () => {
+  seed([entry('diary-1'), entry('diary-2')])
+  const onebot = mockOnebot([{ total: 5509, msglist: [{ tid: 'diary-1' }, { tid: 'diary-2' }] }])
+  const qzone = qzoneWith(onebot)
+
+  const result = await qzone.syncHistory()
+
+  assert.equal(result.ok, true)
+  assert.equal(result.warning, undefined)
+  assert.equal(onebot.calls.length, 1, '已找到所有本地 tid 后只需一页')
+  const saved = readJson(dataDir('diary.json'), () => ({}))
+  assert.ok(saved.history.every((item) => item.remoteCheckedAt), '本地记录全部写入核对时间')
+})
+
+test('syncHistory：找齐初始 tid 不等于读完整个列表，不标记期间加入的记录', async () => {
+  const original = entry('keep')
+  seed([original])
+  const onebot = { async call() {
+    seed([original, entry('imported')])
+    return { total: 5509, msglist: [{ tid: 'keep' }] }
+  } }
+
+  assert.deepEqual(await qzoneWith(onebot).syncHistory(), { ok: true })
+  const saved = readJson(dataDir('diary.json'), () => ({}))
+  assert.equal(saved.history[1].deletedAt, undefined)
+})
+
 test('syncHistory：完整读到列表时，把空间里没有的记录判为已删除', async () => {
   seed([entry('keep'), entry('gone')])
   const onebot = mockOnebot([{ total: 2, msglist: [{ tid: 'keep' }, { tid: 'other' }] }])
@@ -221,4 +248,24 @@ test('tick：日记失败不吞档，先重试、成功后才记 done', async ()
   assert.deepEqual(saved.plan.done, [0], '成功后才记 done')
   assert.equal(saved.plan.retry[0], undefined)
   assert.equal(calls, 2)
+})
+
+test('tick：定时写完的日记要留在 history 里，不被旧快照覆盖', async () => {
+  const d = new Date()
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  writeJson(dataDir('diary.json'), { plan: { day, times: [0], done: [] }, history: [] })
+  const hub = {
+    chatLogOf: () => [],
+    async runSystemTurn() { return '今天风很好，出去走了走，还买了杯热豆浆。' },
+  }
+  const cfg = { enabled: true, dryRun: false, diary: { enabled: true, visibility: 'all', minChars: 8, maxChars: 60, attachImage: false } }
+  const onebot = mockOnebot([{ tid: 't-tick' }])
+  const qzone = createQzone({ getConfig: () => cfg, onebot, hub, log: noopLog })
+
+  await qzone.tick()
+
+  const saved = readJson(dataDir('diary.json'), () => ({}))
+  assert.deepEqual(saved.plan.done, [0], '这一档标记为已完成')
+  assert.equal(saved.history.length, 1, '定时写的日记不能被 tick 的旧快照覆盖掉')
+  assert.equal(saved.history[0].tid, 't-tick')
 })

@@ -2,19 +2,26 @@
 // 像人一样定期主动找主人搭话：素材（记忆 + 聊天流水）→ 目标假设（带归属/置信度/风险）
 // → 选一个目的 → 生成一句话 → 投递私聊。
 //
-// 与「主动搭话」（speakup）的关系（P1 迁移期）：speakup 模块仍在跑，但目的引擎开着时
-// companion 会自动让位（既有软互斥），主动搭话实际由目的引擎承担；醒着窗口/白名单等
-// 共享键仍冻结在 speakUp.*（Q3/Q4 拍板），由目的引擎维护。迁移说明见 docs/PURPOSE_MODULE_API.md。
+// 主动搭话已并入目的引擎。醒着窗口、白名单等共享配置仍由 speakUp.* 承载。
 //
 // 薄壳只做注册；引擎在 src/purpose/engine.js（纯函数），接线在 src/purpose/module.js。
 
-import { createPurpose } from '../../purpose/module.js'
+import { createPurpose, purposeConfig } from '../../purpose/module.js'
+import { isOwner } from '../../chat/access.js'
 import { defineTool, str } from '../../tools/tools.js'
+
+export const toolAliases = Object.freeze({
+  qq_set_reminder: 'set_reminder',
+  qq_close_reminder: 'close_reminder',
+})
 
 export default {
   id: 'purpose',
   name: '目的引擎',
   version: '1.0.0',
+  api: 3,
+  platforms: ['*'],
+  toolAliases,
   description: '像人一样主动找主人搭话：攒素材 → 记观察 → 立目标假设 → 挑一个候选，到点了才来找你。默认开启（主动搭话已并入目的引擎）；显式关过的不会被默认值洗回。',
   tab: 'speakup',
   files: ['purpose/engine.js', 'purpose/module.js'],
@@ -29,7 +36,7 @@ export default {
     promptMaxChars: 16000,
   },
   settings: [
-    { key: 'enabled', label: '启用目的引擎', type: 'boolean', hint: '默认开（主动搭话已并入目的引擎）。关掉后她不会再主动找你；开着时旧的「主动搭话」会自动让位，不会两套同时打扰' },
+    { key: 'enabled', label: '启用目的引擎', type: 'boolean', hint: '主动搭话已并入目的引擎。关闭后暂停主动搭话。' },
     { key: 'minMaterials', label: '最少素材数', type: 'number', min: 0, max: 20, hint: '低于这个数且没有惦记的事/人格卡时，这轮不硬找话' },
     { key: 'initialDelayMinutes', label: '启动延迟（分钟）', type: 'number', min: 1, max: 720, hint: '插件启动后第一次主动搭话前先等多久' },
     { key: 'maxCandidates', label: '候选方向数', type: 'number', min: 3, max: 10 },
@@ -63,6 +70,9 @@ export default {
       // 素材口：浏览型模块（rss-reader「自主上网」等）的素材按需取用；没装/没开是 null。
       use: (id) => api.use(id),
       personaText: () => { try { return api.core.personas?.current?.() || '' } catch { return '' } },
+      identity: api.core.identity,
+      routeOwner: api.core.routeOwner,
+      resolveOwnerRoute: api.core.resolveOwnerRoute,
     })
     // P4：接住原 speakup 壳的「网关未连接不空跑」守卫（scheduler-gateway-idle.test.js 锁的行为）——
     // 网关没连上时 tick 跑了只会白白触发请求和日志（小闹钟触发也走 pushToSession → 网关）。
@@ -79,16 +89,19 @@ export default {
       }
       return Boolean(api.core.onebot?.state && api.core.onebot.state !== 'connected')
     }
-    api.every(60_000, () => (gatewayIdle() ? undefined : purpose.tick()), '目的引擎')
+    api.every(60_000, () => {
+      if (!gatewayIdle()) return purpose.tick()
+      if (api.core.hub.resolveSharedProactiveRoute?.({ record: false })) return purpose.tick({ ownerOnly: true })
+    }, '目的引擎')
     // ---------- 她的小闹钟（P2b 自 speakup 迁入，Q2 拍板） ----------
     // 工具常驻在主人私聊里；「小闹钟」开关（speakUp.reminderEnabled，键冻结 Q3 口径）关着时
     // 执行层如实拒绝。数据兼容读旧 speakup-reminders.json、新写 purpose/reminders.json。
-    const ownerChat = (chat) => chat?.kind === 'private' && String(chat.userId) === String(api.config().ownerQQ)
+    const ownerChat = (chat) => chat?.kind === 'private' && isOwner(api.core.identity, chat)
     api.tool(({ chat }) => {
-      if (!ownerChat(chat) || ((api.config().ext && api.config().ext.purpose) || {}).enabled === false) return []
+      if (!ownerChat(chat) || !purposeConfig(api.config()).enabled) return []
       return [
         defineTool({
-          name: 'qq_set_reminder',
+          name: 'set_reminder',
           description: '给未来的自己定一个小闹钟。到时间系统会提醒你主动找主人说话。at 必须是 yyyy-mm-dd HH:MM（本地时间），note 是到时要提醒自己的内容/由头。只用于主人私聊；面板里的小闹钟开关关着时不能用。',
           properties: {
             at: str('时间，格式 yyyy-mm-dd HH:MM，例如 2026-11-12 17:30'),
@@ -101,7 +114,7 @@ export default {
           },
         }),
         defineTool({
-          name: 'qq_close_reminder',
+          name: 'close_reminder',
           description: '关闭一个自己设的小闹钟。id 用运行时「她的小闹钟」列表里的编号。',
           properties: { id: str('要关闭的小闹钟 id') },
           required: ['id'],
@@ -116,7 +129,7 @@ export default {
       if (!ownerChat(chat) || api.config().speakUp?.reminderEnabled !== true) return ''
       const list = purpose.reminders()
       if (!list.length) return ''
-      return '【她的小闹钟】\n' + list.map((r) => `- ${r.id}｜${r.atText}｜${r.note}`).join('\n') + '\n要关闭某条用 qq_close_reminder。'
+      return '【她的小闹钟】\n' + list.map((r) => `- ${r.id}｜${r.atText}｜${r.note}`).join('\n') + '\n要关闭某条用 close_reminder。'
     })
     api.route('/purpose/reminder/close', async (req) => {
       const body = await api.core.http.body(req).catch(() => ({}))
@@ -127,6 +140,14 @@ export default {
       const r = await purpose.fire('手动')
       if (!r) return { ok: false, message: '没有结果' }
       if (r.outcome === 'sent') return { ok: true, message: '已经去找你了' }
+      if (r.outcome === 'deferred') return {
+        ok: false, deferred: true, retryable: r.retryable === true, reason: r.reason || '',
+        message: r.error || '主账号和备用账号当前都不可用，本次主动搭话已暂缓',
+      }
+      if (r.outcome === 'blocked') return { ok: false, blocked: true, reason: r.reason || '', message: `主账号当前不可用（${r.reason || 'blocked'}），已停止发送` }
+      if (r.outcome === 'no-route' || r.outcome === 'no-owner') return { ok: false, reason: r.reason || r.outcome, message: '当前联系不上主人' }
+      if (r.outcome === 'blocked') return { ok: false, blocked: true, reason: r.reason || '', message: `主账号当前不可用（${r.reason || 'blocked'}），已停止发送` }
+      if (r.outcome === 'no-route' || r.outcome === 'no-owner') return { ok: false, reason: r.reason || r.outcome, message: '当前联系不上主人' }
       if (r.outcome === 'silent') return { ok: true, message: '她这轮想了想，决定不说（不硬发）' }
       if (r.outcome === 'muted') return { ok: false, message: '主人在私聊里让她闭嘴了' }
       if (r.outcome === 'disabled') return { ok: false, message: '目的引擎开关是关的' }

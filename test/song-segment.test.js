@@ -44,7 +44,7 @@ test('/sing 兼容旧语法，支持参数顺序，拒绝重复或误放而不�
 })
 test('工具和面板透传片段；群/私聊所有者权限不放宽',async()=>{
   const cfg=normalize({ownerQQ:'10001',song:{enabled:true,ownerOnly:true,root}}), routes={};let factory, owner=true
-  const song=module.default.setup({config:()=>cfg,log:{info(){},warn(){},debug(){}},lazy:()=>({}),emit(){},tool:f=>factory=f,route:(p,f)=>routes[p]=f,core:{hub:{turnSendersAllOwner:()=>owner},http:{body:async x=>x}}})
+  const song=module.default.setup({config:()=>cfg,log:{info(){},warn(){},debug(){}},lazy:()=>({}),emit(){},tool:f=>factory=f,route:(p,f)=>routes[p]=f,core:{resolveOwnerRoute:()=>({chatId:'private:10001'}),hub:{turnSendersAllOwner:()=>owner},http:{body:async x=>x}}})
   const calls=[];song.request=o=>{calls.push(o);return {ok:true,message:'queued'}}
   const tool=factory({chat:{kind:'group',chatId:'group:42'},sessionId:'s'})
   assert.equal(tool.parameters.properties.start_sec.type,'integer')
@@ -60,7 +60,7 @@ test('工具和面板透传片段；群/私聊所有者权限不放宽',async()=
 test('错误参数在探测和排队前拒绝',async()=>{
   const {createSongStudio}=await import('../src/song/studio.js')
   const s=createSongStudio({getConfig:()=>normalize({song:{enabled:true,root}}),log:{warn(){},info(){}}})
-  assert.match(s.request({song:'红日',durationSec:121}).message,/最多唱/)
+  assert.match((await s.request({song:'红日',durationSec:121})).message,/最多唱/)
   assert.equal(s.status().current,null);assert.deepEqual(s.status().queue,[])
 })
 test('失败口语不得带 Windows / WSL 路径或堆栈',()=>{

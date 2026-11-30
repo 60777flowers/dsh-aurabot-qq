@@ -76,6 +76,55 @@ test('Atom 读不到时回退 GitHub Releases API', async () => {
   assert.match(seen[1], /api\.github\.com/)
 })
 
+test('并发检查共享在途发布列表，按各自订阅筛选', async () => {
+  const response = Promise.withResolvers()
+  let requests = 0
+  let subscribed = false
+  const check = createUpdateChecker({
+    pkg: pkg('1.1.24'),
+    unstable: () => subscribed,
+    fetchImpl: () => { requests++; return response.promise },
+  })
+
+  const stableCheck = check()
+  subscribed = true
+  const betaCheck = check({ force: true })
+  response.resolve({ ok: true, text: async () => feed(['1.1.24', '1.2.0-beta.2']) })
+  const [stable, beta] = await Promise.all([stableCheck, betaCheck])
+
+  assert.equal(requests, 1)
+  assert.equal(stable.latest, '1.1.24')
+  assert.equal(beta.latest, '1.2.0-beta.2')
+  assert.equal((await check()).latest, beta.latest)
+  assert.equal(requests, 1)
+  await check({ force: true })
+  assert.equal(requests, 2)
+})
+
+test('共享发布检查失败后，下一次检查可以重新请求', async () => {
+  const failedAtom = Promise.withResolvers()
+  const requests = []
+  const check = createUpdateChecker({
+    pkg: pkg('0.2.0'),
+    fetchImpl: async url => {
+      requests.push(url)
+      if (requests.length === 1) return failedAtom.promise
+      if (!url.endsWith('.atom')) throw new Error('发布接口暂不可用')
+      return { ok: true, text: async () => feed(['0.3.0']) }
+    },
+  })
+
+  const first = check()
+  const second = check()
+  failedAtom.resolve({ ok: false, status: 503 })
+  const results = await Promise.all([first, second])
+  assert.ok(results.every(result => result.ok === false))
+  assert.equal(requests.length, 2)
+  assert.match(requests[1], /api\.github\.com/)
+  assert.equal((await check()).latest, '0.3.0')
+  assert.equal(requests.length, 3)
+})
+
 test('updateCommand 按分支或 Release Tag 给命令', () => {
   assert.match(updateCommand('a/b', 'beta'), /github:a\/b#beta/)
   assert.doesNotMatch(updateCommand('a/b', 'main'), /#/)

@@ -1,6 +1,7 @@
 // 合并转发：把聊天记录展开成文字，顺带收集里面的图片。转发里可以再套转发，所以按层往下拉。
 
 import { parseMessageEvent } from './inbound.js'
+import { renderParts } from '../gateway/render.js'
 
 export const MAX_FORWARD_DEPTH = 5 // 最多展开几层
 export const MAX_FORWARD_LINES = 200 // 一条消息里所有层加起来最多几行
@@ -72,6 +73,85 @@ export function applyForwardBodies(text, bodies) {
     out += parts[i]
   }
   return out
+}
+
+/** 将网关归一化的 FetchedMessage[] 展平为 { lines, images, stickers }（不读 raw）。 */
+export function formatFetchedForward(messages, { limit = MAX_FORWARD_LINES, maxImages = MAX_FORWARD_IMAGES, depth = 1, state = null } = {}) {
+  const st = state || { count: 0, seen: new Set(), lines: [], images: [], stickers: [] }
+  const pad = '  '.repeat(depth)
+  const nestedForwards = []
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || st.count >= limit) break
+    st.count++
+    const who = m.sender?.name || m.sender?.account || '某人'
+    const rendered = renderParts(m.parts).text || '（图片/表情）'
+    st.lines.push(`${pad}${who}：${rendered.slice(0, MAX_LINE)}`)
+    for (const part of Array.isArray(m.parts) ? m.parts : []) {
+      if (part?.type === 'forward') nestedForwards.push(part)
+      if (st.images.length + st.stickers.length >= maxImages) continue
+      if (part?.type === 'image') {
+        st.images.push({
+          type: 'image',
+          data: {
+            url: part.media?.url,
+            file: part.media?.id || part.media?.url || '',
+            mediaId: part.media?.id,
+            mime: part.media?.mime,
+            messageId: m.messageId,
+          },
+        })
+      } else if (part?.type === 'sticker') {
+        st.stickers.push({
+          type: 'image',
+          data: {
+            sub_type: 1,
+            summary: part.label,
+            url: part.media?.url,
+            file: part.media?.id || part.media?.url || '',
+            mediaId: part.media?.id,
+            mime: part.media?.mime,
+            messageId: m.messageId,
+          },
+        })
+      }
+    }
+  }
+  return { ...st, nestedForwards }
+}
+
+/** 递归展开网关归一化的合并转发（深度上限与传统 readForward 一致，防环且不读 raw）。 */
+export async function readFetchedForward(fetchFn, ref, { depth = 1, state, log } = {}) {
+  const st = state || { count: 0, seen: new Set(), lines: [], images: [], stickers: [] }
+  const part = ref && typeof ref === 'object' ? ref : { id: String(ref ?? '') }
+  const candidates = [...new Set([part.outerId, part.id].filter(Boolean))]
+  const seenKey = candidates.length ? JSON.stringify(candidates) : part
+  if (st.seen.has(seenKey) || st.count >= MAX_FORWARD_LINES) return st
+  st.seen.add(seenKey)
+  let messages = Array.isArray(part.messages) ? part.messages : []
+  if (!messages.length) {
+    for (const id of candidates) {
+      try {
+        const result = await fetchFn(id)
+        if (Array.isArray(result?.messages) && result.messages.length) {
+          messages = result.messages
+          break
+        }
+      } catch (error) {
+        log?.debug?.('拉合并转发失败（网关）：', error?.message || error)
+      }
+    }
+  }
+  const { nestedForwards } = formatFetchedForward(messages, { depth, state: st })
+  if (nestedForwards.length) {
+    if (depth < MAX_FORWARD_DEPTH) {
+      for (const child of nestedForwards) {
+        await readFetchedForward(fetchFn, child, { depth: depth + 1, state: st, log })
+      }
+    } else {
+      st.lines.push(`${'  '.repeat(depth)}  （里面还有一层转发，太深了没展开）`)
+    }
+  }
+  return st
 }
 
 /** 拼成交给她的文字。 */

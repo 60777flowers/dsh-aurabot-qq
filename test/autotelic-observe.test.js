@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { makeTestIdentity } from './helpers/identity.js'
 import { DEFAULT_TAGS, isValidTag, resolveTags, mergeTags, readUserTags } from '../src/autotelic/tags.js'
 import {
   createObserve, matchCorrection, salienceOf, createEmotionBridge, createChatCollector,
@@ -252,7 +253,7 @@ test('聊天采集：只积累不决策；主人私聊+群聊进，她自己的�
       { chatId: 'private:456', t: 1700000004000, who: 'u456', text: '陌生人私聊不进' },
     ],
   })
-  const collector = createChatCollector({ hub, identity: { owner: () => '123' }, observe })
+  const collector = createChatCollector({ hub, identity: makeTestIdentity('123'), observe })
   const r = collector.collect()
   assert.equal(r.scanned, 3, 'bot 自己的话与 forgotten 不计入扫描')
   const texts = observe.list({}).map((x) => x.text)
@@ -271,7 +272,7 @@ test('聊天采集：同条目去重（两天窗口重叠不重复入库）；�
   const { observe } = makeObserve(t, tmpDir(t), { hooks: { onCorrection: (c) => corrections.push(c) } })
   const e = { chatId: 'private:123', t: 1700000000000, who: 'u123', text: '别再熬夜了' }
   const hub = fakeHub({ '2026-11-16': [e], '2026-11-17': [e] })
-  const collector = createChatCollector({ hub, identity: { owner: () => '123' }, observe })
+  const collector = createChatCollector({ hub, identity: makeTestIdentity('123'), observe })
   collector.collect()
   collector.collect() // 第二天再扫同一条
   const all = observe.list({ limit: 999 })

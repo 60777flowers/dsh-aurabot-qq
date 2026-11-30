@@ -5,6 +5,7 @@ import { fetchImage } from '../core/net.js'
 import { windowMinutes } from '../core/time-window.js'
 import { resolveAudience } from './qzone-audience.js'
 import { cleanOutboundText } from '../chat/reply.js'
+import { createQzoneOneBot } from '../adapters/qq/qzone-web.js'
 
 const toMin = (hhmm) => {
   const [h, m] = String(hhmm).split(':').map(Number)
@@ -33,7 +34,8 @@ export function planDiaryTimes({ timesPerDay, windowStart, windowEnd, minGapMinu
     .map((off) => ((a + off) % 1440 + 1440) % 1440).sort((x, y) => x - y)
 }
 
-export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, composeDiary }) {
+export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, pickImage, composeDiary }) {
+  const onebot = createQzoneOneBot({ onebot: rawOnebot, getConfig, log })
   const file = () => dataDir('diary.json')
   const state = () => readJson(file(), () => ({ plan: { day: '', times: [], done: [] }, history: [] }))
   const save = (s) => writeJson(file(), s)
@@ -53,9 +55,10 @@ export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, c
     }
     const imgs = []
     const imageIndexes = []
+    const maxBytes = cfg.diary?.qzoneWebCompat === true ? 12 * 1024 * 1024 : 1024 * 1024 * 1024
     for (const [index, src] of images.entries()) {
       try {
-        imgs.push('base64://' + (await fetchImage(src, { maxBytes: 1024 * 1024 * 1024 })).toString('base64'))
+        imgs.push('base64://' + (await fetchImage(src, { maxBytes })).toString('base64'))
         imageIndexes.push(index)
       } catch (error) {
         log.warn('说说配图读不到，跳过：', error.message)
@@ -103,10 +106,13 @@ export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, c
   function syncHistory() {
     if (syncingHistory) return syncingHistory
     syncingHistory = (async () => {
-      if (!state().history.some((d) => d.tid && d.ok && !d.dryRun && !d.deletedAt)) return { ok: true }
       try {
         const startedAt = Date.now()
         const ids = new Set()
+        // 只关心开始核对时已有的 tid；找齐就停，不能把「找齐」当成完整扫描。
+        const tracked = new Set(state().history.filter((d) => d.tid && d.ok && !d.dryRun && !d.deletedAt).map((d) => String(d.tid)))
+        if (!tracked.size) return { ok: true }
+        const remaining = new Set(tracked)
         let total = null
         let complete = false
         let pos = 0
@@ -124,8 +130,10 @@ export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, c
             if (!item?.tid) throw new Error('空间列表缺少说说 ID')
             const tid = String(item.tid)
             if (!ids.has(tid)) { ids.add(tid); added++ }
+            remaining.delete(tid)
           }
           if (ids.size >= total) { complete = true; break }
+          if (!remaining.size) break
           // 空页 / 网关反复返回同一页：没有新内容就停，读不完整也不判删除
           if (!page.msglist.length || added === 0) break
           pos += page.msglist.length
@@ -134,11 +142,12 @@ export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, c
         const checkedAt = Date.now()
         for (const entry of s.history) {
           if (!entry.tid || !entry.ok || entry.dryRun || entry.deletedAt || entry.at > startedAt) continue
-          if (ids.has(String(entry.tid))) entry.remoteCheckedAt = checkedAt
-          else if (complete) { entry.deletedAt = checkedAt; entry.deletedSource = 'space-list' }
+          const tid = String(entry.tid)
+          if (ids.has(tid)) entry.remoteCheckedAt = checkedAt
+          else if (complete && tracked.has(tid)) { entry.deletedAt = checkedAt; entry.deletedSource = 'space-list' }
         }
         save(s)
-        return { ok: true, ...(complete ? {} : { warning: '空间列表未完整读取，未将缺失记录判定为已删除。' }) }
+        return { ok: true, ...(complete || !remaining.size ? {} : { warning: '空间列表未完整读取，未将缺失记录判定为已删除。' }) }
       } catch (error) {
         return { ok: false, warning: '未能核对空间状态：' + error.message + '；保留原有记录。' }
       }
@@ -253,24 +262,27 @@ export function createQzone({ getConfig, onebot, hub, log, onDiary, pickImage, c
     if (retry && retry.at > Date.now()) return
     log.info(retry ? `写日记没成功，再试一次（第 ${retry.count + 1} 次）` : '到点了，写一篇空间日记')
     const r = await writeDiary()
+    // writeDiary() 自己会读改写 diary.json（发布成功后把这一篇 unshift 进 history），
+    // 这里必须重新读一次再写；否则会拿写日记之前那份旧快照整份覆盖，新记录就没了。
+    const latest = state()
     if (r && (r.ok || r.preview)) {
-      s.plan.done.push(due)
-      if (s.plan.retry) delete s.plan.retry[due]
-      save(s)
+      latest.plan.done.push(due)
+      if (latest.plan.retry) delete latest.plan.retry[due]
+      save(latest)
       return
     }
     // writeDiary 内部已经记过 warn；这里只负责重试节奏
     const count = (retry && retry.count || 0) + 1
     const delayMin = RETRY_DELAY_MIN[count - 1]
     if (!delayMin) {
-      s.plan.done.push(due)
-      if (s.plan.retry) delete s.plan.retry[due]
-      save(s)
+      latest.plan.done.push(due)
+      if (latest.plan.retry) delete latest.plan.retry[due]
+      save(latest)
       log.warn(`写日记连续失败 ${count} 次，今天这一篇先跳过`)
       return
     }
-    s.plan.retry = { ...(s.plan.retry || {}), [due]: { at: Date.now() + delayMin * 60_000, count } }
-    save(s)
+    latest.plan.retry = { ...(latest.plan.retry || {}), [due]: { at: Date.now() + delayMin * 60_000, count } }
+    save(latest)
     log.warn(`写日记失败，${delayMin} 分钟后再试（${r && r.message ? r.message : '未知错误'}）`)
   }
 

@@ -18,7 +18,7 @@ const PERSONA = 'dafeiyu', OTHER_PERSONA = 'beta-other'
 function moduleFixture(dir, id) {
   const path = join(dir, 'modules', id)
   mkdirSync(path, { recursive: true })
-  writeFileSync(join(path, 'index.mjs'), `export default { id: '${id}', setup(api) {
+  writeFileSync(join(path, 'index.mjs'), `export default { id: '${id}', platforms: ['*'], setup(api) {
     const events = []
     api.on('chat/delivery', event => events.push(event))
     return { core: api.core, events }
@@ -39,7 +39,7 @@ async function setup(t, { connect = false, safeMode = false } = {}) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
-    rmSync(root, { recursive: true, force: true })
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
   })
   for (const id of ['persona-memory', 'observer-one', 'observer-two']) moduleFixture(root, id)
   writeFileSync(join(root, 'config.json'), JSON.stringify({

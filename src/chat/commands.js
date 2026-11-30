@@ -6,15 +6,18 @@ import { policyFor } from './group-policy.js'
 import { dataDir, readJson, writeJson } from '../core/store.js'
 import { runGroupSettingsCommand } from './group-settings-command.js'
 import { runPermissionsCommand } from './permissions-command.js'
+import { resolveFriendTarget } from './access.js'
+import { sameChat } from '../gateway/address.js'
 
 /**
  * 解析命令：「/silent 30」→ { name: 'silent', arg: '30' }。不是命令返回 null。支持全角斜杠和中文别名。
  * extra：扩展模块加的命令 [{ name, aliases, desc, run }]，命中时返回 { name, arg, ext }；和内置同名时扩展的优先。
  */
-export function parseCommand(text, extra = []) {
+export function parseCommand(text, extra = [], opts = {}) {
   const m = String(text || '').trim().match(/^[/／]\s*([A-Za-z0-9一-龥_-]+)\s*([\s\S]*)$/)
   if (!m) return null
   const word = m[1].toLowerCase()
+  const hidden = opts?.hidden
   // 权限管理是保留命令，扩展模块不能抢占。
   if (word === '权限' || word === 'permissions' || word === 'perms') return { name: 'permissions', arg: m[2].trim() }
   if (word === 'groupsettings' || word.startsWith('群设置')) return { name: 'groupsettings', arg: (word === 'groupsettings' ? m[2] : m[1].slice(3) + ' ' + m[2]).trim() }
@@ -26,10 +29,11 @@ export function parseCommand(text, extra = []) {
     if (pre) return { name: c.name, arg: (m[1].slice(pre.length) + ' ' + m[2]).trim(), ext: c }
   }
   const name = ALIASES[word] || word
-  if (COMMANDS[name]) return { name, arg: m[2].trim() }
+  if (COMMANDS[name]) return hidden?.has?.(name) ? null : { name, arg: m[2].trim() }
   // 中文命令后面不加空格直接跟内容：「/记住我不吃香菜」
   const pre = Object.keys(ALIASES).filter((k) => /[一-龥]/.test(k) && word.startsWith(k)).sort((a, b) => b.length - a.length)[0]
-  return pre ? { name: ALIASES[pre], arg: (m[1].slice(pre.length) + ' ' + m[2]).trim() } : null
+  const preName = pre ? ALIASES[pre] : ''
+  return pre && (!hidden?.has?.(preName)) ? { name: preName, arg: (m[1].slice(pre.length) + ' ' + m[2]).trim() } : null
 }
 
 // Only command-shaped messages: ordinary paths, URLs and prose remain chat content.
@@ -55,6 +59,8 @@ const COMMANDS = {
   permissions: '主人私聊管理权限：/权限 查看用法',
   groupsettings: '主人私聊管理群发言和记忆：/群设置 查看用法',
   silent: '在这里闭嘴（可带分钟数，如 /silent 30；不带就一直到 /active）',
+  bind: '在已确认的私聊里取一次性绑定口令，用来把新平台账号绑到同一个人',
+  'bind-code': '在另一个平台的私聊里用 /bind-code 口令 完成绑定',
   active: '解除闭嘴；在群里还会接着参与话题一会儿',
   quiet: '这个群里只在被叫到时说话，不插话',
   chatty: '这个群里话多一点，更爱插话',
@@ -66,19 +72,24 @@ const COMMANDS = {
   mood: '看她现在的心情',
   diary: '马上写一篇空间日记',
   remember: '让她记住一件事，如 /remember 我不吃香菜',
-  speak: '管主动搭话白名单：/speak 看名单，/speak add QQ 号 加人，/speak del QQ 号 移除',
+  speak: '管主动搭话白名单：/speak 看名单，/speak add 对象地址 加人，/speak del 对象地址 移除',
   reset: '这个聊天重新开始（旧的对话在 DSH 侧栏里还能找回）',
   on: '打开总开关',
   off: '关掉总开关（之后除了命令什么都不回）',
 }
 
-export const commandList = (extra = []) => [
-  ...Object.entries(COMMANDS).map(([name, desc]) => ({ name, desc, aliases: Object.keys(ALIASES).filter((k) => ALIASES[k] === name && /[一-龥]/.test(k)) })),
+export const commandList = (extra = [], opts = {}) => [
+  ...Object.entries(COMMANDS)
+    .filter(([name]) => !opts?.hidden?.has?.(name))
+    .map(([name, desc]) => ({ name, desc, aliases: Object.keys(ALIASES).filter((k) => ALIASES[k] === name && /[一-龥]/.test(k)) })),
   ...extra.map((c) => ({ name: c.name, desc: c.desc || '', aliases: c.aliases || [], module: c.module || '' })),
 ]
 
-export function helpText(extra = []) {
-  return '主人命令（也可以用中文，如 /闭嘴 /说话）：\n' + Object.entries(COMMANDS).map(([k, v]) => `/${k}  ${v}`).join('\n')
+export function helpText(extra = [], opts = {}) {
+  return '主人命令（也可以用中文，如 /闭嘴 /说话）：\n' + Object.entries(COMMANDS)
+    .filter(([k]) => !opts?.hidden?.has?.(k))
+    .map(([k, v]) => `/${k}  ${v}`)
+    .join('\n')
     + (extra.length ? '\n扩展模块加的：\n' + extra.map((c) => `/${c.name}  ${c.desc || ''}`).join('\n') : '')
 }
 
@@ -130,7 +141,17 @@ export async function runCommand(cmd, msg, deps) {
     case 'permissions':
       return runPermissionsCommand(cmd.arg, msg, deps)
     case 'help':
-      return helpText(deps.extraCommands || [])
+      return helpText(deps.extraCommands || [], { hidden: deps.hidden })
+    case 'bind': {
+      if (!deps.identity) return '身份库还没准备好'
+      if (msg.kind !== 'private') return '绑定口令只能在私聊里取'
+      const owner = deps.identity.owner?.()
+      if (!owner) return '还没有主人，先在面板里认主'
+      const code = deps.identity.issueCode(owner)
+      return `绑定口令：${code}\n10 分钟内在新平台私聊发 /bind-code ${code}，只能用一次。`
+    }
+    case 'bind-code':
+      return '在私聊里发 /bind-code 六位口令'
     case 'silent': {
       const min = Math.max(0, Math.min(7 * 24 * 60, Number.parseInt(cmd.arg, 10) || 0))
       mutes.set(msg.chatId, min)
@@ -151,18 +172,23 @@ export async function runCommand(cmd, msg, deps) {
       const c = getConfig()
       const [verb = '', target = ''] = String(cmd.arg || '').split(/\s+/)
       const list = c.speakUp.allow || []
-      if (!verb) return list.length ? `主动搭话白名单：${list.join('、')}` : '主动搭话白名单是空的，用 /speak add QQ 号 加人'
-      const qq = target.replace(/\D/g, '')
-      if (!/^\d{5,}$/.test(qq) || !/^(add|加|添加|del|rm|删|删除|移除)$/.test(verb)) return '用法：/speak add QQ 号，或 /speak del QQ 号'
-      if (/^(add|加|添加)$/.test(verb)) {
-        if (list.includes(qq)) return `${qq} 已经在白名单里了`
-        // 要能聊得上：顺手加进私聊白名单
-        setConfig({ ...c, speakUp: { ...c.speakUp, allow: [...list, qq] }, allow: { ...c.allow, private: [...new Set([...c.allow.private, qq])] } })
-        return `好，以后也会主动找 ${qq}（对方要是她的好友才发得出去）`
+      if (!verb) return list.length ? `主动搭话白名单：${list.join('、')}` : '主动搭话白名单是空的，用 /speak add 对象地址（或 QQ 号） 加人'
+      const resolved = resolveFriendTarget(target)
+      if (!resolved || !/^(add|加|添加|del|rm|删|删除|移除)$/.test(verb)) return '用法：/speak add 对象地址，或 /speak del 对象地址'
+      const entry = resolved.legacy ? resolved.raw : resolved.canon
+      const matched = (x) => {
+        const cur = resolveFriendTarget(x)
+        return cur ? sameChat(cur.canon, resolved.canon) : String(x) === entry
       }
-      if (!list.includes(qq)) return `${qq} 不在白名单里`
-      setConfig({ ...c, speakUp: { ...c.speakUp, allow: list.filter((x) => x !== qq) } })
-      return `好，不再主动找 ${qq} 了`
+      if (/^(add|加|添加)$/.test(verb)) {
+        if (list.some(matched)) return `${entry} 已经在白名单里了`
+        // 要能聊得上：顺手加进私聊白名单
+        setConfig({ ...c, speakUp: { ...c.speakUp, allow: [...list, entry] }, allow: { ...c.allow, private: [...new Set([...c.allow.private, entry])] } })
+        return `好，以后也会主动找 ${entry}（对方需要能在该平台私聊收信）`
+      }
+      if (!list.some(matched)) return `${entry} 不在白名单里`
+      setConfig({ ...c, speakUp: { ...c.speakUp, allow: list.filter((x) => !matched(x)) } })
+      return `好，不再主动找 ${entry} 了`
     }
     case 'chatty':
       if (!inGroup) return '这个命令要在群里用'
@@ -218,7 +244,7 @@ export async function runCommand(cmd, msg, deps) {
       const request = parseSingRequest(cmd.arg)
       if (request.error) return request.error
       if (!request.song) return '唱哪首？比如 /sing 小幸运 田馥甄；只唱一段可加 开始=60 时长=30（秒）'
-      return deps.song.request({ ...request, chatId: msg.chatId }).message
+      return (await deps.song.request({ ...request, chatId: msg.chatId }, deps.ownerStillCurrent)).message
     }
     case 'mood':
       return mood ? `现在${mood.label()}` : '心情模块关着'
@@ -233,7 +259,8 @@ export async function runCommand(cmd, msg, deps) {
     case 'remember': {
       if (!memory) return '记忆模块关着'
       if (!cmd.arg) return '要我记住什么呀？比如 /remember 我不吃香菜'
-      const r = memory.add({ text: cmd.arg, aboutName: cfg.ownerName || '主人', about: cfg.ownerQQ, importance: 0.8, source: 'panel', chatId: msg.chatId })
+      const about = deps.identity?.owner?.() || msg.sender?.person || msg.person || msg.userId
+      const r = memory.add({ text: cmd.arg, aboutName: cfg.ownerName || '主人', about, importance: 0.8, source: 'panel', chatId: msg.chatId })
       if (r.ok) return '记住了'
       deps.log?.warn?.('记忆命令失败：', r.message)
       return '这次记忆保存未确认，请先在记忆面板查看；详细原因请主人查看本机日志。'

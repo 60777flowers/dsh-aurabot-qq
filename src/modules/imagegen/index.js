@@ -14,11 +14,18 @@ import { redact } from '../../core/redact.js'
 
 function reason(error) { if (error?.gifRequestError) return error.message; if (error?.imageStatus) return `接口返回 HTTP ${error.imageStatus}`; if (error?.imageNetworkFailure) return error.name === 'TimeoutError' ? '连接超时' : '连接失败'; const m = String(error?.message || ''); if (m.includes('不支持参考图')) return '该模型不支持参考图'; if (m.includes('登录')) return '订阅登录不可用'; return '生图请求失败' }
 
+export const toolAliases = Object.freeze({
+  qq_draw_image: 'draw_image',
+})
+
 export default {
   id: 'imagegen',
   name: '生图',
   version: '1.0.0',
-  description: '画一张图发到聊天里（qq_draw_image）',
+  api: 2,
+  platforms: ['*'],
+  toolAliases,
+  description: '画一张图发到聊天里（draw_image）',
   tab: 'imagegen',
   files: ['features/imagegen.js', 'features/image-format.js', 'features/image-shape.js', 'features/paintings.js', 'features/codex-auth.js', 'features/codex-image.js'],
   setup(api) {
@@ -40,9 +47,23 @@ export default {
     })
     const auth = gen.codexAuth
     api.onDispose?.(() => gen.dispose())
-    api.context?.(({ chat }) => {
-      if (!gen.enabled() || !privateCapabilityAllowed(api.config(), chat, 'image')) return ''
-      return '当前私聊对象已经获得主人的画图授权。对方请求画图时可以直接使用 qq_draw_image；之前说过的权限限制已更新，以当前授权为准。'
+    api.context?.(({ chat, level, sessionId }) => {
+      const cfg = api.config()
+      if (!gen.enabled() || !chat || chat.kind === 'system') return ''
+      const granted = privateCapabilityAllowed(cfg, chat, 'image')
+      const ownerRequest = Boolean(
+        level === 'full'
+        || (sessionId && (hub?.turnSendersAllOwner?.(sessionId) || (chat.kind === 'group' && hub?.turnDirectFromOwner?.(sessionId)))),
+      )
+      const canUse = !cfg.imageGen.ownerOnly || ownerRequest || granted
+      if (!canUse) return ''
+      const lines = [
+        '- 需要画图或按图改图时直接调 draw_image 工具，不要在正文里写 /draw 或 /draw_image 之类的斜杠命令。',
+      ]
+      if (granted) {
+        lines.push('- 当前私聊对象已经获得主人的画图授权。对方请求画图时可以直接使用 draw_image；之前说过的权限限制已更新，以当前授权为准。')
+      }
+      return lines.join('\n')
     })
     const accountAction = (fn) => async (req) => {
       if (req?.method !== 'POST' || !/^application\/json(?:\s*;|$)/i.test(String(req.headers?.['content-type'] || ''))) return { ok: false, message: '账号操作需要 POST JSON 请求' }
@@ -137,8 +158,8 @@ export default {
       return [...labeled, { type: 'text', text: '新画以请求者指定的人物或作品为准，旁人的图片只是聊天背景，不把其中的人物或外形写进新画。对方要照某张图画或修改它时，优先用目标图旁的 msg 编号；没有编号才用明确指向目标的 quote/last。要改的原图不明确或缺失时，请对方引用它，不能省略参考图生成一张新图来代替。' }]
     })
     api.tool(({ chat, sessionId }) => ((chat.kind !== 'system' && canDraw()) ? defineTool({
-      name: 'qq_draw_image',
-      description: '画一张或多张图并发到当前 QQ 聊天里。prompt 详细描述画面；可以用 image 参考当前聊天最近收到的图（last）、引用消息里的图（quote）或自己画作的文件名来改画；画自己时 image 填 self，优先参考人设图，不支持时按外貌文字生成；想同时参考多张图时用 images（最多 16 张，MiniMax H3 改画时最有用）；shape 可按用途选择方图、竖图、横图或宽幅；size 可显式指定常用尺寸（含 2K/4K），不填就沿用 shape / 面板默认；count 是本次画几张（1~10，仅 MiniMax H3 支持）。画好会直接发出去，并给你画作编号（换头像、收成表情时用这个编号）。回复里简单说一句就行。群聊和私聊都支持绘图，权限由工具按本轮请求检查。有新的明确绘图请求时应调用工具，不要沿用旧轮次的拒绝结论。失败时区分权限不足、缺少参考图和生成失败，按实际返回说明，不要把权限不足说成必须私聊。',
+      name: 'draw_image',
+      description: '画一张或多张图并发到当前聊天里。prompt 详细描述画面；可以用 image 参考当前聊天最近收到的图（last）、引用消息里的图（quote）或自己画作的文件名来改画；画自己时 image 填 self，优先参考人设图，不支持时按外貌文字生成；想同时参考多张图时用 images（最多 16 张，MiniMax H3 改画时最有用）；shape 可按用途选择方图、竖图、横图或宽幅；size 可显式指定常用尺寸（含 2K/4K），不填就沿用 shape / 面板默认；count 是本次画几张（1~10，仅 MiniMax H3 支持）。画好会直接发出去，并给你画作编号（换头像、收成表情时用这个编号）。回复里简单说一句就行。群聊和私聊都支持绘图，权限由工具按本轮请求检查。有新的明确绘图请求时应调用工具，不要沿用旧轮次的拒绝结论。失败时区分权限不足、缺少参考图和生成失败，按实际返回说明，不要把权限不足说成必须私聊。',
       properties: {
         prompt: str('画面描述'),
         format: { type: 'string', enum: ['static', 'gif'], description: '默认 static 静态图。只有对方明确要求 GIF、动图或让画面动起来时才用 gif（需面板开启），并在 prompt 描述动作和循环。普通画画、动态姿势仍用静态。GIF 默认小尺寸、8 帧约 1.6 秒，不要为普通回复擅自改成动图' },
@@ -150,6 +171,8 @@ export default {
         count: int('一次生成几张，1~10，默认 1；目前只有 MiniMax H3 接法支持多张'),
       },
       required: ['prompt', 'notice'],
+      // 慢工具：如果这次没有带 notice，由中枢用她这一轮自己写的正文补一条提示，不再发固定模板。
+      slow: true,
       // 能看图时把原图放进工具结果（image 块），她当轮就能看见自己画了什么
       render: drawResultBlocks,
       execute: async ({ prompt, format, shape, image, images, count, size, notice }) => {
@@ -170,18 +193,18 @@ export default {
           if (explicitRefs.length > limit) return { ok: false, message: `本次指定了 ${explicitRefs.length} 张参考图，当前接法${limit ? `最多支持 ${limit} 张` : '不支持参考图'}。未开始生成，也没有减少参考图或改用文字生成。` }
         }
         const text = typeof notice === 'string' ? notice.trim().slice(0, 200) : ''
-        // 画前提示是「她这个回合正在做的事」的进度说明，与最终回复是同一轮的产物。
-        // 显式声明 turnNotice：宿主据此在回合内直发（不经代发决断），否则慢工具兜底会在 1.5s 后
-        // 先把同一句发出去、9s 后代发决断再发一遍（2026-11-18 主人私聊实测）。
-        // 其余模块不声明这个标记，仍一律走代发决断。
-        const NOTICE_OPTS = { turnNotice: true }
-        let acknowledged = text ? await hub.sendText(chat.chatId, text, undefined, undefined, undefined, NOTICE_OPTS) : null
-        // 「正在做」提示已经以 notice 发出去了：立刻登记，hub 的慢工具兜底（1.5s 定时器）就不再发
-        // 她当轮正文——否则 notice 和兜底各发一遍，同样的话出现两次（2026-11-18 主人私聊实测）。
-        if (acknowledged && typeof hub.markSlowNotice === 'function') hub.markSlowNotice(sessionId)
+        const noticeOptions = { turnNotice: true }
+        let acknowledged = text ? await hub.sendText(chat.chatId, text, undefined, undefined, undefined, noticeOptions) : null
+        if (acknowledged) hub.markSlowNotice?.(sessionId)
         const simulatedNotice = () => acknowledged === null && Boolean(cfg.debug || cfg.dryRun)
-        if (!acknowledged && !simulatedNotice()) acknowledged = await hub.sendText(chat.chatId, '好，我来画。', undefined, undefined, undefined, NOTICE_OPTS)
-        if (!acknowledged && !simulatedNotice()) return { ok: false, message: '没能发送画图回复，请检查 QQ 网关' }
+        if (!acknowledged && !simulatedNotice() && !text) {
+          // 模板提示是她自己写的正文；没有 notice 时优先用它，绝不发「好，我来画」固定句。
+          const own = String(hub.toolTextOf?.(sessionId) || '').trim().slice(0, 200)
+          if (own) {
+            acknowledged = await hub.sendText(chat.chatId, own, undefined, undefined, undefined, noticeOptions)
+            if (acknowledged) hub.markSlowNotice?.(sessionId)
+          }
+        }
         const progress = async (error, retrying) => {
           const issue = reason(error); const facts = retrying ? '刚才失败，正在尝试下一个备用模型，结果尚未确定' : '生图最终失败，没有图片'
           const fallback = retrying ? '刚才没画出来，我换个模型再试试。' : '这次没画出来，我先停下了。'
@@ -236,12 +259,21 @@ export default {
         catch (error) { await progress(error, false); return { ok: false, message: `生图失败：${reason(error)}。已尝试告知对方，请结合情况回应，不要说画好了。` } }
         const bufs = (Array.isArray(buf) ? buf : [buf]).filter((item) => Buffer.isBuffer(item) && item.length)
         if (!bufs.length) { await progress(new Error('生图接口没有返回图片'), false); return { ok: false, message: '生图失败：生图接口没有返回图片。已尝试告知对方，请结合情况回应，不要说画好了。' } }
-        const sent = await hub.sendSegments(chat.chatId, bufs.map((item) => ({ type: 'image', data: { file: 'base64://' + item.toString('base64') } })), `[生图] ${String(prompt).slice(0, 30)}`)
+        const note = `[生图] ${String(prompt).slice(0, 30)}`
+        const imageParts = bufs.map((bytes) => ({
+          type: 'image',
+          base64: bytes.toString('base64'),
+          media: { bytes, mime: mimeOf(bytes), name: 'image.' + String(mimeOf(bytes)).split('/')[1] },
+        }))
+        const sent = typeof api.sendParts === 'function'
+          ? await api.sendParts(chat.chatId, imageParts, { note })
+          : await hub.sendSegments(chat.chatId, bufs.map((bytes) => ({ type: 'image', data: { file: 'base64://' + bytes.toString('base64') } })), note)
         // 调试 / 试运行下本来就不真发（sendSegments 只记日志、返回 null）：
         // 这一轮仍算画好了 —— 存盘、给编号、能看图，只是 QQ 里收不到；不能当失败。
         // 只有 null 才是“试运行/调试拦下”；明确的 false 仍按发送失败处理。
         const simulated = sent === null && Boolean(cfg.debug || cfg.dryRun)
-        if (!sent && !simulated) return { ok: false, message: '画好了，但没有发到 QQ（请检查网关）' }
+        const isQq = !api.platformOf || api.platformOf(chat.chatId) === 'qq'
+        if (!sent && !simulated) return { ok: false, message: isQq ? '画好了，但没有发到 QQ（请检查网关）' : '画好了，但没能发出去（请检查网关）' }
         const saved = bufs.map((item) => savePainting(item, String(prompt || ''))).filter(Boolean)
         for (const path of saved) api.log.debug(`生图已存盘：${path}`)
         try { const refNote = references.length ? `参考了${references.length === 1 ? '一张图' : references.length + ' 张图'}画了${bufs.length > 1 ? bufs.length + ' 张' : '一张'}` : (bufs.length > 1 ? `按提示词画了 ${bufs.length} 张` : '按提示词画了一张图'); memory.addEvent?.({ text: `${refNote}：${String(prompt).slice(0, 120)}（提示词不一定等于实际画面）`, about: chat.kind === 'private' ? chat.userId : '', tags: ['画画'], importance: 0.4 }) }
@@ -292,8 +324,8 @@ export default {
         if (animated) { out.format = 'gif'; out.frames = gifFrameCount(bufs[0]); out.message += `\n这是 GIF 动图（${out.frames} 帧）；若给了你预览，它只含第一帧，不代表完整动作。` }
         if (img) out.image = img
         if (indexes.length && saved.length) out.message += `\n画作编号 ${indexes.filter(Boolean).map((n) => '#' + n).join('、')}（想换头像、收成表情时用这个编号）`
-        if (simulated) out.message += '\n（试运行/调试：这些图没真发到 QQ，只在本地存下了）'
-        // 只有**图真的交给模型了**才把本地路径告诉她（#59）：收录表情包 / 存素材 / qq_add_sticker 用；
+        if (simulated) out.message += '\n（试运行/调试：这些图没真发出去，只在本地存下了）'
+        // 只有**图真的交给模型了**才把本地路径告诉她（#59）：收录表情包 / 存素材 / add_sticker 用；
         // 看不了图或开关关着时不给路径，免得她知道路径就去读图，绕开「不给看」的判断。
         if (shown && saved.length) out.message += `\n已保存到本机：${saved.join('、')}（要收录表情包、存素材时可以用这个路径）`
         return out

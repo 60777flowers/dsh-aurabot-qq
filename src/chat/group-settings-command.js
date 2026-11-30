@@ -3,6 +3,7 @@ import { randomInt } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isOwner, GROUP_RESPONSE_LABELS } from './access.js'
 import { DEFAULT_GROUP_POLICY } from './group-policy.js'
+import { parseChatId } from '../gateway/address.js'
 import { changePermissions } from './permission-policy.js'
 import { planGroupSettings, readSettings } from '../modules/contacts/group-settings.js'
 
@@ -83,9 +84,9 @@ function plan(cfg, request, ids) {
 }
 
 // 只关心会影响这批操作的设置；别的群或模型设置变化不造成冲突，也不会被覆盖。
-function baseline(cfg, ids) {
+function baseline(cfg, ids, owner) {
   const { overrides, moduleOnlyGroups, ...defaults } = cfg.group
-  return structuredClone({ owner: cfg.ownerQQ, defaults, enabled: cfg.enabled, dryRun: cfg.dryRun, debug: cfg.debug,
+  return structuredClone({ owner, defaults, enabled: cfg.enabled, dryRun: cfg.dryRun, debug: cfg.debug,
     memoryEnabled: cfg.memory.enabled,
     groups: ids.map(id => ({ id, moduleOnly: (moduleOnlyGroups || []).includes(id), override: overrides[id], allowed: cfg.allow.groups.includes(id), passive: cfg.memory.passiveGroups.includes(id) })) })
 }
@@ -163,8 +164,9 @@ function groupIds(ids) {
 }
 
 export async function runGroupSettingsCommand(arg, msg, deps) {
-  const { getConfig, setConfig, onebot, mutes } = deps
-  const allowed = () => msg?.kind === 'private' && isOwner(getConfig(), msg.userId) && (deps.ownerStillCurrent?.() ?? true)
+  const { getConfig, setConfig, mutes } = deps
+  const platform = msg?.platform || parseChatId(msg?.chatId)?.platform || parseChatId('private:0').platform
+  const allowed = () => msg?.kind === 'private' && isOwner(deps.identity, msg.userId, platform) && (deps.ownerStillCurrent?.() ?? true)
   if (!allowed()) return '群设置指令只能由主人私聊使用。'
   let session = sessions.get(getConfig)
   if (!session) { session = { serial: 0, pending: null }; sessions.set(getConfig, session) }
@@ -184,7 +186,7 @@ export async function runGroupSettingsCommand(arg, msg, deps) {
       if (pending.code !== request.code) return '确认码不匹配，未修改。请核对预览消息，或发 /群设置 取消。'
       session.pending = null // 一次性确认；失败也要先查设置，再重新发起，不能重放。
       const current = getConfig()
-      if (!isDeepStrictEqual(pending.base, baseline(current, pending.ids))) return '预览后相关设置已变化，未执行旧操作。请重新发修改指令。'
+      if (!isDeepStrictEqual(pending.base, baseline(current, pending.ids, deps.identity.owner()))) return '预览后相关设置已变化，未执行旧操作。请重新发修改指令。'
       if (current.dryRun || current.debug) return '试运行或调试中，未保存。'
       const result = plan(current, pending.request, pending.ids)
       if (result.changed) setConfig(result.next)
@@ -195,7 +197,7 @@ export async function runGroupSettingsCommand(arg, msg, deps) {
     let ids = request.ids
     if (!ids) {
       let rows
-      try { rows = await onebot.call('get_group_list', {}, { timeoutMs: 10000, retries: 0 }) }
+      try { rows = await deps.listJoinedGroups() }
       catch { return '暂时读不到所在群列表，本次未完成，未修改设置。稍后重试，或直接指定群号。' }
       if (!stillCurrent()) return '查询期间权限、开关或当前指令已变化，本次未继续。'
       if (!Array.isArray(rows) || rows.some(r => !r || !/^[1-9]\d{4,11}$/.test(String(r.group_id)))) return '群列表不完整，本次未完成，未修改设置。请稍后重试。'
@@ -222,7 +224,7 @@ export async function runGroupSettingsCommand(arg, msg, deps) {
     if (cfg.dryRun || cfg.debug) return '试运行或调试：仅预览，未保存。\n' + summary
     if (ids.length > 1 || request.target === '全部') {
       const code = String(randomInt(100000, 1000000))
-      session.pending = { code, ids, request, expires: Date.now() + TTL, base: baseline(cfg, ids) }
+      session.pending = { code, ids, request, expires: Date.now() + TTL, base: baseline(cfg, ids, deps.identity.owner()) }
       return `待确认，尚未修改。\n${summary}\n仅修改以上群号，不包含之后新加入的群。\n2 分钟内发送 /群设置 确认 ${code}\n放弃请发 /群设置 取消；新的修改指令会替换这次预览。`
     }
     setConfig(result.next)

@@ -1,13 +1,17 @@
 // QQ 开放平台官方 Bot 的 OpenID 绑定。
 //
 // C2C / 群 OpenID 不能通过 REST API 查询，只能从 QQ 网关事件里被动获取：
-// - 用户绑定：等待用户私聊机器人发送验证码（或 FRIEND_ADD 事件）；
-// - 群绑定：等待机器人被拉进群（GROUP_ADD_ROBOT）或在群里 @机器人 发送验证码。
+// - 用户绑定：等待用户私聊机器人发送完整验证码；
+// - 群绑定：等待机器人被拉进群后在面板确认候选，或在群里 @机器人 发送完整验证码。
 // 绑定流程和 BetterGenshinImpact 的 QqWebSocketHelper 保持同样的协议步骤，但使用 Node 原生 WebSocket。
-import { randomUUID } from 'node:crypto'
+import { createHash, randomInt, randomUUID } from 'node:crypto'
+import { NoticeHttpError, noticeRequest, trustedNoticeUrl } from './notice-http.js'
 
 const DEFAULT_INTENTS = 33554432 // 1 << 25：群聊 + C2C 事件
 const DEFAULT_TIMEOUT_MS = 60_000
+const RESULT_TTL_MS = 120_000
+const MAX_ACTIVE = 8
+const MAX_RECORDS = 64
 const DEFAULT_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
 const DEFAULT_API_BASE = 'https://api.sgroup.qq.com'
 
@@ -15,8 +19,11 @@ const asText = (v) => (typeof v === 'string' ? v : '')
 const asObject = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
 const cleanBase = (v, fallback) => String(v || fallback).trim().replace(/\/+$/, '')
 
+const identityKey = ({ appId, clientSecret, apiBase, tokenUrl }) => createHash('sha256')
+  .update(JSON.stringify([appId, clientSecret, cleanBase(apiBase, DEFAULT_API_BASE), String(tokenUrl || DEFAULT_TOKEN_URL).trim()])).digest('hex')
+
 function makeVerifyCode() {
-  return String(Math.floor(1000 + Math.random() * 9000))
+  return String(randomInt(100000, 1000000))
 }
 
 function messageText(event) {
@@ -38,6 +45,21 @@ export function createQqBindingManager({
   log = console,
 } = {}) {
   const bindings = new Map()
+  let disposed = false
+
+  function prune() {
+    const at = Number(now())
+    for (const [id, b] of bindings) if (b.finished && b.retainUntil <= at) bindings.delete(id)
+  }
+
+  function stopNetwork(b) {
+    b.controller.abort()
+    if (b.heartbeatTimer != null) clearIntervalImpl(b.heartbeatTimer)
+    if (b.timeoutTimer != null) clearTimeoutImpl(b.timeoutTimer)
+    const socket = b.socket
+    b.socket = b.heartbeatTimer = b.timeoutTimer = null
+    try { socket?.close?.() } catch {}
+  }
 
   function snapshot(b) {
     return {
@@ -46,6 +68,7 @@ export function createQqBindingManager({
       status: b.status,
       code: b.code,
       openId: b.openId || '',
+      candidateOpenId: b.candidateOpenId || '',
       message: b.message || '',
       expiresAt: b.expiresAt,
     }
@@ -54,52 +77,46 @@ export function createQqBindingManager({
   function finish(b, status, patch = {}) {
     if (b.finished) return
     b.finished = true
-    if (b.heartbeatTimer) clearIntervalImpl(b.heartbeatTimer)
-    if (b.timeoutTimer) clearTimeoutImpl(b.timeoutTimer)
-    try { b.socket?.close?.() } catch (error) {}
-    Object.assign(b, { status, ...patch })
+    b.retainUntil = Number(now()) + RESULT_TTL_MS
+    Object.assign(b, { status, code: '', candidateOpenId: '', ...patch })
+    stopNetwork(b)
     if (status === 'success') log.info?.(`[qq-bind] ${b.type} OpenID 绑定成功`)
     else if (status === 'error') log.warn?.(`[qq-bind] ${b.type} OpenID 绑定失败：${b.message}`)
-    else log.info?.(`[qq-bind] ${b.type} OpenID 绑定${status === 'cancelled' ? '已取消' : '结束'}`)
-  }
-
-  async function fetchJson(url, options = {}, timeoutMs = 15_000) {
-    const controller = new AbortController()
-    const timer = setTimeoutImpl(() => controller.abort(), timeoutMs)
-    try {
-      const res = await fetchImpl(url, { ...options, signal: controller.signal })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return await res.json()
-    } finally {
-      clearTimeoutImpl(timer)
-    }
+    else if (status !== 'candidate') log.info?.(`[qq-bind] ${b.type} OpenID 绑定${status === 'cancelled' ? '已取消' : '结束'}`)
   }
 
   async function run(binding, opts) {
     try {
       const tokenUrl = String(opts.tokenUrl || DEFAULT_TOKEN_URL).trim()
-      const apiBase = cleanBase(opts.apiBase, DEFAULT_API_BASE)
-      const tokenData = await fetchJson(tokenUrl, {
+      const apiBase = trustedNoticeUrl(cleanBase(opts.apiBase, DEFAULT_API_BASE))
+      const request = { timeoutMs: 15_000, fetchImpl, signal: binding.controller.signal }
+      const tokenData = await noticeRequest(tokenUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ appId: opts.appId, clientSecret: opts.clientSecret }),
-      })
+      }, request)
+      if (binding.finished) return
       const accessToken = asText(tokenData?.access_token)
-      if (!accessToken) throw new Error('QQ 开放平台没有返回 access_token')
+      if (!accessToken) throw new NoticeHttpError('QQ 开放平台没有返回 access_token')
 
-      const gatewayData = await fetchJson(`${apiBase}/gateway`, {
+      const gatewayData = await noticeRequest(`${apiBase.href.replace(/\/+$/, '')}/gateway`, {
         headers: { authorization: `QQBot ${accessToken}` },
-      })
-      const gatewayUrl = asText(gatewayData?.url)
-      if (!gatewayUrl) throw new Error('QQ 开放平台没有返回 WebSocket 网关地址')
-
-      const socket = new WebSocketImpl(gatewayUrl)
+      }, request)
+      if (binding.finished) return
+      const gatewayUrl = trustedNoticeUrl(gatewayData?.url, 'wss:')
+      const officialHosts = ['api.sgroup.qq.com', 'sandbox.api.sgroup.qq.com']
+      if (gatewayUrl.host !== apiBase.host && !(officialHosts.includes(apiBase.host) && officialHosts.includes(gatewayUrl.host))) {
+        throw new NoticeHttpError('QQ 网关地址与配置的 API 主机不匹配')
+      }
+      const socket = new WebSocketImpl(gatewayUrl.href)
       binding.socket = socket
       let opened = false
       let ready = false
+      let identified = false
       let lastSeq = 0
 
       socket.addEventListener('open', () => {
+        if (binding.finished) return
         opened = true
         binding.message = 'QQ 网关已连接，正在鉴权…'
       })
@@ -107,7 +124,9 @@ export function createQqBindingManager({
       socket.addEventListener('message', (event) => {
         if (binding.finished) return
         let payload
-        try { payload = JSON.parse(messageText(event)) } catch (error) { return }
+        const text = messageText(event)
+        if (text.length > 64_000) return
+        try { payload = JSON.parse(text) } catch { return }
         if (!payload || typeof payload !== 'object') return
         if (Number.isFinite(Number(payload.s))) lastSeq = Number(payload.s)
 
@@ -120,21 +139,22 @@ export function createQqBindingManager({
           return
         }
         if (payload.op === 10) {
-          const interval = Number(payload.d?.heartbeat_interval) || 45_000
+          if (identified || !opened) return
+          identified = true
+          const interval = Math.min(120_000, Math.max(1000, Number(payload.d?.heartbeat_interval) || 45_000))
+          const send = (frame) => {
+            try { socket.send(JSON.stringify(frame)) }
+            catch { finish(binding, 'error', { message: 'QQ 网关发送出错' }) }
+          }
           binding.heartbeatTimer = setIntervalImpl(() => {
-            if (!binding.finished && opened && socket.readyState === 1) {
-              socket.send(JSON.stringify({ op: 1, d: lastSeq || null }))
-            }
+            if (!binding.finished && socket.readyState === 1) send({ op: 1, d: lastSeq || null })
           }, interval)
-          socket.send(JSON.stringify({
-            op: 2,
-            d: { token: `QQBot ${accessToken}`, intents: DEFAULT_INTENTS, shard: [0, 1] },
-          }))
+          send({ op: 2, d: { token: `QQBot ${accessToken}`, intents: DEFAULT_INTENTS, shard: [0, 1] } })
           return
         }
         if (payload.op !== 0) return
 
-        if (payload.t === 'READY') {
+        if (payload.t === 'READY' && identified) {
           if (ready) return
           ready = true
           binding.status = 'waiting'
@@ -146,30 +166,22 @@ export function createQqBindingManager({
         if (!ready) return
 
         const data = asObject(payload.d)
+        const openIdOf = (value) => /^[A-Za-z0-9_-]{1,300}$/.test(asText(value)) ? value : ''
         if (binding.type === 'user') {
-          if (payload.t === 'C2C_MESSAGE_CREATE') {
-            const openId = asText(data.author?.user_openid)
-            if (openId && asText(data.content).includes(binding.code)) {
-              finish(binding, 'success', { openId, message: '绑定成功' })
-            }
-          } else if (payload.t === 'FRIEND_ADD') {
-            const openId = asText(data.openid)
-            if (openId) finish(binding, 'success', { openId, message: '绑定成功' })
+          const openId = openIdOf(data.author?.user_openid)
+          if (payload.t === 'C2C_MESSAGE_CREATE' && openId && asText(data.content).trim() === binding.code) {
+            finish(binding, 'success', { openId, message: '绑定成功' })
           }
           return
         }
-
+        const groupOpenId = openIdOf(data.group_openid)
         if (payload.t === 'GROUP_AT_MESSAGE_CREATE' || payload.t === 'GROUP_MESSAGE_CREATE') {
-          const groupOpenId = asText(data.group_openid)
-          const matched = asText(data.content).includes(binding.code)
-          if (groupOpenId && matched) finish(binding, 'success', { openId: groupOpenId, message: '群绑定成功' })
-          else if (groupOpenId) binding.message = matched ? '已收到群消息，但没有群 OpenID，请重试' : '验证码不匹配，请发送当前显示的验证码'
+          const text = asText(data.content).trim().replace(/^<@!?[A-Za-z0-9_-]+>\s*/, '')
+          if (groupOpenId && text === binding.code) finish(binding, 'success', { openId: groupOpenId, message: '群绑定成功' })
           return
         }
-        if (payload.t === 'GROUP_ADD_ROBOT') {
-          const groupOpenId = asText(data.group_openid)
-          if (groupOpenId) finish(binding, 'success', { openId: groupOpenId, message: '群绑定成功' })
-          else binding.message = '已收到机器人入群事件，但没有群 OpenID，请重试'
+        if (payload.t === 'GROUP_ADD_ROBOT' && groupOpenId) {
+          finish(binding, 'candidate', { candidateOpenId: groupOpenId, message: '收到入群事件，请核对群 OpenID 后确认' })
         }
       })
 
@@ -180,13 +192,22 @@ export function createQqBindingManager({
         if (!binding.finished) finish(binding, 'error', { message: 'QQ 网关关闭了连接' })
       })
     } catch (error) {
-      finish(binding, 'error', { message: String(error?.message || error) })
+      finish(binding, 'error', { message: error instanceof NoticeHttpError ? error.message : '无法连接 QQ 网关' })
     }
   }
 
   function start({ type = 'user', appId, clientSecret, tokenUrl, apiBase, timeoutMs } = {}) {
     const kind = type === 'group' ? 'group' : 'user'
+    prune()
+    if (disposed) return { ok: false, message: 'QQ 绑定服务已关闭' }
+    if ([...bindings.values()].filter(b => !b.finished || b.status === 'candidate').length >= MAX_ACTIVE) {
+      return { ok: false, message: '正在处理的 QQ 绑定过多，请先取消或稍后重试' }
+    }
+    if (bindings.size >= MAX_RECORDS) {
+      for (const [id, b] of bindings) if (b.finished && b.status !== 'candidate') { bindings.delete(id); break }
+    }
     if (!appId || !clientSecret) return { ok: false, message: '请先填写 QQ AppID 和 AppSecret' }
+    const duration = Math.min(DEFAULT_TIMEOUT_MS, Math.max(1, Number(timeoutMs) || DEFAULT_TIMEOUT_MS))
     const id = randomUUID()
     const binding = {
       id,
@@ -195,8 +216,10 @@ export function createQqBindingManager({
       code: makeVerifyCode(),
       openId: '',
       message: '正在连接 QQ 网关…',
-      expiresAt: Number(now()) + (Number(timeoutMs) || DEFAULT_TIMEOUT_MS),
+      expiresAt: Number(now()) + duration,
       finished: false,
+      controller: new AbortController(),
+      identity: identityKey({ appId, clientSecret, apiBase, tokenUrl }),
       socket: null,
       heartbeatTimer: null,
       timeoutTimer: null,
@@ -208,23 +231,46 @@ export function createQqBindingManager({
           ? '绑定超时，请在 60 秒内将机器人加入群聊，或在群里 @机器人 发送验证码'
           : '绑定超时，请在 60 秒内私聊机器人发送验证码',
       })
-    }, Number(timeoutMs) || DEFAULT_TIMEOUT_MS)
+    }, duration)
     void run(binding, { appId, clientSecret, tokenUrl, apiBase })
     return { ok: true, id, binding: snapshot(binding) }
   }
 
   function status(id) {
+    prune()
     const binding = bindings.get(String(id || ''))
     return binding ? { ok: true, binding: snapshot(binding) } : { ok: false, message: '绑定流程不存在或已过期' }
   }
 
   function cancel(id) {
+    prune()
     const binding = bindings.get(String(id || ''))
     if (!binding) return { ok: false, message: '绑定流程不存在或已过期' }
-    if (binding.finished) return { ok: true, binding: snapshot(binding) }
-    finish(binding, 'cancelled', { message: '已取消绑定' })
+    if (binding.status === 'candidate') Object.assign(binding, { status: 'cancelled', candidateOpenId: '', message: '已取消绑定' })
+    else finish(binding, 'cancelled', { message: '已取消绑定' })
     return { ok: true, binding: snapshot(binding) }
   }
 
-  return { start, status, cancel, _bindings: bindings }
+  function confirm(id, candidateOpenId) {
+    prune()
+    const b = bindings.get(String(id || ''))
+    if (b?.status !== 'candidate' || !candidateOpenId || candidateOpenId !== b.candidateOpenId) {
+      return { ok: false, message: '待确认的群已变化或过期，请重新绑定' }
+    }
+    Object.assign(b, { status: 'success', openId: b.candidateOpenId, candidateOpenId: '', message: '群绑定成功' })
+    return { ok: true, binding: snapshot(b) }
+  }
+
+  function matches(id, type, openId, config) {
+    prune()
+    const b = bindings.get(String(id || ''))
+    return b?.status === 'success' && b.type === type && b.openId === openId && b.identity === identityKey(config || {})
+  }
+
+  function dispose() {
+    disposed = true
+    for (const b of bindings.values()) finish(b, 'cancelled')
+    bindings.clear()
+  }
+  return { start, status, cancel, confirm, matches, dispose }
 }

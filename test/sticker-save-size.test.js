@@ -73,7 +73,7 @@ function fixture({ recent = [], uploadBytes = 0 } = {}) {
 test('#332 超过 5MB 的表情也能存进库（以前卡在 5MB 硬上限）', async () => {
   const big = pngOf(7 * 1024 * 1024, 3) // 7MB > 旧的 5MB 上限
   const f = fixture({ recent: [{ userId: OWNER, seg: segOf(big) }] })
-  const r = await f.tool('qq_save_sticker').execute({ name: '大动图' })
+  const r = await f.tool('save_sticker').execute({ name: '大动图' })
   assert.equal(r.ok, true, JSON.stringify(r))
   assert.equal(f.store.library().items.at(-1).bytes, big.length, '存下来的是原件，不是缩图')
 })
@@ -93,7 +93,7 @@ test('#332 真的超限时，错误信息要说清多大、上限多少（不再
 test('#332 下载失败的原因会带回给模型（以前这里没 try，异常被压成三个字）', async () => {
   // 段里给一个取不到的地址：工具应该回「这张表情下载失败了：…」，而不是让异常冒出去变成空话
   const f = fixture({ recent: [{ userId: OWNER, seg: { type: 'image', data: { file: 'not-a-real-path-' + Date.now() } } }] })
-  const r = await f.tool('qq_save_sticker').execute({})
+  const r = await f.tool('save_sticker').execute({})
   assert.equal(r.ok, false)
   assert.match(String(r.message), /下载失败|取不到/, '要说明是哪一步失败：' + JSON.stringify(r))
 })

@@ -5,12 +5,25 @@
 
 import { randomUUID } from 'node:crypto'
 import { open, mkdir, readdir, rename, rm } from 'node:fs/promises'
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib'
 import { homedir } from 'node:os'
-import { join, parse, relative } from 'node:path'
+import { dirname, join, parse, relative } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { dataDir, dshHome } from './store.js'
-import { captureMemoryBackup, MEMORY_FILES } from '../features/memory-store.js'
+import { captureMemoryBackup, MEMORY_FILES, readMemoryDatabase } from '../features/memory-store.js'
+import { captureIdentityBackup, IDENTITY_FILE, IDENTITY_FILES } from '../gateway/identity-store.js'
+import { createIdentity } from '../gateway/identity.js'
+import { enumeratePeopleFromState } from '../features/memory.js'
+import {
+  BACKUP_JOURNAL_FILE,
+  LOCAL_RECOVERY_STATE_PATHS,
+  bumpDataEpoch,
+  findActiveMigrationTxns,
+  readDataEpoch,
+  readJsonSafe,
+  writeJsonAtomicFsync,
+} from './qq-gateway-migration.js'
 
 const MANIFEST = 'aurabot-backup.json'
 const SCHEMA = 1
@@ -26,10 +39,13 @@ const STORE_EXT = /\.(png|jpe?g|gif|webp|mp3|mp4|m4a|ogg|opus|webm|zip|7z|rar|pt
  * 不进备份的东西。logs、缓存没有价值；edge-profile 是浏览器资料，登录态绑定这台电脑，
  * 带过去也用不了。市场模块不打包，恢复后按名单重新下载。
  */
-const SKIP = ['backups', '.restore', '.restore-sessions', '.restore-pending.json', '.restore-modules.json', 'logs', 'tmp', 'voice-cache', 'archive-cache', 'douyin/edge-profile']
-// 仅配置备份：媒体不进包，但保留体积很小的聊天流水和当前工作区 DSH 会话
+const GATEWAY_IDENTITY_FILES = IDENTITY_FILES.map((name) => 'gateway/' + name)
+const RESULT_FILE = '.restore-result.json'
+const REBUILD_NOTICE = '身份表是重建的，非 QQ 平台的绑定需要重新做'
+let cachedRestoreResult = null
+const SKIP = ['backups', '.restore', '.restore-sessions', '.restore-pending.json', '.restore-modules.json', RESULT_FILE, 'logs', 'tmp', 'voice-cache', 'archive-cache', 'douyin/edge-profile', ...LOCAL_RECOVERY_STATE_PATHS]
 const CONFIG_ONLY_SKIP = ['imagegen', 'stickers', 'bili-shots', 'douyin', 'video-out']
-// 记忆库在根目录（数据归属人格），其他人格的在 persona-data/<id>/，两处一样对待
+// 仅配置备份：媒体不进包，但保留体积很小的聊天流水和当前工作区 DSH 会话
 const memoryPrefix = (rel) => rel.match(/^persona-data\/[^/]+\//)?.[0] || ''
 const memoryRel = (rel) => rel.slice(memoryPrefix(rel).length)
 const skipped = (rel) => SKIP.some((s) => rel === s || rel.startsWith(s + '/')) || rel.split('/').includes('node_modules') || rel.endsWith('.tmp') || memoryRel(rel) === 'memory.sqlite-shm' || memoryRel(rel).startsWith('memory.sqlite.migrating')
@@ -197,8 +213,8 @@ function centralHeader(entry) {
 }
 
 /** 打包数据目录，返回 { file, name, files, bytes, skipped }。configOnly = 只带配置/记忆/人格等文本数据，不带媒体、聊天流水和 DSH 会话。 */
-export async function createBackup({ version = '', workspaceDir = '', now = new Date(), onProgress = () => {}, configOnly = false } = {}) {
-  const root = dataDir()
+export async function createBackup({ version = '', workspaceDir = '', now = new Date(), onProgress = () => {}, configOnly = false, root: customRoot = '' } = {}) {
+  const root = customRoot || dataDir()
   await mkdir(root, { recursive: true })
   const data = dataBoundary(root)
   checkPath(data, 'backups', { directory: true, create: true })
@@ -217,9 +233,12 @@ export async function createBackup({ version = '', workspaceDir = '', now = new 
   const memoryRoots = ['', ...new Set(walked.map(({ rel }) => memoryPrefix(rel)).filter(Boolean))]
   for (const prefix of memoryRoots) for (const rel of MEMORY_FILES) checkPath(data, prefix + rel)
   const memoryFiles = memoryRoots.flatMap((prefix) => [...captureMemoryBackup(join(data.root, prefix))].map(([rel, captured]) => [prefix + rel, captured]))
-  const files = walked.filter(({ rel }) => !MEMORY_FILES.includes(memoryRel(rel)) && !LEGACY_LIFE_TEMP.some((pattern) => pattern.test(rel)))
+  for (const rel of GATEWAY_IDENTITY_FILES) checkPath(data, rel)
+  const identityFiles = captureIdentityBackup(join(data.root, 'gateway'))
+  const files = walked.filter(({ rel }) => !MEMORY_FILES.includes(memoryRel(rel)) && !GATEWAY_IDENTITY_FILES.includes(rel) && !LEGACY_LIFE_TEMP.some((pattern) => pattern.test(rel)))
   const queue = files.map((entry) => ({ base: data, entry, name: 'data/' + entry.rel }))
   for (const [rel, captured] of memoryFiles) queue.push({ name: 'data/' + rel, captured })
+  for (const [rel, captured] of identityFiles) queue.push({ name: 'data/gateway/' + rel, captured })
   const sessionFiles = []
   if (workspaceDir && existsSync(dshHome())) {
     const home = dataBoundary(dshHome())
@@ -404,6 +423,7 @@ let restoreInProgress = false
 
 async function withRestoreStage(run) {
   if (restoreInProgress) throw new Error('另一个备份正在暂存')
+  if (readBackupRestoreJournal()?.corrupt) throw new Error('备份恢复日志损坏，请先核对并处理日志')
   restoreInProgress = true
   try { return await run() } finally { restoreInProgress = false }
 }
@@ -453,6 +473,13 @@ function publishStage(data, job) {
 }
 
 async function stageBackup(path, received) {
+  if (findActiveMigrationTxns(dataDir()).length) {
+    throw Object.assign(new Error('默认 QQ 正在迁移中，暂不允许暂存备份恢复'), { code: 'QQ_MIGRATION_ACTIVE' })
+  }
+  const activeJournal = readBackupRestoreJournal(dataDir())
+  if (activeJournal && (activeJournal.state === 'moving' || activeJournal.state === 'moved')) {
+    throw Object.assign(new Error('备份恢复正在进行中，暂不允许重新暂存'), { code: 'BACKUP_RESTORE_ACTIVE' })
+  }
   const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (received ? (constants.O_NOFOLLOW ?? 0) : 0)
   const fh = await open(path, flags)
   let data
@@ -466,6 +493,10 @@ async function stageBackup(path, received) {
     const head = entries.find((entry) => entry.name === MANIFEST)
     if (!head) throw new Error('这不是 Aurabot 的备份文件')
     if (!entries.some((entry) => entry.name === 'data/config.json')) throw new Error('备份里没有配置文件')
+    const hasMemory = entries.some((entry) => entry.name === 'data/memory.sqlite' || entry.name === 'data/memories.json')
+    const hasIdentity = entries.some((entry) => entry.name === 'data/gateway/' + IDENTITY_FILE)
+    if (!hasMemory && hasIdentity) throw new Error('备份里只有身份库没有记忆库，无法单独恢复这组数据')
+    const identityMissing = Boolean(hasMemory && !hasIdentity)
     const manifest = JSON.parse((await readEntry(fh, head)).toString('utf8'))
     if (manifest.schema !== SCHEMA || manifest.app !== 'aurabot') throw new Error('这个备份的格式认不出来，先更新插件')
     const { createdAt, version, dataDir: oldData, home, workspaceDir, platform, market = [], sessions = 0 } = manifest
@@ -494,11 +525,11 @@ async function stageBackup(path, received) {
     const pending = job + '/pending.json'
     const { file, key } = await openCheckedOutput(data, pending)
     try {
-      await file.writeFile(JSON.stringify({ at: Date.now(), files, createdAt, version, dataDir: oldData, home, workspaceDir, platform, market, sessions }, null, 2))
+      await file.writeFile(JSON.stringify({ at: Date.now(), files, createdAt, version, dataDir: oldData, home, workspaceDir, platform, market, sessions, identityMissing }, null, 2))
     } finally { await file.close() }
     verifyFile(data, { rel: pending, key })
     publishStage(data, job)
-    return { ok: true, files, createdAt, version, platform, market, sessions, skipped: manifest.skipped || [] }
+    return { ok: true, files, createdAt, version, platform, market, sessions, identityMissing, skipped: manifest.skipped || [] }
   } catch (error) {
     keepJob = error.code === 'RESTORE_ROLLBACK_FAILED'
     throw error
@@ -550,15 +581,19 @@ function moveChecked(source, file, destination, rel, directory = false) {
   return { rel, key: moved.key }
 }
 
-function runRestoreMoves(run) {
+function runRestoreMoves(run, { onStep = null } = {}) {
   const moved = []
   const move = (source, file, destination, rel, directory = false) => {
+    const step = { source, file, destination, rel, directory }
+    onStep?.('before-move', step)
     const placed = moveChecked(source, file, destination, rel, directory)
     moved.push({ source, file, destination, placed, directory })
+    onStep?.('after-move', step, placed)
   }
   try {
     run(move)
   } catch (error) {
+    if (error?.code === 'SIMULATED_CRASH') throw error
     const failed = []
     for (const step of moved.reverse()) {
       try { moveChecked(step.destination, step.placed, step.source, step.file.rel, step.directory) }
@@ -573,17 +608,21 @@ function runRestoreMoves(run) {
   }
 }
 
-function finalConfig(data, file, info, root, workspaceDir) {
+function finalConfig(data, file, info, root, workspaceDir, { restoreIdentity = false } = {}) {
   const original = readFileSync(verifyFile(data, file).path, 'utf8')
   const esc = (s) => JSON.stringify(s).slice(1, -1)
   const adjusted = info.dataDir && info.dataDir !== root ? original.replaceAll(esc(info.dataDir), esc(root)) : original
   const parsed = JSON.parse(adjusted)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('备份配置格式无效')
   // Restoring an archive must not restore an earlier owner's authorization revision.
-  const revoked = Object.hasOwn(parsed, 'ownerAuthorization')
-  if (revoked) delete parsed.ownerAuthorization
+  let changed = Object.hasOwn(parsed, 'ownerAuthorization')
+  if (changed) delete parsed.ownerAuthorization
+  if (!restoreIdentity && Object.hasOwn(parsed, 'ownerPersonId') && !existsSync(join(root, 'gateway', IDENTITY_FILE))) {
+    delete parsed.ownerPersonId
+    changed = true
+  }
   if (workspaceDir) return JSON.stringify({ ...parsed, workspaceDir }, null, 2)
-  if (revoked) return JSON.stringify(parsed, null, 2)
+  if (changed) return JSON.stringify(parsed, null, 2)
   return adjusted === original ? null : adjusted
 }
 
@@ -592,12 +631,289 @@ function preparedFile(data, rel, content) {
   return { rel, key: checkPath(data, rel).key }
 }
 
+function readMemoryStateForIdentityRebuild(root) {
+  const sqliteFile = join(root, 'memory.sqlite')
+  if (existsSync(sqliteFile)) {
+    let db
+    try {
+      db = new DatabaseSync(sqliteFile)
+      return readMemoryDatabase(db)
+    } finally {
+      try { db?.close() } catch {}
+    }
+  }
+  const jsonFile = join(root, 'memories.json')
+  if (!existsSync(jsonFile)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(jsonFile, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function rebuildIdentityFromRestoredMemory(root) {
+  const state = readMemoryStateForIdentityRebuild(root)
+  if (!state) return 0
+  const numbers = enumeratePeopleFromState(state).filter((id) => /^\d+$/.test(id))
+  const identity = createIdentity({ dataDir: join(root, 'gateway') })
+  const res = identity.importLegacyQQ(numbers)
+  return res.added + res.existing
+}
+
+/** 恢复后按实际落盘身份库同步或清理 config.json 的 ownerPersonId（绝不沿用错配或旧代次授权）。 */
+function syncRestoredOwnerPersonId(root) {
+  const gwIdentityFile = join(root, 'gateway', IDENTITY_FILE)
+  let currentOwner = ''
+  if (existsSync(gwIdentityFile)) {
+    try { currentOwner = createIdentity({ dataDir: join(root, 'gateway') }).owner() || '' } catch {}
+  }
+  try {
+    const cfgPath = join(root, 'config.json')
+    const currentCfg = JSON.parse(readFileSync(cfgPath, 'utf8'))
+    if (!currentCfg || typeof currentCfg !== 'object' || Array.isArray(currentCfg)) return
+    const prevPid = String(currentCfg.ownerPersonId || '').trim()
+    if (currentOwner) {
+      if (prevPid === currentOwner) return
+      currentCfg.ownerPersonId = currentOwner
+    } else if (Object.hasOwn(currentCfg, 'ownerPersonId')) {
+      delete currentCfg.ownerPersonId
+    } else {
+      return
+    }
+    writeFileSync(cfgPath, JSON.stringify(currentCfg, null, 2))
+  } catch {}
+}
+
+/** 最近一次恢复的结构化结果（含旧备份重建身份表时的明确提示）。 */
+export function lastRestoreResult(root = dataDir()) {
+  const file = join(root, RESULT_FILE)
+  try {
+    if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {}
+  return cachedRestoreResult
+}
+
+export function readBackupRestoreJournal(root = dataDir()) {
+  const file = join(root, BACKUP_JOURNAL_FILE)
+  if (!existsSync(file)) return null
+  const j = readJsonSafe(file, null)
+  if (!j || typeof j !== 'object' || Array.isArray(j) || j.corrupt
+    || !['prepared', 'moving', 'moved', 'committed', 'rolled-back'].includes(j.state)) {
+    return { version: 1, state: 'corrupt', corrupt: true }
+  }
+  return j
+}
+
+/** 区分备份恢复是「未开始搬移」还是「搬移途中中断 / 已搬待提交」，供启动恢复门决策。 */
+export function inspectBackupRestoreState(root = dataDir()) {
+  const journal = readBackupRestoreJournal(root)
+  const pending = readJsonSafe(join(root, '.restore-pending.json'), null)
+  if (journal) {
+    if (journal.corrupt || journal.state === 'corrupt') {
+      return { state: 'backup-journal-corrupt', corrupt: true, journal, pending, canQuarantine: !hasRestoreArtifacts(root) && !restoreInProgress }
+    }
+    if (journal.state === 'moving') {
+      return { state: 'backup-moving', journal, pending }
+    }
+    if (journal.state === 'moved') {
+      return { state: 'backup-moved', journal, pending }
+    }
+  }
+  if (pending) {
+    return { state: 'backup-not-started', journal, pending }
+  }
+  return { state: 'idle', journal, pending: null }
+}
+
+function hasRestoreArtifacts(root) {
+  try {
+    return readdirSync(root).some((name) => name === '.restore' || name === '.restore-sessions'
+      || name === '.restore-pending.json' || name.startsWith('.restore-stage-') || name.startsWith('.restore-apply-'))
+  } catch {
+    return true
+  }
+}
+
+/** 保留损坏的本机日志供排查。还有暂存或搬移文件时，保留原恢复状态。 */
+export function quarantineCorruptBackupJournal(root = dataDir()) {
+  const state = inspectBackupRestoreState(root)
+  if (state.state !== 'backup-journal-corrupt') {
+    throw Object.assign(new Error('当前没有损坏的备份恢复日志'), { code: 'BACKUP_JOURNAL_NOT_CORRUPT' })
+  }
+  if (!state.canQuarantine) {
+    throw Object.assign(new Error('仍有备份恢复文件，请先在本机核对恢复状态'), { code: 'BACKUP_RESTORE_FILES_PRESENT' })
+  }
+  const data = dataBoundary(root)
+  const { info, key } = checkPath(data, BACKUP_JOURNAL_FILE)
+  if (!info) throw unsafePath(BACKUP_JOURNAL_FILE)
+  const savedName = `backup-restore-journal.corrupt-${randomUUID()}.json`
+  moveChecked(data, { rel: BACKUP_JOURNAL_FILE, key }, data, 'backups/' + savedName)
+  return savedName
+}
+
+function finalizeMovedRestore(root, data, journal, { onStep = null, homeRoot = dshHome() } = {}) {
+  if (journal.hasSessions) {
+    try {
+      if (checkPath(data, '.restore-sessions', { directory: true }).info) removeChecked(data, '.restore-sessions', true)
+    } catch {}
+  }
+  try {
+    if (checkPath(data, '.restore', { directory: true }).info) removeChecked(data, '.restore', true)
+  } catch {}
+  let identityRebuilt = false
+  let rebuiltPeople = 0
+  let notice = ''
+  if (journal.restoreMemory && !journal.restoreIdentity) {
+    rebuiltPeople = rebuildIdentityFromRestoredMemory(root)
+    identityRebuilt = true
+    notice = REBUILD_NOTICE
+  }
+  syncRestoredOwnerPersonId(root)
+  onStep?.('before-epoch', journal)
+  const epochRes = bumpDataEpoch(root, journal.txnId)
+  journal.dataEpoch = epochRes.epoch
+  writeJsonAtomicFsync(join(root, BACKUP_JOURNAL_FILE), journal)
+  onStep?.('after-epoch', journal)
+
+  cachedRestoreResult = {
+    files: Number(journal.fileCount) || 0,
+    memoryRestored: Boolean(journal.restoreMemory),
+    identityRestored: Boolean(journal.restoreIdentity),
+    identityRebuilt,
+    rebuiltPeople,
+    notice,
+  }
+  if (notice) writeFileSync(join(root, RESULT_FILE), JSON.stringify(cachedRestoreResult, null, 2))
+  else rmSync(join(root, RESULT_FILE), { force: true })
+
+  journal.state = 'committed'
+  writeJsonAtomicFsync(join(root, BACKUP_JOURNAL_FILE), journal)
+  onStep?.('committed', journal)
+  if (journal.job) {
+    try { removeChecked(data, journal.job, true) } catch {}
+  }
+  rmSync(join(root, BACKUP_JOURNAL_FILE), { force: true })
+  return Number(journal.fileCount) || 0
+}
+
+function movePlainWithExdevFallback(fromPath, toPath) {
+  mkdirSync(dirname(toPath), { recursive: true })
+  try {
+    renameSync(fromPath, toPath)
+  } catch (error) {
+    if (error?.code !== 'EXDEV') throw error
+    if (lstatSync(fromPath).isDirectory()) {
+      cpSync(fromPath, toPath, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
+      rmSync(fromPath, { recursive: true, force: true })
+    } else {
+      copyFileSync(fromPath, toPath, constants.COPYFILE_EXCL)
+      rmSync(fromPath)
+    }
+  }
+}
+
+/**
+ * 恢复在文件搬移阶段中断的备份：
+ * - state='moving' 支持 action='rollback'，按持久化 undo 列表逆序退回原数据；
+ * - state='moved' 支持 action='continue'，补齐身份重建与 epoch 提交。
+ */
+export function recoverBackupRestore(root = dataDir(), { action = 'rollback', homeRoot = dshHome() } = {}) {
+  const journalFile = join(root, BACKUP_JOURNAL_FILE)
+  const journal = readBackupRestoreJournal(root)
+  if (!journal) return { ok: true, state: 'idle' }
+  const data = dataBoundary(root)
+
+  if (journal.state === 'prepared' || journal.state === 'committed' || journal.state === 'rolled-back') {
+    if (journal.job) { try { removeChecked(data, journal.job, true) } catch {} }
+    rmSync(journalFile, { force: true })
+    return { ok: true, state: 'idle' }
+  }
+
+  if (journal.state === 'moved') {
+    if (action !== 'continue') {
+      throw Object.assign(new Error('备份文件已全部替换，仅支持继续完成提交'), { code: 'BACKUP_RESTORE_ALREADY_MOVED', journal })
+    }
+    const files = finalizeMovedRestore(root, data, journal, { homeRoot })
+    return { ok: true, state: 'committed', files }
+  }
+
+  if (journal.state === 'moving') {
+    if (action !== 'rollback') {
+      throw Object.assign(new Error('搬移中断状态仅支持回滚到原数据'), { code: 'BACKUP_ROLLBACK_REQUIRED', journal })
+    }
+    const undoList = Array.isArray(journal.undo) ? [...journal.undo].reverse() : null
+    if (!undoList || journal.ambiguous) {
+      throw Object.assign(new Error('撤销日志不完整或状态不明，需人工核对恢复'), { code: 'BACKUP_ROLLBACK_AMBIGUOUS', journal })
+    }
+    let reverted = 0
+    for (const step of undoList) {
+      const srcRoot = step.srcKind === 'home' ? homeRoot : root
+      const destRoot = step.destKind === 'home' ? homeRoot : root
+      const fromPath = join(srcRoot, step.fromRel)
+      const toPath = join(destRoot, step.toRel)
+      const hasFrom = existsSync(fromPath)
+      const hasTo = existsSync(toPath)
+      try {
+        if (!hasFrom && hasTo) {
+          movePlainWithExdevFallback(toPath, fromPath)
+          reverted++
+        } else if (hasFrom && hasTo) {
+          // 跨卷复制在删源文件前崩溃：源文件仍完整，清掉目标上的半成品。
+          rmSync(toPath, { recursive: step.directory, force: true })
+          reverted++
+        } else if (!hasFrom && !hasTo && step.done) {
+          throw new Error(`撤销条目缺失源与目标：${step.fromRel} -> ${step.toRel}`)
+        }
+      } catch (error) {
+        journal.ambiguous = true
+        journal.rollbackError = error?.message || String(error)
+        writeJsonAtomicFsync(journalFile, journal)
+        throw Object.assign(new Error(`备份回滚失败，数据完整性无法确认：${journal.rollbackError}`), {
+          code: 'BACKUP_ROLLBACK_AMBIGUOUS',
+          journal,
+          cause: error,
+        })
+      }
+    }
+    journal.state = 'rolled-back'
+    writeJsonAtomicFsync(journalFile, journal)
+    if (journal.job) { try { removeChecked(data, journal.job, true) } catch {} }
+    rmSync(journalFile, { force: true })
+    return { ok: true, state: 'rolled-back', reverted }
+  }
+
+  throw Object.assign(new Error(`未知备份恢复日志状态：${journal.state}`), { code: 'BACKUP_ROLLBACK_AMBIGUOUS', journal })
+}
+
 /** 启动时、读配置之前应用暂存备份。 */
-export function applyPendingRestore(now = Date.now()) {
+export function applyPendingRestore(now = Date.now(), { root: customRoot = '', onStep = null } = {}) {
   if (restoreInProgress) throw new Error('另一个备份正在暂存')
-  const root = dataDir()
+  const root = customRoot || dataDir()
   if (!existsSync(root)) return 0
   const data = dataBoundary(root)
+  const journalFile = join(root, BACKUP_JOURNAL_FILE)
+  const existingJournal = readBackupRestoreJournal(root)
+  if (existingJournal) {
+    if (existingJournal.corrupt || existingJournal.state === 'corrupt') {
+      throw Object.assign(new Error('备份恢复日志已损坏，需先人工确认或清理'), {
+        code: 'BACKUP_JOURNAL_CORRUPT',
+        journal: existingJournal,
+      })
+    }
+    if (existingJournal.state === 'moving') {
+      throw Object.assign(new Error('备份恢复在文件搬移途中中断，需先完成恢复或回滚'), {
+        code: 'BACKUP_RESTORE_MOVING',
+        journal: existingJournal,
+      })
+    }
+    if (existingJournal.state === 'moved') {
+      return finalizeMovedRestore(root, data, existingJournal, { onStep })
+    }
+    if (existingJournal.job) { try { removeChecked(data, existingJournal.job, true) } catch {} }
+    rmSync(journalFile, { force: true })
+  }
+
   const pendingRel = '.restore-pending.json'
   const pending = checkPath(data, pendingRel)
   if (!pending.info) return 0
@@ -607,10 +923,14 @@ export function applyPendingRestore(now = Date.now()) {
   const config = files.find(({ rel }) => rel === 'config.json')
   if (!config) throw unsafePath('config.json')
   // 备份里带了哪几个记忆库（根目录、persona-data/<id>/）：这些库的主库、WAL、SHM、JSON 整组换掉
-  const restoreMemory = new Set(files.filter(({ rel }) => ['memory.sqlite', 'memories.json'].includes(memoryRel(rel))).map(({ rel }) => memoryPrefix(rel)))
-  const restoredMemory = (rel) => MEMORY_FILES.includes(memoryRel(rel)) && restoreMemory.has(memoryPrefix(rel))
+  const restoreMemoryRoots = new Set(files.filter(({ rel }) => ['memory.sqlite', 'memories.json'].includes(memoryRel(rel))).map(({ rel }) => memoryPrefix(rel)))
+  const restoredMemory = (rel) => MEMORY_FILES.includes(memoryRel(rel)) && restoreMemoryRoots.has(memoryPrefix(rel))
   const targets = new Set(files.map(({ rel }) => rel))
-  for (const prefix of restoreMemory) for (const rel of MEMORY_FILES) targets.add(prefix + rel)
+  for (const prefix of restoreMemoryRoots) for (const rel of MEMORY_FILES) targets.add(prefix + rel)
+  const restoreMemory = restoreMemoryRoots.size > 0
+  const restoreIdentity = files.some(({ rel }) => rel === 'gateway/' + IDENTITY_FILE)
+  if (!restoreMemory && restoreIdentity) throw new Error('暂存的恢复内容里只有身份库没有记忆库，无法恢复')
+  if (restoreMemory) for (const rel of GATEWAY_IDENTITY_FILES) targets.add(rel)
   const modulesRel = '.restore-modules.json'
   if (info.market?.length) targets.add(modulesRel)
 
@@ -622,21 +942,43 @@ export function applyPendingRestore(now = Date.now()) {
     if (current.info) originals.set(rel, { rel, key: current.key })
   }
   const sessions = planSessionRestore(data, info)
-  const configText = finalConfig(data, config.file, info, root, sessions?.target)
+  const configText = finalConfig(data, config.file, info, root, sessions?.target, { restoreIdentity })
   const job = '.restore-apply-' + randomUUID() + '.tmp'
   mkdirSync(checkPath(data, job, { directory: true }).path, { mode: 0o700 })
+  const txnId = randomUUID()
+  const journal = {
+    version: 1,
+    txnId,
+    state: 'prepared',
+    keep,
+    job,
+    restoreMemory,
+    restoreIdentity,
+    hasSessions: Boolean(sessions),
+    fileCount: files.length,
+    undo: [],
+    dataEpoch: readDataEpoch(root).epoch,
+    startedAt: now,
+  }
   let keepJob = false
+  let keepJournal = false
   try {
+    writeJsonAtomicFsync(journalFile, journal)
+    onStep?.('prepared', journal)
     if (configText !== null) config.file = preparedFile(data, job + '/config.json', configText)
     const modules = info.market?.length ? preparedFile(data, job + '/modules.json', JSON.stringify(info.market)) : null
+    journal.state = 'moving'
+    writeJsonAtomicFsync(journalFile, journal)
+    onStep?.('moving', journal)
     runRestoreMoves((move) => {
       const saveOriginal = (rel) => {
         const current = originals.get(rel)
         if (current) move(data, current, data, keep + '/' + rel)
       }
-      for (const prefix of restoreMemory) for (const rel of MEMORY_FILES) saveOriginal(prefix + rel)
+      for (const prefix of restoreMemoryRoots) for (const rel of MEMORY_FILES) saveOriginal(prefix + rel)
+      if (restoreMemory) for (const rel of GATEWAY_IDENTITY_FILES) saveOriginal(rel)
       for (const { file, rel } of files) {
-        if (!restoredMemory(rel)) saveOriginal(rel)
+        if (!restoredMemory(rel) && !(restoreMemory && GATEWAY_IDENTITY_FILES.includes(rel))) saveOriginal(rel)
         move(data, file, data, rel)
       }
       if (sessions?.target) {
@@ -651,12 +993,41 @@ export function applyPendingRestore(now = Date.now()) {
       }
       // 最后移走待恢复标记，之后的清理失败不改变已提交的恢复结果。
       move(data, { rel: pendingRel, key: pending.key }, data, job + '/committed.json')
+    }, {
+      onStep(evt, step) {
+        if (evt === 'before-move') {
+          const entry = {
+            srcKind: step.source === data ? 'data' : 'home',
+            destKind: step.destination === data ? 'data' : 'home',
+            fromRel: step.file.rel,
+            toRel: step.rel,
+            directory: Boolean(step.directory),
+            done: false,
+          }
+          journal.undo.push(entry)
+          writeJsonAtomicFsync(journalFile, journal)
+          onStep?.('before-move', { journal, step: entry })
+        } else if (evt === 'after-move') {
+          const last = journal.undo[journal.undo.length - 1]
+          if (last) last.done = true
+          writeJsonAtomicFsync(journalFile, journal)
+          onStep?.('after-move', { journal, step: last })
+        }
+      },
     })
-    if (sessions) removeChecked(data, '.restore-sessions', true)
-    removeChecked(data, '.restore', true)
-    return files.length
+    journal.state = 'moved'
+    writeJsonAtomicFsync(journalFile, journal)
+    onStep?.('moved', journal)
+    return finalizeMovedRestore(root, data, journal, { onStep })
   } catch (error) {
-    keepJob = error.code === 'RESTORE_ROLLBACK_FAILED'
+    const crashed = error?.code === 'SIMULATED_CRASH' || error?.code === 'RESTORE_ROLLBACK_FAILED'
+    keepJob = crashed || journal.state === 'moved' || journal.state === 'committed'
+    keepJournal = crashed || journal.state === 'moved'
+    if (!keepJournal) {
+      journal.state = 'rolled-back'
+      try { writeJsonAtomicFsync(journalFile, journal) } catch {}
+      rmSync(journalFile, { force: true })
+    }
     throw error
   } finally {
     if (!keepJob) removeChecked(data, job, true)
@@ -693,6 +1064,10 @@ export function setPendingModules(list) {
 
 export function cancelRestore() {
   if (restoreInProgress) throw new Error('另一个备份正在暂存')
+  const j = readBackupRestoreJournal(dataDir())
+  if (j && (j.corrupt || j.state === 'moving' || j.state === 'moved')) {
+    throw Object.assign(new Error('备份搬移正在恢复或待确认，禁止直接取消暂存'), { code: 'BACKUP_RESTORE_ACTIVE' })
+  }
   rmSync(stageDir(), { recursive: true, force: true })
   rmSync(sessionStage(), { recursive: true, force: true })
   rmSync(pendingFile(), { force: true })
@@ -742,4 +1117,63 @@ export function stageReceivedBackup(buf, name = 'incoming.zip') {
       } catch { /* 身份变化时保留供核对。 */ }
     }
   })
+}
+
+/**
+ * 为「同时改写记忆库和身份库」的操作创建成组快照，供运行期失败立即整组回退或撤销使用。
+ * 快照放在 `<root>/backups/paired-<tag>-.../`（已在 SKIP 内，不污染正式备份流）。
+ */
+export function createPairedBackup({ root = dataDir(), tag = 'paired', now = new Date() } = {}) {
+  mkdirSync(root, { recursive: true })
+  const memoryFiles = captureMemoryBackup(root)
+  const gatewayDir = join(root, 'gateway')
+  const identityFiles = captureIdentityBackup(gatewayDir)
+  const stamp = now.toISOString().replace(/[-:.]/g, '').replace('T', '-').slice(0, 15)
+  const snapDir = join(root, 'backups', `paired-${String(tag || 'paired').replace(/[^a-zA-Z0-9_-]/g, '')}-${stamp}-${randomUUID().slice(0, 8)}`)
+  mkdirSync(join(snapDir, 'memory'), { recursive: true })
+  mkdirSync(join(snapDir, 'gateway'), { recursive: true })
+  for (const [rel, buf] of memoryFiles) writeFileSync(join(snapDir, 'memory', rel), buf, { mode: 0o600 })
+  for (const [rel, buf] of identityFiles) writeFileSync(join(snapDir, 'gateway', rel), buf, { mode: 0o600 })
+  const manifest = {
+    at: now.getTime(),
+    tag,
+    memoryFiles: [...memoryFiles.keys()],
+    identityFiles: [...identityFiles.keys()],
+  }
+  writeFileSync(join(snapDir, 'manifest.json'), JSON.stringify(manifest, null, 2), { mode: 0o600 })
+  return { dir: snapDir, ...manifest }
+}
+
+function replaceGroupFiles(targetDir, allowedFiles, sourceDir, savedNames) {
+  const payload = new Map()
+  for (const rel of savedNames) {
+    if (!allowedFiles.includes(rel)) throw unsafePath(rel)
+    payload.set(rel, readFileSync(join(sourceDir, rel)))
+  }
+  const staged = new Map()
+  try {
+    mkdirSync(targetDir, { recursive: true })
+    for (const [rel, buf] of payload) {
+      const tmp = join(targetDir, `.${rel}.restore-${process.pid}-${randomUUID().slice(0, 8)}.tmp`)
+      writeFileSync(tmp, buf, { mode: 0o600 })
+      staged.set(rel, tmp)
+    }
+    for (const rel of allowedFiles) rmSync(join(targetDir, rel), { force: true })
+    for (const [rel, tmp] of staged) renameSync(tmp, join(targetDir, rel))
+  } finally {
+    for (const tmp of staged.values()) rmSync(tmp, { force: true })
+  }
+}
+
+/** 从成组快照整组回退记忆库与身份库，并清掉运行期缓存。 */
+export function restorePairedBackup(snapshot, { root = dataDir(), memory = null } = {}) {
+  const snapDir = typeof snapshot === 'string' ? snapshot : snapshot?.dir
+  if (!snapDir || !existsSync(join(snapDir, 'manifest.json'))) throw new Error('成组备份不存在或已损坏')
+  const manifest = JSON.parse(readFileSync(join(snapDir, 'manifest.json'), 'utf8'))
+  const memList = Array.isArray(manifest.memoryFiles) ? manifest.memoryFiles : []
+  const idList = Array.isArray(manifest.identityFiles) ? manifest.identityFiles : []
+  replaceGroupFiles(root, MEMORY_FILES, join(snapDir, 'memory'), memList)
+  replaceGroupFiles(join(root, 'gateway'), IDENTITY_FILES, join(snapDir, 'gateway'), idList)
+  memory?.invalidateCache?.()
+  return { ok: true, memoryFiles: memList.length, identityFiles: idList.length }
 }

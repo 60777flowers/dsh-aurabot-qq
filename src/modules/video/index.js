@@ -8,18 +8,22 @@
 
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { extname, isAbsolute, join } from 'node:path'
+import { basename, extname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { dataDir } from '../../core/store.js'
 import { fetchGuarded } from '../../core/net.js'
 import { findFfmpeg } from '../../core/img.js'
 import { askModel, canSeeImages } from '../../core/llm.js'
 import { privateCapabilityAllowed } from '../../chat/access.js'
+import { parseChatId } from '../../gateway/address.js'
 import { defineTool, str } from '../../tools/tools.js'
 
 /** 脚本的返回值统一成文件路径：字符串或 { file }。 */
 export const videoFile = (r) => String(typeof r === 'string' ? r : r?.file || '').trim()
 
+export const toolAliases = Object.freeze({
+  qq_generate_video: 'generate_video',
+})
 export const MINIMAX_MODELS = ['MiniMax-H3', 'MiniMax-H3-Highspeed', 'MiniMax-H3-Lite', 'MiniMax-H3-Max']
 export const RESOLUTIONS = ['480P', '768P', '2K']
 export const RATIOS = ['16:9', '9:16', '4:3', '3:4', '1:1', '21:9', 'adaptive']
@@ -274,7 +278,10 @@ export default {
   id: 'video',
   name: '生视频',
   version: '1.1.0',
-  description: '生成视频并发到聊天：本地脚本 / MiniMax / 自定义异步任务（qq_generate_video）',
+  api: 3,
+  platforms: ['*'],
+  toolAliases,
+  description: '生成并发送视频：本地脚本、MiniMax 或自定义异步接口（generate_video）',
   setup(api) {
     const { hub, local } = api.core
     const cfg = () => api.config()
@@ -298,22 +305,64 @@ export default {
       pending.delete(chatId)
     }
 
-    api.context?.(({ chat }) => {
-      const parts = []
-      if (ready() && privateCapabilityAllowed(cfg(), chat, 'video')) parts.push('当前私聊对象已经获得主人的视频生成授权。对方请求生成视频时可以使用 qq_generate_video，以当前授权为准。')
+    api.context?.(({ chat, level, sessionId }) => {
+      if (!ready() || !chat || chat.kind === 'system') return ''
+      const granted = privateCapabilityAllowed(api.config(), chat, 'video')
+      const ownerRequest = Boolean(
+        level === 'full'
+        || (sessionId && hub?.turnSendersAllOwner?.(sessionId)),
+      )
+      if (!ownerRequest && !granted) return ''
+      const lines = [
+        '- 需要生成视频时直接调 generate_video 工具，不要在正文里写 /video 或 /generate_video 之类的斜杠命令。',
+      ]
+      if (granted) {
+        lines.push('- 当前私聊对象已经获得主人的视频生成授权。对方请求生成视频时可以使用 generate_video，以当前授权为准。')
+      }
       const mine = last.get(String(chat?.chatId || ''))
       if (mine && Date.now() - mine.at < 30 * 60_000) {
-        parts.push(`你刚在这里做了一段 ${mine.seconds} 秒的视频，你抽帧看过画面：${mine.desc}\n（这是你自己的记忆，聊到相关话题可以自然地提，别假装没看过，也别逐字复述。）`)
+        lines.push(`你刚在这里做了一段 ${mine.seconds} 秒的视频，你抽帧看过画面：${mine.desc}\n（这是你自己的记忆，聊到相关话题可以自然地提，别假装没看过，也别逐字复述。）`)
       }
-      return parts.join('\n')
+      return lines.join('\n')
     })
 
+    async function sendPart(chatId, file, part, note) {
+      if (typeof api.sendParts === 'function') {
+        const res = await api.sendParts(chatId, [part], { note, throwOnError: true, timeoutMs: 120_000 })
+        if (res?.degraded?.some((d) => String(d).startsWith(`${part.type} dropped`))) {
+          throw new Error(`${part.type} 能力不可用（${res.degraded.join('; ')}）`)
+        }
+        return res
+      }
+      if (part.type === 'video') {
+        return await hub.sendSegments(chatId, [{ type: 'video', data: { file: pathToFileURL(file).href } }], note, { throwOnError: true, timeoutMs: 120_000 })
+      }
+      return await hub.sendFile(chatId, file)
+    }
+
     async function deliver(chatId, file) {
+      const name = basename(String(file || '')) || 'video.mp4'
+      const caps = typeof api.caps === 'function' ? api.caps(chatId) : null
+      const videoPart = { type: 'video', media: { path: file, name } }
+      const filePart = { type: 'file', media: { path: file, name } }
+      if (caps && !caps.video) {
+        if (!caps.file) throw new Error('当前平台不支持发送视频或文件')
+        api.log.warn('当前平台不支持按视频发送，改发文件')
+        await sendPart(chatId, file, filePart, '[视频文件]')
+        return
+      }
       try {
-        await hub.sendSegments(chatId, [{ type: 'video', data: { file: pathToFileURL(file).href } }], '[视频]', { throwOnError: true, timeoutMs: 120_000 })
+        await sendPart(chatId, file, videoPart, '[视频]')
       } catch (error) {
+        if (caps && !caps.file) throw error
         api.log.warn('按视频发送失败，改发文件：', error.message)
-        await hub.sendFile(chatId, file)
+        if (caps) {
+          await sendPart(chatId, file, filePart, '[视频文件]')
+        } else if (typeof hub?.sendFile === 'function' && (typeof api.platformOf !== 'function' || !api.platformOf(chatId) || api.platformOf(chatId) === 'qq')) {
+          await hub.sendFile(chatId, file)
+        } else {
+          await sendPart(chatId, file, filePart, '[视频文件]')
+        }
       }
     }
 
@@ -391,14 +440,14 @@ export default {
 
     api.rule(() => (ready()
       ? [
-        '- 你能用 qq_generate_video 生成视频，主人和已授权的私聊对象可以使用。生成本身很慢，开始前先告诉对方要等多久；做好会自动发出来，不用再发一次。',
+        '- 你能用 generate_video 生成视频，主人和已授权的私聊对象可以使用。生成本身很慢，开始前先告诉对方要等多久；做好会自动发出来，不用再发一次。',
         v().confirm === false ? '' : '- 生成前系统会先把视频描述发给对方确认，对方回「确认」才会真的生成；不要自己连续调用两次。',
         '- 对方给了参考图时，把图片地址或本机绝对路径放进 image 参数，会作为首帧。',
       ].filter(Boolean)
       : []))
 
     api.tool(({ chat, sessionId }) => (ready() && chat.kind !== 'system' ? defineTool({
-      name: 'qq_generate_video',
+      name: 'generate_video',
       description: '生成一段视频，做好后自动发到当前聊天。很慢，开始前先告诉对方要等。主人和已授权的私聊对象可以使用。',
       properties: {
         prompt: str('视频内容描述（场景、镜头、主体、光线、风格）'),
@@ -408,11 +457,19 @@ export default {
       required: ['prompt'],
       execute: async ({ prompt, seconds, image }) => {
         if (!hub.turnSendersAllOwner(sessionId) && !privateCapabilityAllowed(cfg(), chat, 'video')) return { ok: false, message: '你还没有获得视频生成权限' }
+        const caps = typeof api.caps === 'function' ? api.caps(chat.chatId) : null
+        if (caps && !caps.video && !caps.file) return { ok: false, message: '当前平台不支持发送视频或文件' }
         const text = String(prompt || '').trim()
         if (!text) return { ok: false, message: '要生成什么内容？' }
         if (running || pending.has(chat.chatId)) return { ok: false, message: '上一段视频还在生成，等它好了再说' }
 
-        const args = { prompt: await enhance(text), seconds: Math.max(4, Math.min(15, Math.round(Number(seconds) || 5))), image: image ? String(image) : '' }
+        const reference = String(image || '').trim()
+        if (isAbsolute(reference)) {
+          if (!/\.(?:jpe?g|png|webp|gif)$/i.test(reference)) return { ok: false, message: '参考图只支持 JPEG、PNG、WebP 或 GIF 文件' }
+          try { hub.checkSendableFile(cfg(), reference) }
+          catch { return { ok: false, message: '参考图不在允许的文件目录内，或超过文件大小上限' } }
+        }
+        const args = { prompt: await enhance(text), seconds: Math.max(4, Math.min(15, Math.round(Number(seconds) || 5))), image: reference }
         if (v().confirm === false) {
           generate(chat.chatId, args).catch(() => {})
           return { ok: true, message: '开始生成了，做好会自动发到这里。告诉对方要等一阵子，这一轮不用再发视频。' }
@@ -432,7 +489,8 @@ export default {
       if (!chatId || !pending.has(chatId)) return false
       const item = pending.get(chatId)
       const mine = String(msg.userId || '') === item.userId
-      if (!mine && !api.isOwner?.(msg.userId) && !hub.turnSendersAllOwner?.(msg.sessionId)) return false
+      const owner = Boolean(api.isOwner?.(msg.userId, msg.platform || parseChatId(chatId)?.platform) || hub.turnSendersAllOwner?.(msg.sessionId))
+      if (!mine && !owner) return false
       const text = String(msg.text || '').trim()
       if (CANCEL_RE.test(text)) {
         clearPending(chatId)
@@ -441,6 +499,10 @@ export default {
       }
       if (!CONFIRM_RE.test(text)) return false
       clearPending(chatId)
+      if (!owner && !privateCapabilityAllowed(cfg(), msg, 'video')) {
+        await hub.sendText(chatId, '视频生成授权已经失效').catch(() => {})
+        return true
+      }
       generate(chatId, item.args).catch(() => {})
       return true
     })

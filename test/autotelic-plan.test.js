@@ -133,7 +133,7 @@ function fakeTurns({ intentRaw, gateRaw }) {
 
 async function tmpDecisionFile(t) {
   const dir = mkdtempSync(join(tmpdir(), 'autotelic-plan-'))
-  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  t.after(async () => { try { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {} })
   return join(dir, 'decisions.jsonl')
 }
 

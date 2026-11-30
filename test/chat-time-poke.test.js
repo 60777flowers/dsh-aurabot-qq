@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 import { normalize } from '../src/core/config.js'
 import { currentTimeLine } from '../src/chat/time-context.js'
+import { makeTestIdentity } from './helpers/identity.js'
 
 const root = mkdtempSync(join(tmpdir(), 'aurabot-time-poke-'))
 process.env.AURABOT_WORKSPACE = join(root, 'workspace')
@@ -48,8 +49,9 @@ function setup(t, { brain = async () => '收到啦', hooks, patch = {}, call, se
     voice: { enabled: false }, stickers: { enabled: false, collect: false, reactChance: 0 },
     model: { vision: 'on' }, ...patch })
   const fake = createFakeDsh({ brain })
+  const identity = makeTestIdentity(cfg.ownerQQ || OWNER)
   const calls = []
-  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, hooks,
+  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, hooks, identity, routeOwner: identity.routeOwner, defaultPlatform: 'qq',
     log: Object.fromEntries(['info', 'warn', 'error', 'debug'].map(k => [k, (...args) => fake.logs.push(args.join(' '))])),
     onebot: { connected: true, async call(action, params) {
       calls.push({ action, params })
@@ -64,7 +66,7 @@ function setup(t, { brain = async () => '收到啦', hooks, patch = {}, call, se
     else process.env.AURABOT_DATA_DIR = previous
   })
   const sent = () => calls.filter(c => c.action === 'send_private_msg' || c.action === 'send_group_msg')
-  return { hub, fake, cfg, calls, sent }
+  return { hub, fake, cfg, calls, sent, identity }
 }
 
 // P5：原「重启后从聊天流水恢复主动搭话计时」用例随 companion 删除——聊天流水恢复

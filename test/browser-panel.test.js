@@ -8,7 +8,7 @@ const config = readFileSync(new URL('../src/core/config.js', import.meta.url), '
 
 test('浏览器页接上了页签、导航、组件、路由和脏检查', () => {
   assert.ok(client.includes("{ id: 'browser', label: '浏览器' }"), '缺浏览器页签')
-  assert.ok(client.includes("tabs: ['connect', 'model', 'access', 'browser', 'security'"), '浏览器页要注册在系统组（排在安全防护前）')
+  assert.ok(client.includes("tabs: ['platforms', 'model', 'access', 'browser', 'tools', 'security'"), '浏览器页要注册在系统组（排在工具和安全防护前）')
   assert.ok(client.includes('local: LocalApi, browser: Browser,'), '组件表缺 browser → Browser')
   assert.ok(client.includes('function Browser({ st, draft, setDraft })'), '缺 Browser 组件')
   assert.ok(client.includes("browser: '浏览器 侧边"), '搜索索引缺浏览器关键词')

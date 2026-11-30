@@ -15,11 +15,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 let createPurpose
+let makeTestIdentity
 const OWNER = '10000001'
 
 before(async () => {
   process.env.AURABOT_DATA_DIR = mkdtempSync(join(tmpdir(), 'aurabot-carrier-'))
   ;({ createPurpose } = await import('../src/purpose/module.js'))
+  ;({ makeTestIdentity } = await import('./helpers/identity.js'))
 })
 
 beforeEach(() => {
@@ -64,10 +66,13 @@ function runPurpose(hub, pet, extPurpose = {}, extOverrides = {}) {
     speakUp: { enabled: true, awakeFrom: 0, awakeTo: 24, idleMinutes: 30, maxPerDay: 10 },
     ext: { purpose: { enabled: true, minMaterials: 0, ...extPurpose }, pet: { ...extOverrides } },
   }
+  const identity = makeTestIdentity(OWNER, 'qq')
   const p = createPurpose({
     getConfig: () => cfg,
     setConfig: (patch) => { Object.assign(cfg, patch) },
     hub,
+    identity,
+    routeOwner: identity.routeOwner,
     log: { info() {}, warn() {}, debug() {} },
     isMuted: () => false,
     mood: () => null,
@@ -130,8 +135,8 @@ test('carrier=pet 桌宠离线 + petFallbackToQQ=true：回落走原 hub.deliver
   assert.equal(pet.calls.length, 0, '离线不调 dispatch（回落由 purpose 自己发，靠 userText 标记来源）')
   assert.equal(hub.delivered.length, 1)
   assert.equal(hub.delivered[0].chatId, `private:${OWNER}`)
-  // 本 PR 去掉了 own:true：桥接改由 hub 按「实际发出的文本」记 saidElsewhere（见 src/purpose/module.js 注释）
-  assert.deepEqual(hub.deliveryOptions, [{ userText: '【系统提醒，不是主人说的话】（她主动找你）' }])
+  // #211 已进 beta：目的引擎不带 own:true，桥接改由 hub 按「实际发出的文本」记 saidElsewhere（见 src/purpose/module.js 注释）
+  assert.deepEqual(hub.deliveryOptions, [{ userText: '【系统提醒，不是主人说的话】（她主动找你）', proactive: true, origin: 'speak-up' }])
 })
 
 test('carrier=pet 桌宠离线 + petFallbackToQQ=false：本轮静默，QQ 与桌宠都不发', async () => {

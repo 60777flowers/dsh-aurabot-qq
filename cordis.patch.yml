@@ -282,7 +282,7 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: "{{aurabot_persona}}\n\n{{aurabot_rules_social}}"
+              prefix: "{{aurabot_persona}}\n\n{{aurabot_rules_autotelic}}"
               complete: true
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'

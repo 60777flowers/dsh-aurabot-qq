@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { normalize } from '../src/core/config.js'
 import { createMemoryStore, parseFollowUpAt, compressionClusters, shouldForget } from '../src/features/memory.js'
 import { createPurpose } from '../src/purpose/module.js'
+import { makeTestIdentity } from './helpers/identity.js'
 import { collectMaterials, minePurposeSeeds, selectPurpose, FOLLOW_UP_WEIGHT } from '../src/purpose/engine.js'
 import { readMemoryState, writeMemoryState } from './helpers/memory-state.js'
 
@@ -51,8 +52,9 @@ function setup(t, options = {}) {
     async runSystemTurn(id, title, prompt) { generated.push(prompt); return options.reply ?? '公司那件事后来怎么样了？' },
     async deliver(target, text) { delivered.push({ target, text }); return { sent: options.sent === false ? '' : text } },
   }
-  const mem = createMemoryStore({ dsh, getConfig: () => cfg, hub, log })
-  const purpose = createPurpose({ getConfig: () => cfg, hub, log, memory: () => mem, isMuted: (id) => muted.has(id), personaText: () => '' })
+  const identity = makeTestIdentity(OWNER, 'qq', { legacyIds: [OWNER, FRIEND, STRANGER] })
+  const mem = createMemoryStore({ dsh, getConfig: () => cfg, hub, log, identity })
+  const purpose = createPurpose({ getConfig: () => cfg, hub, log, identity, routeOwner: identity.routeOwner, memory: () => mem, isMuted: (id) => muted.has(id), personaText: () => '' })
   const pending = (patch = {}) => {
     const qq = patch.about || OWNER
     return mem.add({ text: '主人公司正在裁员，还在等通知', about: qq, aboutName: qq, speaker: qq, status: 'fact', tier: 3,
@@ -234,4 +236,3 @@ for (const [label, opts] of [['沉默', { reply: '[沉默]' }], ['投递失败',
 // P5：原「主动回合排队/准入时序」与「真实发送回执」两组用例都经 companion.fire 注入 followUp，
 // companion 已删。purpose 投递链路的时序与回执语义由 purpose.test.js（投递/回执/排程）覆盖，
 // 跟进计数口径由上方「目的引擎…」用例覆盖。
-

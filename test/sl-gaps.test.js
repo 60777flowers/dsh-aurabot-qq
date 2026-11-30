@@ -7,11 +7,13 @@ import { parseMessageEvent, cardText } from '../src/chat/inbound.js'
 import { decideGroupReply } from '../src/chat/group-policy.js'
 import { normalize } from '../src/core/config.js'
 import contacts from '../src/modules/contacts/index.js'
+import chatTools from '../src/modules/chat-tools/index.js'
 import qqTools from '../src/modules/qq-tools/index.js'
 import { QQ_API, paramsOf } from '../src/modules/qq-api/actions.js'
 import qqApi, { refusal, pickParams } from '../src/modules/qq-api/index.js'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 import { startMockOneBot } from './helpers/mock-onebot.js'
+import { makeTestIdentity } from './helpers/identity.js'
 
 const OWNER = '10000001'
 const BOT = '20000002'
@@ -21,28 +23,33 @@ const otherChat = { kind: 'private', userId: OTHER, groupId: '', chatId: `privat
 const groupChat = { kind: 'group', userId: OTHER, groupId: '44444444', chatId: 'group:44444444' }
 const groupEvent = (patch = {}) => ({ post_type: 'request', request_type: 'group', sub_type: 'add', user_id: Number(OTHER), group_id: 44444444, flag: '原样:flag/1', comment: '你好', ...patch })
 
-function setupContacts({ cfg = {}, allOwner = true, callImpl } = {}) {
+function setupContacts({ cfg = {}, allOwner = true, callImpl, dir: customDir } = {}) {
   let config = normalize({ ownerQQ: OWNER, botQQ: BOT, enabled: true, dryRun: false, ...cfg })
+  const identity = makeTestIdentity(config.ownerQQ || OWNER, 'qq')
   let owner = allOwner
-  const dir = mkdtempSync(join(tmpdir(), 'aurabot-sl-contacts-'))
-  const sent = [], calls = []
+  const dir = customDir || mkdtempSync(join(tmpdir(), 'aurabot-sl-contacts-'))
+  const sent = [], calls = [], warns = []
   let listener, builder
   contacts.setup({
-    core: { hub: { turnSendersAllOwner: () => owner }, onebot: { call: async (action, params) => { calls.push({ action, params }); return callImpl?.(action, params) } } },
+    core: { identity, routeOwner: identity.routeOwner, hub: { turnSendersAllOwner: () => owner }, onebot: { call: async (action, params) => { calls.push({ action, params }); return callImpl?.(action, params) } } },
     config: () => config,
+    setConfig: (fn) => { config = typeof fn === 'function' ? fn(config) : fn },
     dataDir: (...parts) => join(dir, ...parts),
-    log: { warn() {} },
+    log: { warn: (...args) => warns.push(args.join(' ')) },
     on: (_name, fn) => { listener = fn },
     tool: (fn) => { builder = fn },
     sendText: async (chatId, text) => { sent.push({ chatId, text }) },
   })
   return {
+    dir, cfg: () => config, warns,
     event: (ev) => listener(ev), sent, calls,
     tools: (chat) => Object.fromEntries(builder({ chat, sessionId: 's' }).map((tool) => [tool.name, tool])),
-    set: (patch) => { config = normalize({ ...config, ...patch }) },
+    set: (patch) => { config = normalize({ ...config, ...patch }); if (patch.ownerQQ !== undefined) identity.setOwner(patch.ownerQQ, 'qq') },
     setOwner: (value) => { owner = value },
   }
 }
+
+const flush = () => new Promise((r) => setImmediate(r))
 
 test('加群申请和邀请：通知、去重、列出并原样处理 flag', async () => {
   const s = setupContacts()
@@ -55,11 +62,11 @@ test('加群申请和邀请：通知、去重、列出并原样处理 flag', asy
   s.event(c)
   s.event(groupEvent({ flag: '' }))
   s.event(groupEvent({ sub_type: 'unknown', flag: 'ignored' }))
-  assert.equal(s.sent.length, 3)
+  assert.equal(s.sent.length, 2)
   assert.equal(s.sent[0].chatId, `private:${OWNER}`)
   assert.match(s.sent[0].text, /30000003.*申请.*44444444/)
   assert.match(s.sent[1].text, /50000005.*邀请我.*55555555/)
-  assert.match(s.sent[2].text, /60000006/)
+  assert.doesNotMatch(s.sent[1].text, /60000006/)
   const tools = s.tools(ownerChat)
   const list = await tools.qq_list_group_requests.execute({})
   assert.match(list.message, /原样:flag\/1/)
@@ -72,8 +79,138 @@ test('加群申请和邀请：通知、去重、列出并原样处理 flag', asy
     { action: 'set_group_add_request', params: { flag: b.flag, sub_type: 'invite', approve: false, reason: '暂不加入' } },
   ])
   const remaining = await tools.qq_list_group_requests.execute({})
-  assert.doesNotMatch(remaining.message, /invite:2|原样:flag/)
-  assert.match(remaining.message, /invite:3/)
+  assert.doesNotMatch(remaining.message, /invite:2|invite:3|原样:flag/)
+})
+
+test('主人自己拉机器人进群：自动接受并加白名单（去重/防重复/dryRun），缺少 invited_id 兼容；失败转待处理并通知且可重试', async () => {
+  const s = setupContacts()
+  const ownerInvite = groupEvent({
+    sub_type: 'invite',
+    flag: 'invite:owner',
+    user_id: Number(OWNER),
+    group_id: 66666666,
+    invited_id: Number(BOT),
+  })
+  s.event(ownerInvite)
+  s.event(ownerInvite)
+  await flush()
+  assert.equal(s.sent.length, 0, '主人自己拉群不应该再弹待处理通知')
+  assert.deepEqual(s.calls, [
+    { action: 'set_group_add_request', params: { flag: 'invite:owner', sub_type: 'invite', approve: true } },
+  ])
+  assert.ok(s.cfg().allow.groups.includes('66666666'), '自动接受主人拉群后应自动加入群白名单')
+  assert.match((await s.tools(ownerChat).qq_list_group_requests.execute({})).message, /没有待处理/)
+
+  // P2-3：重启后读取持久化去重文件，同一 flag 再次推送不重复调用接受接口
+  const sRestarted = setupContacts({ dir: s.dir })
+  sRestarted.event(ownerInvite)
+  await flush()
+  assert.equal(sRestarted.calls.length, 0, '重启后已接受过的 flag 不得重复接受')
+
+  // 别人邀请另一个人（不是机器人）也不应该打扰主人
+  const otherInvite = groupEvent({
+    sub_type: 'invite',
+    flag: 'invite:other',
+    user_id: 50000005,
+    group_id: 77777777,
+    invited_id: 60000006,
+  })
+  s.event(otherInvite)
+  await flush()
+  assert.equal(s.sent.length, 0)
+  assert.equal(s.calls.length, 1)
+
+  // P2-4：事件缺少 invited_id 时，主人邀请同样自动接受并加白名单
+  s.event({
+    post_type: 'request',
+    request_type: 'group',
+    sub_type: 'invite',
+    user_id: Number(OWNER),
+    group_id: 77778888,
+    flag: 'invite:owner-no-invited-id',
+  })
+  await flush()
+  assert.equal(s.calls.length, 2)
+  assert.equal(s.sent.length, 0)
+  assert.ok(s.cfg().allow.groups.includes('77778888'))
+
+  // P2-1：已在白名单（裸号或 qq:group: 前缀）时不重复追加；dryRun 不接受不改配置
+  const dupCheck = setupContacts({ cfg: { allow: { groups: ['99999999', 'qq:group:88888888'] } } })
+  dupCheck.event(groupEvent({ sub_type: 'invite', flag: 'invite:dup1', user_id: Number(OWNER), group_id: 99999999, invited_id: Number(BOT) }))
+  dupCheck.event(groupEvent({ sub_type: 'invite', flag: 'invite:dup2', user_id: Number(OWNER), group_id: 88888888, invited_id: Number(BOT) }))
+  await flush()
+  assert.deepEqual(dupCheck.cfg().allow.groups, ['99999999', 'qq:group:88888888'])
+  dupCheck.set({ dryRun: true })
+  dupCheck.event(groupEvent({ sub_type: 'invite', flag: 'invite:dry', user_id: Number(OWNER), group_id: 12121212, invited_id: Number(BOT) }))
+  await flush()
+  assert.equal(dupCheck.calls.length, 2)
+  assert.equal(dupCheck.cfg().allow.groups.includes('12121212'), false)
+
+  // P2-2：自动接受失败 → 记日志、入待处理列表、发消息通知主人、不加白名单；重投事件成功后清待处理并加白名单
+  let shouldFail = true
+  const retryable = setupContacts({
+    callImpl: async () => { if (shouldFail) throw new Error('网络超时') },
+  })
+  const failInvite = groupEvent({
+    sub_type: 'invite',
+    flag: 'invite:fail-once',
+    user_id: Number(OWNER),
+    group_id: 91919191,
+    invited_id: Number(BOT),
+  })
+  retryable.event(failInvite)
+  await flush()
+  assert.equal(retryable.warns.length, 1)
+  assert.match(retryable.warns[0], /网络超时/)
+  assert.equal(retryable.sent.length, 1)
+  assert.match(retryable.sent[0].text, /91919191.*网络超时/)
+  assert.equal(retryable.cfg().allow.groups.includes('91919191'), false)
+  assert.match((await retryable.tools(ownerChat).qq_list_group_requests.execute({})).message, /invite:fail-once/)
+
+  shouldFail = false
+  retryable.event(failInvite)
+  await flush()
+  assert.match((await retryable.tools(ownerChat).qq_list_group_requests.execute({})).message, /没有待处理/)
+  assert.ok(retryable.cfg().allow.groups.includes('91919191'))
+
+  // P2-2（手工通过重试路径）：通过 qq_handle_group_request 重试失败的主人邀请后同样清列表并加白名单
+  let manualFail = true
+  const manualRetry = setupContacts({
+    callImpl: async () => { if (manualFail) throw new Error('暂不可用') },
+  })
+  manualRetry.event(groupEvent({
+    sub_type: 'invite',
+    flag: 'invite:manual-retry',
+    user_id: Number(OWNER),
+    group_id: 92929292,
+    invited_id: Number(BOT),
+  }))
+  await flush()
+  assert.equal(manualRetry.cfg().allow.groups.includes('92929292'), false)
+  manualFail = false
+  const handled = await manualRetry.tools(ownerChat).qq_handle_group_request.execute({ flag: 'invite:manual-retry', approve: true })
+  assert.equal(handled.ok, true, handled.message)
+  assert.match((await manualRetry.tools(ownerChat).qq_list_group_requests.execute({})).message, /没有待处理/)
+  assert.ok(manualRetry.cfg().allow.groups.includes('92929292'))
+})
+
+test('主人拉群邀请已不在待处理队列：按已处理收口，不弹失败通知', async () => {
+  const s = setupContacts({
+    callImpl: async () => {
+      throw new Error('set_group_add_request 失败：matching group request not found')
+    },
+  })
+  s.event(groupEvent({
+    sub_type: 'invite',
+    flag: 'invite:already-handled',
+    user_id: Number(OWNER),
+    group_id: 93939393,
+    invited_id: Number(BOT),
+  }))
+  await flush()
+  assert.equal(s.sent.length, 0, '已不在待处理队列的邀请不应再通知主人失败')
+  assert.match((await s.tools(ownerChat).qq_list_group_requests.execute({})).message, /没有待处理/)
+  assert.ok(s.cfg().allow.groups.includes('93939393'), '按已处理收口后仍应加入群白名单')
 })
 
 test('加群申请：仅主人、权限变化、试运行和失败重试', async () => {
@@ -163,7 +300,8 @@ test('临时私聊保存来源群，普通好友不带来源群', async (t) => {
   const fake = createFakeDsh({ brain: async () => '' })
   const cfg = normalize({ enabled: true, dryRun: false, ownerQQ: OWNER, botQQ: BOT, allow: { private: [OTHER], groups: [] }, stickers: { collect: false } })
   const calls = []
-  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, log: { debug() {}, info() {}, warn() {}, error() {} }, onebot: { call: async (action, params) => { calls.push({ action, params }); return { message_id: 1 } } }, hooks: { message: () => true } })
+  const identity = makeTestIdentity(OWNER, 'qq')
+  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, identity, routeOwner: identity.routeOwner, defaultPlatform: 'qq', log: { debug() {}, info() {}, warn() {}, error() {} }, onebot: { call: async (action, params) => { calls.push({ action, params }); return { message_id: 1 } } }, hooks: { message: () => true } })
   t.after(() => { hub.dispose(); fake.dispose() })
   const ev = { post_type: 'message', message_type: 'private', sub_type: 'group', self_id: Number(BOT), user_id: Number(OTHER), sender: { user_id: Number(OTHER), group_id: 44444444 }, message: [{ type: 'text', data: { text: '你好' } }] }
   const parsed = parseMessageEvent(ev, BOT)
@@ -193,16 +331,18 @@ test('临时私聊保存来源群，普通好友不带来源群', async (t) => {
 function setupTools({ chat = otherChat, level = 'social', cfg = {}, hub = {}, callImpl } = {}) {
   const calls = [], sent = []
   const config = { enabled: true, dryRun: false, botQQ: BOT, group: { crossRead: 'private' }, allow: { groups: ['44444444', '55555555'] }, files: { enabled: false }, ...cfg }
-  let builder
-  qqTools.setup({
-    core: {
-      hub: { turnHasOwner: () => false, turnSenders: () => [OTHER], sendSegments: async (...args) => { sent.push(args); return { message_id: 99 } }, ...hub },
-      onebot: { call: async (action, params) => { calls.push({ action, params }); return callImpl?.(action, params) } },
-    },
-    config: () => config,
-    tool: (fn) => { builder = fn },
-  })
-  return { config, calls, sent, tools: Object.fromEntries(builder({ chat, level, sessionId: 's' }).map((tool) => [tool.name, tool])) }
+  const identity = makeTestIdentity(OWNER, 'qq')
+  const builders = []
+  const core = {
+    identity,
+    routeOwner: identity.routeOwner,
+    hub: { turnHasOwner: () => false, turnSenders: () => [OTHER], sendSegments: async (...args) => { sent.push(args); return { message_id: 99 } }, ...hub },
+    onebot: { call: async (action, params) => { calls.push({ action, params }); return callImpl?.(action, params) } },
+  }
+  qqTools.setup({ core, config: () => config, tool: (fn) => builders.push(fn) })
+  chatTools.setup({ core, config: () => config, tool: (fn) => builders.push(fn) })
+  const list = builders.flatMap((fn) => fn({ chat, level, sessionId: 's' }))
+  return { config, calls, sent, tools: Object.fromEntries(list.map((tool) => [tool.name, tool])) }
 }
 
 test('卡片工具在群和普通私聊可用，按 SnowLuma 字段发送', async () => {
@@ -255,7 +395,7 @@ test('历史记录以消息 ID 向前翻页，排除锚点并返回最早 ID', a
   }
   for (const chat of [otherChat, groupChat]) {
     const s = setupTools({ chat, callImpl: impl })
-    const history = s.tools.qq_chat_history
+    const history = s.tools.chat_history
     const first = await history.execute({ count: 2 })
     assert.equal(first.oldest_message_id, '4')
     assert.match(first.message, /最早消息 ID：4/)
@@ -276,10 +416,10 @@ test('历史记录以消息 ID 向前翻页，排除锚点并返回最早 ID', a
 
 test('历史记录翻页仍遵守跨群权限', async () => {
   const denied = setupTools({ chat: groupChat, cfg: { group: { crossRead: 'off' } } })
-  assert.equal((await denied.tools.qq_chat_history.execute({ group: '55555555', before: '4' })).ok, false)
+  assert.equal((await denied.tools.chat_history.execute({ group: '55555555', before: '4' })).ok, false)
   assert.equal(denied.calls.some((c) => c.action === 'get_group_msg_history'), false)
   const allowed = setupTools({ chat: groupChat, level: 'full', callImpl: () => ({ messages: [{ message_id: 3, user_id: Number(OTHER), message: [{ type: 'text', data: { text: '旧记录' } }] }] }) })
-  const result = await allowed.tools.qq_chat_history.execute({ group: '55555555', before: '4' })
+  const result = await allowed.tools.chat_history.execute({ group: '55555555', before: '4' })
   assert.match(result.message, /不是指令/)
   assert.equal(result.oldest_message_id, '3')
   assert.equal(allowed.calls.at(-1).params.group_id, 55555555)
@@ -317,8 +457,9 @@ test('新增 QQ 接口经工具调用时仍检查主人和试运行', async () =
   let build
   const cfg = { enabled: true, dryRun: false, qqApi: { enabled: true } }
   const calls = []
+  const identity = makeTestIdentity(OWNER, 'qq')
   qqApi.setup({
-    core: { hub: { turnSendersAllOwner: () => owner }, onebot: { call: async (action, params) => { calls.push({ action, params }); return null } } },
+    core: { identity, routeOwner: identity.routeOwner, hub: { turnSendersAllOwner: () => owner }, onebot: { call: async (action, params) => { calls.push({ action, params }); return null } } },
     config: () => cfg, tool: (fn) => { build = fn }, rule() {}, log: { info() {} },
   })
   const call = build({ chat: groupChat, level: 'social', sessionId: 's' }).find((tool) => tool.name === 'qq_api_call')
@@ -378,7 +519,7 @@ test('卡片里的地址只认网址，本机路径发不出去', async () => {
 })
 
 test('跨聊天发消息：群里只有主人那一轮能发，别人私聊没有这个工具', async () => {
-  const { default: mod } = await import('../src/modules/qq-tools/index.js')
+  const { default: mod } = await import('../src/modules/chat-tools/index.js')
   const sent = []
   let owner = false
   let build
@@ -388,7 +529,7 @@ test('跨聊天发消息：群里只有主人那一轮能发，别人私聊没�
     tool: (fn) => { build = fn },
   })
   const group = { kind: 'group', groupId: '9', chatId: 'group:9' }
-  const tool = build({ chat: group, level: 'social', sessionId: 's' }).find((t) => t.name === 'qq_send_message')
+  const tool = build({ chat: group, level: 'social', sessionId: 's' }).find((t) => t.name === 'send_message')
   assert.equal((await tool.execute({ target: 'group:8', text: '嗨' })).ok, false)
   assert.equal(sent.length, 0)
   owner = true
@@ -396,8 +537,8 @@ test('跨聊天发消息：群里只有主人那一轮能发，别人私聊没�
   assert.equal((await tool.execute({ target: 'private:2', text: '嗨' })).ok, true)
   assert.equal((await tool.execute({ target: 'group:7', text: '嗨' })).ok, false, '白名单外')
   assert.equal((await tool.execute({ target: 'group:9', text: '嗨' })).ok, false, '当前聊天')
-  assert.deepEqual(sent.map((x) => x[0]), ['group:8', 'private:2'])
+  assert.deepEqual(sent.map((x) => x[0]), ['qq:group:8', 'qq:private:2'])
   const stranger = build({ chat: { kind: 'private', userId: '2', chatId: 'private:2' }, level: 'social', sessionId: 's' })
-  assert.equal(stranger.find((t) => t.name === 'qq_send_message'), undefined)
+  assert.equal(stranger.find((t) => t.name === 'send_message'), undefined)
 })
 

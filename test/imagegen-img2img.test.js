@@ -10,6 +10,7 @@ import { normalize } from '../src/core/config.js'
 import { createLocal } from '../src/local/local.js'
 import { savePainting } from '../src/features/paintings.js'
 import imagegenModule from '../src/modules/imagegen/index.js'
+import { makeTestIdentity } from './helpers/identity.js'
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64)])
 const OTHER = Buffer.from(PNG)
@@ -115,25 +116,31 @@ test('custom 没有有效 {image} 占位时拒绝请求，服务拒绝参考图�
   assert.equal(calls, 1)
 })
 
-test('Codex 现有 JSON 文生图保持原形；参考图明确拒绝，连认证也不调用', async () => {
+test('Codex 订阅：文生图走 generations，参考图走 edits', async () => {
   let access = 0, requests = 0
   const cfg = config({ provider: 'codex' })
   const gen = createImageGen({ getConfig: () => cfg, log,
     codexAuth: { status: () => ({ loggedIn: true }), ensureAccess: async () => { access++; return { access: 'token', accountId: 'account' } } },
     fetchImpl: async (url, init) => {
       requests++
-      assert.equal(url, 'https://chatgpt.com/backend-api/codex/images/generations')
-      assert.equal(init.headers['content-type'], 'application/json')
-      assert.equal(JSON.parse(init.body).prompt, '水彩，猫')
-      assert.equal(JSON.parse(init.body).image, undefined)
+      const body = JSON.parse(init.body)
+      if (body.images) {
+        assert.equal(url, 'https://chatgpt.com/backend-api/codex/images/edits')
+        assert.equal(body.images.length, 1)
+        assert.match(body.images[0].image_url, /^data:image\/png;base64,/)
+      } else {
+        assert.equal(url, 'https://chatgpt.com/backend-api/codex/images/generations')
+        assert.equal(body.image, undefined)
+      }
+      assert.equal(body.prompt, '水彩，猫')
       return result()
     },
   })
-  await assert.rejects(gen.generate('猫', { image: PNG }), unsupported)
-  assert.equal(access, 0)
-  assert.equal(requests, 0)
-  assert.deepEqual(await gen.generate('猫'), PNG)
+  assert.deepEqual(await gen.generate('猫', { image: PNG }), PNG)
+  assert.equal(access, 1)
   assert.equal(requests, 1)
+  assert.deepEqual(await gen.generate('猫'), PNG)
+  assert.equal(requests, 2)
 })
 
 test('本地 call(image) 收到纯 base64 image 和原有 prompt / size；无图时不增加字段', async () => {
@@ -177,7 +184,8 @@ test('图库只接受文件名；任意路径、URL、base64 输入、伪图片�
 function mediaHub(t) {
   sandbox(t)
   const cfg = normalize({ botQQ: BOT, ownerQQ: OWNER, enabled: false, dryRun: true, titleFilter: { enabled: false }, stickers: { collect: false }, allow: { private: ['10000002'], groups: ['123'] } })
-  const hub = createHub({ dsh: {}, getConfig: () => cfg, log, onebot: {}, stickers: {} })
+  const identity = makeTestIdentity(OWNER, 'qq')
+  const hub = createHub({ dsh: {}, getConfig: () => cfg, log, identity, routeOwner: identity.routeOwner, defaultPlatform: 'qq', onebot: {}, stickers: {} })
   t.after(() => hub.dispose())
   return hub
 }
@@ -225,7 +233,8 @@ test('quote 复用 hub 引用解析缓存，按聊天隔离，支持私聊并保
     merge: { enabled: true, waitSec: 3600, maxSec: 3600 },
     titleFilter: { enabled: false }, stickers: { collect: false }, allow: { groups: ['123', '456'] },
   })
-  const hub = createHub({ dsh: {}, getConfig: () => cfg, log, stickers: {},
+  const identity = makeTestIdentity(OWNER, 'qq')
+  const hub = createHub({ dsh: {}, getConfig: () => cfg, log, identity, routeOwner: identity.routeOwner, defaultPlatform: 'qq', stickers: {},
     hooks: { groupDecide: () => ({ reply: false }) },
     onebot: { call: async (action) => {
       assert.equal(action, 'get_msg')
@@ -264,9 +273,10 @@ function drawTool(cfg, overrides = {}) {
     canSeeImages: async () => false,
     ...overrides,
   }
+  const identity = makeTestIdentity(OWNER, 'qq')
   imagegenModule.setup({ config: () => cfg, log, dsh: {}, lazy: () => ({ addEvent: (event) => events.push(event) }),
     route() {}, on: (event, fn) => { if (event === 'prompt') prompts.push(fn) }, tool: (fn) => { build = fn },
-    core: { hub, local: { active: () => true, call: async (slot, args) => { generated.push({ slot, args }); return OTHER } } },
+    core: { hub, identity, routeOwner: identity.routeOwner, local: { active: () => true, call: async (slot, args) => { generated.push({ slot, args }); return OTHER } } },
   })
   return { tool: build({ chat: privateChat, sessionId: 'img-test' }), generated, sent, events, references, prompt: (content, chat) => prompts.reduce((out, fn) => fn(out, { chat, sessionId: 'img-test' }), content) }
 }
@@ -473,4 +483,20 @@ test('标签紧贴对应图片，发送者/编号只进入新消息，未知来�
   s.prompt([{ type: 'image', name: 'qqref-603-1' }], groupChat)
   assert.equal(s.tool.description, description)
   assert.equal(JSON.stringify(s.tool.parameters), parameters)
+})
+
+test('火山方舟（豆包 Seedream）参考图：走 generations + JSON image data URL，并关掉 watermark', async () => {
+  const seen = []
+  const cfg = config({ baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seedream-5-5' })
+  const gen = createImageGen({ getConfig: () => cfg, log, fetchImpl: async (url, init) => { seen.push({ url, init }); return result() } })
+
+  assert.deepEqual(await gen.generate('保持红色，把方块换成圆形', { image: PNG }), PNG)
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, 'https://ark.cn-beijing.volces.com/api/v3/images/generations')
+  assert.equal(seen[0].init.headers['content-type'], 'application/json')
+  const body = JSON.parse(seen[0].init.body)
+  assert.equal(body.model, 'doubao-seedream-5-5')
+  assert.match(body.image, /^data:image\/png;base64,/)
+  assert.equal(body.watermark, false)
+  assert.equal(body.response_format, 'b64_json')
 })

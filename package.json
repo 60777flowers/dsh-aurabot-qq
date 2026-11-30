@@ -1,6 +1,6 @@
 {
   "name": "dsh-aurabot-qq",
-  "version": "1.3.0-rc.1",
+  "version": "1.5.0-beta.1",
   "description": "Aurabot：住在 QQ 里的 AI 伙伴「大肥鱼」—— DeepSeek Harness 插件（经 SnowLuma / OneBot v11 接 QQ）",
   "license": "MIT",
   "private": true,
@@ -13,7 +13,10 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "node --test \"test/**/*.test.js\""
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:release": "npm test && npm run test:types && npm run test:qr-decode",
+    "test:types": "npx -y -p typescript@5 tsc --noEmit --strict --target esnext --module nodenext --moduleResolution nodenext test/contract/contracts-l2.typecheck.ts",
+    "test:qr-decode": "npx -y -p jsqr@1.4.0 node test/scripts/verify-qr-jsqr.mjs"
   },
   "dsh": {
     "bundle": {
@@ -54,7 +57,9 @@
     "docs/DESIGN.md"
   ],
   "optionalDependencies": {
-    "onnxruntime-node": "^1.20.0"
+    "onnxruntime-node": "^1.20.0",
+    "mpg123-decoder": "^1.0.3",
+    "silk-wasm": "^3.7.1"
   },
   "repository": {
     "type": "git",

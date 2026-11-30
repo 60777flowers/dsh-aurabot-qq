@@ -141,13 +141,17 @@ async function readReleases(repo, fetchImpl) {
 
 export function createUpdateChecker({ pkg, log, fetchImpl = fetch, unstable = () => null }) {
   let cache = null
+  let releasesInFlight = null
   return async function check({ force = false } = {}) {
     const repo = repoOf(pkg)
     if (!repo) return { ok: false, current: pkg.version, message: '不知道从哪检查更新' }
     const subscribed = wantsUnstable(unstable(), pkg.version)
     if (!force && cache && cache.subscribed === subscribed && Date.now() - cache.at < 6 * 3600_000) return cache.value
     try {
-      const releases = await readReleases(repo, fetchImpl)
+      if (!releasesInFlight) {
+        releasesInFlight = readReleases(repo, fetchImpl).finally(() => { releasesInFlight = null })
+      }
+      const releases = await releasesInFlight
       // 没订阅只看正式版；订阅了才把 beta/rc 也算进来
       const candidates = releases.filter((r) => subscribed || !r.version.includes('-'))
       const best = candidates.reduce((a, b) => (!a || compareVersions(b.version, a.version) > 0 ? b : a), null)

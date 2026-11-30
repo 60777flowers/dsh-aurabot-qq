@@ -14,6 +14,7 @@ import { inHourWindow } from '../core/time-window.js'
 const PAUSE_CODES = { '-101': 'B 站没登录或 Cookie 过期了', '-111': 'Cookie 里的 bili_jct 不对', '-352': '被 B 站风控了', '-509': '发得太频繁', '12015': 'B 站要求验证码' }
 import { isSilence, cleanOutboundText } from '../chat/reply.js'
 import { reallySent } from '../chat/hub.js'
+import { normalizeChatId, parseChatId } from '../gateway/address.js'
 
 const FACE_MAX = 2 * 1024 * 1024 // B 站头像上限（api.js 里也有一份，这里给缩图判断用）
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
@@ -60,7 +61,7 @@ export function digestOf(v, { subtitle = '', comments = [], vision = '' } = {}) 
   ].filter(Boolean).join('\n')
 }
 
-export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vision: see = lookWithVision, afterBrowse, groupShare }) {
+export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vision: see = lookWithVision, afterBrowse, groupShare, identity, routeOwner, resolveOwnerRoute }) {
   const cfg = () => getConfig().bili
   const api = injected || createBiliApi({ getCookie: () => cfg().cookie, log })
   const shots = createShotStore({ max: () => getConfig().bili.shotLibrary })
@@ -73,6 +74,20 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
   let login = { at: 0, key: '', value: { isLogin: false, uname: '' } }
 
   const owner = () => getConfig().ownerName || '主人'
+  const ownerId = () => identity?.owner?.() || null
+  const ownerRoute = () => {
+    if (typeof resolveOwnerRoute === 'function') {
+      const r = resolveOwnerRoute({ purpose: 'proactive' })
+      return {
+        chatId: r && !r.blocked ? String(r.chatId || '') : '',
+        blocked: Boolean(r?.blocked),
+        reason: String(r?.reason || (r?.blocked ? 'blocked' : 'no-route')),
+      }
+    }
+    const chatId = String((typeof routeOwner === 'function' ? routeOwner() : hub?.ownerChat?.()) || '')
+    return { chatId, blocked: false, reason: chatId ? 'legacy' : 'no-route' }
+  }
+  const ownerChat = () => ownerRoute().chatId
   // 能不能发评论 / 回复：Cookie 里要有 bili_jct，今天也没因为风控之类暂停
   const canPost = (s) => Boolean(parseCookie(cfg().cookie).bili_jct) && s.pauseDay !== dayKey()
   const pauseIf = (s, error) => {
@@ -103,14 +118,15 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
   }
 
   async function think(prompt) {
-    return hub.runSystemTurn('bili', 'QQ · 刷B站', `【刷 B 站，不是聊天，这一轮不会发到聊天里】\n${prompt}`, { timeoutMs: 180000 })
+    return hub.runSystemTurn('bili', 'B站 · 刷B站', `【刷 B 站，不是聊天，这一轮不会发到聊天里】\n${prompt}`, { timeoutMs: 180000, titleMode: 'full' })
   }
 
   /** 这一轮搜什么：她自己的兴趣 + 记忆里你喜欢的东西 + 面板里填的关键词，让她挑 3 个。 */
   async function chooseKeywords() {
     const c = cfg()
     const interests = [...(c.keywords || []), ...(getConfig().group.interests || [])]
-    const about = (memory?.list?.('') || []).filter((m) => String(m.about) === String(getConfig().ownerQQ) || /喜欢|爱|想|在玩|在看|追/.test(m.text)).slice(0, 12).map((m) => m.text)
+    const ownId = ownerId()
+    const about = (memory?.list?.('') || []).filter((m) => (ownId && String(m.about) === ownId) || /喜欢|爱|想|在玩|在看|追/.test(m.text)).slice(0, 12).map((m) => m.text)
     const recent = (memory?.recentEvents?.(72, 6) || []).filter((m) => (m.tags || []).includes('B站')).map((m) => m.text)
     try {
       const out = await think(`你想去 B 站刷点视频。你感兴趣的：${interests.join('、') || '随便看看'}。\n你记得的关于${owner()}和大家的事：\n${about.map((t) => '- ' + t).join('\n') || '（暂无）'}\n最近刷过的：\n${recent.map((t) => '- ' + t).join('\n') || '（暂无）'}\n\n挑 3 个这次想搜的关键词（可以是你自己想看的，也可以是${owner()}可能喜欢、你想分享给${owner()}的），别和最近刷过的重复。只输出 JSON 数组，例如 ["白米饭 做法","猫咪 搞笑"]。`)
@@ -180,7 +196,12 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
   async function sendShot({ chatId, query = '' } = {}) {
     const g = getConfig()
     if (!g.enabled || !g.bili.enabled) return { ok: false, sent: false, message: '插件或 B 站没打开' }
-    if (!/^(private|group):\d+$/.test(String(chatId || ''))) return { ok: false, sent: false, message: '没有可发送的 QQ 会话' }
+    const rawChat = String(chatId || '').trim()
+    const addr = rawChat ? parseChatId(rawChat) : null
+    if (!addr || (addr.kind !== 'private' && addr.kind !== 'group') || !addr.id) {
+      return { ok: false, sent: false, message: '没有可发送的聊天会话' }
+    }
+    const targetChatId = normalizeChatId(rawChat) || rawChat
     const it = shots.pick(query)
     if (!it) {
       return {
@@ -191,15 +212,16 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
     if (!shots.exists(it)) return { ok: false, message: '那张截图的文件已经没有了' }
     if (g.dryRun) return { ok: true, sent: false, simulated: true, message: `试运行：准备发送《${it.title}》${clockOf(it.sec)} 的截图，未实际发送` }
     let r
-    try { r = await hub.sendImage(chatId, shotPath(it)) } catch (error) {
+    try { r = await hub.sendImage(rawChat, shotPath(it)) } catch (error) {
       return { ok: false, sent: false, message: '图没发出去：' + error.message }
     }
-    if (String(r?.message_id || '').startsWith('sim-')) return { ok: true, sent: false, simulated: true, message: '模拟发送：未实际发到 QQ' }
-    if (r?.message_id === undefined) return { ok: false, sent: false, message: '图没发出去或未收到消息回执，看日志' }
+    const mid = r?.message_id ?? r?.messageId
+    if (String(mid || '').startsWith('sim-')) return { ok: true, sent: false, simulated: true, message: '模拟发送：未实际发送' }
+    if (!reallySent(r)) return { ok: false, sent: false, message: '图没发出去或未收到消息回执，看日志' }
     const st = load()
     record(st, { kind: 'shot', title: it.title, bvid: it.bvid, text: `第 ${clockOf(it.sec)} 的截图` })
     save(st)
-    log.info(`发了一张截图《${it.title}》${clockOf(it.sec)} → ${chatId}`)
+    log.info(`发了一张截图《${it.title}》${clockOf(it.sec)} → ${targetChatId}`)
     return { ok: true, sent: true, message: `发了《${it.title}》${clockOf(it.sec)} 那一帧`, shot: { title: it.title, bvid: it.bvid, sec: it.sec } }
   }
 
@@ -282,6 +304,7 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
       let commented = 0
       let shared = 0
       let awaiting = 0
+      let ownerBlocked = null
       const groupWanted = [] // 想发到群里的：先攒着问主人，批准了才真发
       const felt = new Map() // bvid → 她自己的一句感受，发截图时配着用
       for (const d of Array.isArray(decisions) ? decisions : []) {
@@ -309,12 +332,17 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
         }
         if (c.like && !getConfig().dryRun) api.likeVideo(v.aid).catch(() => {})
         const share = cleanOutboundText(d.share, { warn: (message) => log.warn(`B 站分享：${message}`) }).trim()
-        if (share && !isSilence(share) && c.shareToOwner && getConfig().ownerQQ) {
-          // proactive：真发出去才记账（聊天流水 + 她下次在私聊里认得出自己发过什么）；试运行/排队补发不算
-          const r = await hub.sendText(`private:${getConfig().ownerQQ}`, `${share}\n${playerLink(v.bvid)}`, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili' })
-          if (reallySent(r)) {
-            shared++
-            record(s, { kind: 'share', title: v.title, bvid: v.bvid, text: share })
+        if (share && !isSilence(share) && c.shareToOwner) {
+          const shareRoute = ownerRoute()
+          if (!shareRoute.chatId) {
+            if (shareRoute.blocked && !ownerBlocked) ownerBlocked = shareRoute
+          } else {
+            // proactive：真发出去才记账（聊天流水 + 她下次在私聊里认得出自己发过什么）；试运行/排队补发不算
+            const r = await hub.sendText(shareRoute.chatId, `${share}\n${playerLink(v.bvid)}`, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili' })
+            if (reallySent(r)) {
+              shared++
+              record(s, { kind: 'share', title: v.title, bvid: v.bvid, text: share })
+            }
           }
         }
         if (groupShareOn) {
@@ -327,27 +355,33 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
       if (groupWanted.length) {
         const asked = await groupShare.submit(groupWanted)
         if (asked.ok) awaiting = asked.n
+        else if (asked.blocked && !ownerBlocked) ownerBlocked = { blocked: true, reason: asked.reason || 'blocked' }
         log.info(`B 站群分享：${asked.ok ? `${asked.n} 条等主人批准` : `没攒（${asked.why}）`}`)
       }
       // 刷完按概率顺手甩一张截图给主人：默认概率和发一张表情包一样，0 = 从不
       let shotSent = 0
-      const shotTo = getConfig().ownerQQ ? `private:${getConfig().ownerQQ}` : ''
-      if (shotTo && c.enabled && getConfig().enabled && !getConfig().dryRun && Number(c.shotChance) > 0) {
+      if (c.enabled && getConfig().enabled && !getConfig().dryRun && Number(c.shotChance) > 0) {
         const pool = looked.filter((x) => x.shotIds && x.shotIds.length)
         if (pool.length && Math.random() < Number(c.shotChance)) {
-          const x = pool[Math.floor(Math.random() * pool.length)]
-          const file = x.shotIds[Math.floor(Math.random() * x.shotIds.length)]
-          try {
-            const line = felt.get(x.info.bvid) || ''
-            const r = await hub.sendImage(shotTo, shotPath({ file }), undefined, undefined, { proactive: true, proactiveCause: 'bili' })
-            if (reallySent(r)) {
-              shotSent = 1
-              record(s, { kind: 'shot', title: x.info.title, bvid: x.info.bvid, text: line })
-              log.info(`刷完顺手发了张截图《${x.info.title}》`)
-              if (line) await hub.sendText(shotTo, line, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili' })
+          const shotRoute = ownerRoute()
+          if (!shotRoute.chatId) {
+            if (shotRoute.blocked && !ownerBlocked) ownerBlocked = shotRoute
+          } else {
+            const shotTo = shotRoute.chatId
+            const x = pool[Math.floor(Math.random() * pool.length)]
+            const file = x.shotIds[Math.floor(Math.random() * x.shotIds.length)]
+            try {
+              const line = felt.get(x.info.bvid) || ''
+              const r = await hub.sendImage(shotTo, shotPath({ file }), undefined, undefined, { proactive: true, proactiveCause: 'bili' })
+              if (reallySent(r)) {
+                shotSent = 1
+                record(s, { kind: 'shot', title: x.info.title, bvid: x.info.bvid, text: line })
+                log.info(`刷完顺手发了张截图《${x.info.title}》`)
+                if (line) await hub.sendText(shotTo, line, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili' })
+              }
+            } catch (error) {
+              log.warn('顺手发截图失败：', error.message)
             }
-          } catch (error) {
-            log.warn('顺手发截图失败：', error.message)
           }
         }
       }
@@ -357,8 +391,20 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
         try { await afterBrowse(looked.map(({ info }) => ({ bvid: info.bvid, title: info.title, text: felt.get(info.bvid) || '' }))) }
         catch (error) { log.debug('本轮弹幕未完成：', error.message) }
       }
-      log.info(`刷了一轮 B 站：看了 ${looked.length} 个，评论 ${commented} 条，分享 ${shared} 个，截图 ${shotSent} 张${awaiting ? `，群分享待批 ${awaiting} 条` : ''}`)
-      return { ok: true, message: `看了 ${looked.length} 个视频，评论 ${commented} 条，分享给你 ${shared} 个${awaiting ? `，${awaiting} 条等你批准发群` : ''}${shotSent ? '，还发了张截图' : ''}`, watched: looked.length, commented, shared, shots: shotSent, awaitingGroup: awaiting }
+      const delivered = shared > 0 || shotSent > 0 || awaiting > 0
+      const blockedNotice = ownerBlocked && !delivered
+      log.info(`刷了一轮 B 站：看了 ${looked.length} 个，评论 ${commented} 条，分享 ${shared} 个，截图 ${shotSent} 张${awaiting ? `，群分享待批 ${awaiting} 条` : ''}${blockedNotice ? `（主人私聊受阻：${ownerBlocked.reason}）` : ''}`)
+      return {
+        ok: true,
+        delivered,
+        ...(blockedNotice ? { skipped: 'owner-blocked', blocked: true, reason: ownerBlocked.reason } : {}),
+        message: `看了 ${looked.length} 个视频，评论 ${commented} 条，分享给你 ${shared} 个${awaiting ? `，${awaiting} 条等你批准发群` : ''}${shotSent ? '，还发了张截图' : ''}${blockedNotice ? `（主账号当前不可用：${ownerBlocked.reason}，未发送给主人）` : ''}`,
+        watched: looked.length,
+        commented,
+        shared,
+        shots: shotSent,
+        awaitingGroup: awaiting,
+      }
     } catch (error) {
       if (isSessionBackoff(error)) return { ok: false, skipped: true, retryAt: error.retryAt, message: error.message }
       log.warn('刷 B 站出错：', error.message)
@@ -482,8 +528,8 @@ export function createBili({ getConfig, hub, memory, log, dsh, api: injected, vi
 
   /** 太大就缩到 1024 以内、JPEG；缩不了返回 null。 */
   async function shrinkFace(buf) {
-    const { findFfmpeg, findSharp, shrinkImage, shrinkWithSharp } = await import('../core/img.js')
-    const ffmpeg = findFfmpeg(cfg().bili && cfg().bili.ffmpegPath)
+    const { findFfmpegForConfig, findSharp, shrinkImage, shrinkWithSharp } = await import('../core/img.js')
+    const ffmpeg = findFfmpegForConfig(cfg())
     let small = ffmpeg ? await shrinkImage(buf, 1024, ffmpeg) : null
     if (!small) small = await shrinkWithSharp(await findSharp(), buf, 1024)
     return small && small.length <= FACE_MAX ? small : null

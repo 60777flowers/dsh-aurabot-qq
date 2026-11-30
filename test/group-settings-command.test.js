@@ -4,12 +4,13 @@ import { normalize } from '../src/core/config.js'
 import { parseCommand, runCommand } from '../src/chat/commands.js'
 import { parseGroupSettingsCommand, runGroupSettingsCommand } from '../src/chat/group-settings-command.js'
 import { canUseDelegatedCommand, delegatedCommandKey } from '../src/chat/delegated-commands.js'
+import { makeTestIdentity } from './helpers/identity.js'
 const OWNER = '10000001', G = '30000003', H = '40000004', OTHER = '10000002'
 const owner = { kind: 'private', userId: OWNER }
 function setup(patch = {}) {
   let cfg = normalize({ ownerQQ: OWNER, enabled: true, dryRun: false, allow: { groups: [G] }, ...patch }), saves = 0, calls = 0
-  const deps = { getConfig: () => cfg, setConfig: next => { cfg = normalize(next); saves++ },
-    onebot: { call: async action => { assert.equal(action, 'get_group_list'); calls++; return [{ group_id: G, group_name: '甲' }, { group_id: H, group_name: '乙' }] } },
+  const deps = { get identity() { return makeTestIdentity(cfg.ownerQQ, 'qq') }, getConfig: () => cfg, setConfig: next => { cfg = normalize(next); saves++ },
+    listJoinedGroups: async () => { calls++; return [{ group_id: G, group_name: '甲' }, { group_id: H, group_name: '乙' }] },
     mutes: { until: () => undefined }, log: { warn() {} } }
   return { deps, cfg: () => cfg, saves: () => saves, calls: () => calls,
     patch: p => { cfg = normalize({ ...cfg, ...p }) }, run: (arg, msg = owner) => runGroupSettingsCommand(arg, msg, deps) }
@@ -88,15 +89,15 @@ test('全部固定预览名单，不把新加入群或配置中残留群算进�
   const x = setup({ allow: { groups: [G, H, '50000005'] } })
   const p = await x.run('修改 全部 主动 关')
   assert.match(p, /2 个群/); assert.doesNotMatch(p, /50000005/)
-  x.deps.onebot.call = async () => [{ group_id: G }, { group_id: H }, { group_id: '60000006' }]
+  x.deps.listJoinedGroups = async () => [{ group_id: G }, { group_id: H }, { group_id: '60000006' }]
   await x.run(confirm(p)); assert.equal(x.calls(), 1)
   assert.equal(x.cfg().group.overrides['50000005'], undefined); assert.equal(x.cfg().group.overrides['60000006'], undefined)
-  const y = setup(); y.deps.onebot.call = async () => [{ group_id: G }]
+  const y = setup(); y.deps.listJoinedGroups = async () => [{ group_id: G }]
   assert.match(await y.run('修改 全部 主动 关'), /尚未修改/); assert.equal(y.saves(), 0)
 })
 test('所有群查询分页明确、包含非白名单群，查询不改暂停或配置', async () => {
   const x = setup({ memory: { passiveGroups: [H] } }), before = structuredClone(x.cfg())
-  x.deps.onebot.call = async () => Array.from({ length: 12 }, (_, n) => ({ group_id: String(30000000 + n), group_name: '测试\n群' })).reverse()
+  x.deps.listJoinedGroups = async () => Array.from({ length: 12 }, (_, n) => ({ group_id: String(30000000 + n), group_name: '测试\n群' })).reverse()
   x.deps.mutes.until = id => id === 'group:' + G ? 0 : undefined
   const first = await x.run('查看 全部')
   assert.match(first, /共 12 个群，第 1\/2 页/); assert.match(first, /下一页：\/群设置 查看 全部 2/)
@@ -108,20 +109,20 @@ test('所有群查询分页明确、包含非白名单群，查询不改暂停�
 })
 test('全部读取失败不假装完成、不泄露错误；空列表和批量上限给出明确回执', async () => {
   const x = setup()
-  x.deps.onebot.call = async () => { throw new Error('/host/private/secret-token at stack.js') }
+  x.deps.listJoinedGroups = async () => { throw new Error('/host/private/secret-token at stack.js') }
   const failed = await x.run('修改 全部 主动 关'); assert.match(failed, /未完成/); assert.doesNotMatch(failed, /host|secret|stack/)
-  x.deps.onebot.call = async () => [{ group_id: G }, {}]; assert.match(await x.run('查看 全部'), /不完整/)
-  x.deps.onebot.call = async () => []; assert.match(await x.run('查看 全部'), /没有加入任何群/)
-  x.deps.onebot.call = async () => Array.from({ length: 101 }, (_, n) => ({ group_id: 30000000 + n }))
+  x.deps.listJoinedGroups = async () => [{ group_id: G }, {}]; assert.match(await x.run('查看 全部'), /不完整/)
+  x.deps.listJoinedGroups = async () => []; assert.match(await x.run('查看 全部'), /没有加入任何群/)
+  x.deps.listJoinedGroups = async () => Array.from({ length: 101 }, (_, n) => ({ group_id: 30000000 + n }))
   assert.match(await x.run('修改 全部 主动 关'), /最多修改 100/); assert.equal(x.saves(), 0)
 })
 test('查询等待期间换主人、关闭指令或收到更新指令，旧操作不能生成有效预览', async () => {
   for (const patch of [{ ownerQQ: OTHER }, { group: { privateCommandsEnabled: false } }]) {
-    const x = setup(); x.deps.onebot.call = async () => { x.patch(patch); return [{ group_id: G }] }
+    const x = setup(); x.deps.listJoinedGroups = async () => { x.patch(patch); return [{ group_id: G }] }
     assert.match(await x.run('修改 全部 主动 关'), /权限、开关或当前指令已变化/); assert.equal(x.saves(), 0)
   }
   const x = setup(); let release
-  x.deps.onebot.call = () => new Promise(r => { release = r })
+  x.deps.listJoinedGroups = () => new Promise(r => { release = r })
   const old = x.run('修改 全部 主动 关'); await x.run('取消'); release([{ group_id: G }])
   assert.match(await old, /当前指令已变化/); assert.match(await x.run('确认 123456'), /没有有效/)
 })

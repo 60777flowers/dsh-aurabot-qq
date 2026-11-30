@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createReplyStatus } from '../src/core/reply-status.js'
@@ -15,7 +15,10 @@ async function setup(t, extra = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'reply-status-'))
   const options = { directory, chatOfSession: id => id === session.id ? 'group:123' : '', ...extra }
   const store = createReplyStatus(options)
-  t.after(async () => { await store.dispose(); await rm(directory, { recursive: true, force: true }) })
+  t.after(async () => {
+    await store.dispose()
+    try { await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
+  })
   store.onEvent(session, { type: 'turn/start', data: { turn: 1 } })
   store.onEvent(session, user())
   return { store, directory, options }
@@ -88,6 +91,48 @@ test('磁盘失败只丢标识持久化，不阻断回复事件', async t => {
   await store.dispose()
 })
 
+test('会话批量读取限制条数与字段，并在请求中止或失去会话授权时丢弃结果', async t => {
+  let route = 'feishu:private:ou_owner'
+  const { store, directory } = await setup(t, { chatOfSession: id => id === session.id ? route : '' })
+  const rows = Array.from({ length: 320 }, (_, seq) => ({
+    seq, state: 'original', before: 1, after: 1, body: '不应回传旧正文',
+  }))
+  await writeFile(join(directory, 'fixture.json'), JSON.stringify({ rows }))
+  const controller = new AbortController()
+  const aborted = store.readSession('fixture', { signal: controller.signal })
+  const stillWatching = store.readSession(session.id)
+  controller.abort()
+  assert.deepEqual(await aborted, [])
+  const visible = await stillWatching
+  assert.equal(visible.length, 300)
+  assert.equal(visible[0].seq, 20)
+  assert.equal(visible.at(-1).seq, 319)
+  assert.ok(visible.every(row => !Object.hasOwn(row, 'body')))
+  assert.equal((await store.read(session.id, 1, 10)).seq, 10, '范围读仍可查询旧记录')
+  const revoked = store.readSession(session.id)
+  route = 'feishu:private:ou_other'
+  assert.deepEqual(await revoked, [])
+  route = 'system:background'
+  assert.equal(await store.read(session.id, 1, 10), null)
+})
+
+test('访问多个会话会淘汰闲置缓存，同一会话的连续写入仍完整落盘', async t => {
+  const { store, directory, options } = await setup(t, { chatOfSession: () => 'qq#2:group:123' })
+  for (let seq = 1; seq <= 8; seq++) store.onEvent(session, answer(seq))
+  assert.equal((await store.readSession(session.id)).length, 8)
+  for (let i = 0; i < 17; i++) await store.readSession('idle-' + i)
+  await store.dispose()
+  const fixtureFile = join(directory, 'fixture.json')
+  const saved = JSON.parse(await readFile(fixtureFile, 'utf8'))
+  assert.deepEqual(saved.rows.map(row => row.seq), [1, 2, 3, 4, 5, 6, 7, 8])
+  const reopened = createReplyStatus(options)
+  t.after(() => reopened.dispose())
+  assert.equal((await reopened.readSession(session.id)).length, 8)
+  for (let i = 0; i < 17; i++) await reopened.readSession('idle-' + i)
+  await writeFile(fixtureFile, JSON.stringify({ rows: saved.rows.slice(-1) }))
+  assert.deepEqual((await reopened.readSession(session.id)).map(row => row.seq), [8])
+})
+
 test('完整宿主事件与只读接口接线，不把标识交给 QQ 发送', async t => {
   const { writeFile, mkdir } = await import('node:fs/promises')
   const { createFakeDsh } = await import('./helpers/fake-dsh.js')
@@ -103,7 +148,7 @@ test('完整宿主事件与只读接口接线，不把标识交给 QQ 发送', a
     fake.dispose(); await app.dispose?.()
     if (previous === undefined) delete process.env.AURABOT_DATA_DIR
     else process.env.AURABOT_DATA_DIR = previous
-    await rm(dir, { recursive: true, force: true })
+    try { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
   })
   await app.ready
   // The route is harmless for unrelated and unrecorded conversations.

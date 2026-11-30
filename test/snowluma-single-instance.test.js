@@ -56,24 +56,40 @@ test('start：端口被占用、等待后仍不释放且网关不健康 → 拒�
   assert.equal(spawned, 0, '不能继续 spawn 第二套 SnowLuma')
 })
 
-test('start：网关健康时直接复用，不 spawn', async () => {
-  const cfg = makeCfg()
-  let spawned = 0
-  let portProbed = false
-  const mgr = createSnowLumaManager({ getConfig: () => cfg, log: noLog })
-  const r = await mgr.start({
-    probe: {
-      running: async () => false,
-      gatewayHealthy: async () => true,
-      portOpen: async () => { portProbed = true; return true },
-      waitPortFree: async () => false,
-      spawn: () => { spawned++; return fakeChild() },
-    },
-  })
-  assert.equal(r.ok, true)
-  assert.match(r.message, /直接复用/)
-  assert.equal(spawned, 0)
-  assert.equal(portProbed, false, '网关健康时不用再探端口')
+test('start：复用健康网关时覆盖控制台的旧状态且不 spawn', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('控制台未响应') })
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  for (const waitForPort of [false, true]) {
+    const cfg = makeCfg()
+    let spawned = 0
+    let portProbed = false
+    let gatewayChecks = 0
+    const mgr = createSnowLumaManager({ getConfig: () => cfg, log: noLog })
+    const r = await mgr.start({
+      probe: {
+        gatewayHealthy: async () => {
+          assert.deepEqual(mgr.statusSnapshot(), { installed: true, running: false })
+          return ++gatewayChecks > Number(waitForPort)
+        },
+        portOpen: async () => { portProbed = true; return true },
+        waitPortFree: async () => true,
+        spawn: () => { spawned++; return fakeChild() },
+      },
+    })
+    assert.equal(r.ok, true)
+    assert.match(r.message, /直接复用/)
+    assert.deepEqual(mgr.statusSnapshot(), { installed: true, running: true })
+    assert.equal(spawned, 0)
+    assert.equal(portProbed, waitForPort)
+
+    now += 30_000
+    await mgr.refreshStatusSnapshot()
+    assert.deepEqual(mgr.statusSnapshot(), { installed: true, running: true })
+    now += 31_000
+    await mgr.refreshStatusSnapshot()
+    assert.deepEqual(mgr.statusSnapshot(), { installed: true, running: false }, '控制台失败不延长网关观测的有效期')
+  }
 })
 
 test('start：端口空闲时正常启动', async () => {

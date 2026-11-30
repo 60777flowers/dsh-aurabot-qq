@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { makeTestIdentity } from './helpers/identity.js'
 
 let createPurpose
 let normalize
@@ -57,10 +58,13 @@ function setup({ remind = {}, extPurpose = {}, onTurnEnd = () => ({ ok: true }) 
     async runSystemTurn() { return '嗯' },
     async deliver(chatId, text, opts = {}) { pushed.push({ chatId, text }); return { missedAt: [], failed: 0, errors: [], sent: text } },
   }
+  const identity = makeTestIdentity(OWNER)
   const p = createPurpose({
     getConfig: () => cfg,
     setConfig: (next) => { Object.assign(cfg, next) },
     hub,
+    identity,
+    routeOwner: identity.routeOwner,
     log: { info() {}, warn() {} },
     isMuted: () => false,
     mood: () => null,

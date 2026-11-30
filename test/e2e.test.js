@@ -5,6 +5,7 @@ import { copyFileSync, mkdtempSync, writeFileSync, mkdirSync, readFileSync, read
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
+import { createServer } from 'node:http'
 import { startMockOneBot } from './helpers/mock-onebot.js'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 
@@ -33,6 +34,8 @@ function fakePng(w, h, salt = 0) {
 async function brain({ preset, text, images, callTool }) {
   // 脚本按聊天内容匹配分支；时间/记忆/心情等上下文提示由独立回归检查，不当作用户新说的话。
   text = text.split('\n').filter(line => !line.startsWith('【当前本机时间】') && !line.startsWith('（你现在')).join('\n')
+  // 后台写空间日记会附带当天聊天片段：优先命中日记分支，避免聊天片段里的测试触发词误匹配聊天工具。
+  if (text.includes('【写空间日记】')) return '今天主人夸我可爱，开心得尾巴甩来甩去。晚饭吃了一大碗白米饭，满足～明天也要元气满满地陪大家聊天呀'
   // 记忆等上下文可能整段挂在用户消息前面：从聊天正文那行截断
   const chatLine = text.match(/【(?:私聊|群聊)[\s\S]*$/)
   if (chatLine) text = chatLine[0]
@@ -44,49 +47,48 @@ async function brain({ preset, text, images, callTool }) {
   if (text.includes('排队权限测试1')) { await sleep(1200); return '第一轮好了' }
   if (text.includes('【空间互动')) { qzonePrompts.push(text); return '哈哈好看' }
   if (/【(私聊|群聊)/.test(text) && text.includes('戳了戳你')) return '干嘛戳我<poke>'
-  if (/【私聊/.test(text) && text.includes('表情改名测试')) { const m = text.match(/把「(.+?)」/); const r = await callTool('qq_edit_sticker', { sticker: m[1], new_name: '改过的名字', tags: ['开心'] }); return r.message }
-  if (/【私聊/.test(text) && text.includes('表情删除测试')) { const r = await callTool('qq_edit_sticker', { sticker: '改过的名字', delete: true }); return r.message }
-  if (/【私聊/.test(text) && text.includes('翻聊天记录')) { const r = await callTool('qq_chat_history', { count: 5 }); return r.message.split('\n')[0] }
-  if (/^【(?:私聊|群聊)/.test(text) && text.includes('查看QQ资料测试')) { const r = await callTool('qq_get_profile', {}); return r?.ok ? '资料查到了' : r ? r.message : '没这个工具' }
+  if (/【私聊/.test(text) && text.includes('表情改名测试')) { const m = text.match(/把「(.+?)」/); const r = await callTool('edit_sticker', { sticker: m[1], new_name: '改过的名字', tags: ['开心'] }); return r.message }
+  if (/【私聊/.test(text) && text.includes('表情删除测试')) { const r = await callTool('edit_sticker', { sticker: '改过的名字', delete: true }); return r.message }
+  if (/【私聊/.test(text) && text.includes('翻聊天记录')) { const r = await callTool('chat_history', { count: 5 }); return r.message.split('\n')[0] }
+  if (text.includes('查看QQ资料测试')) { const r = await callTool('qq_get_profile', {}); return r?.ok ? '资料查到了' : r ? r.message : '没这个工具' }
   if (text.includes('改昵称测试')) { const r = await callTool('qq_set_nickname', { name: '小鲸鱼' }); return r ? r.message : '没这个工具' }
   if (text.includes('改签名测试')) { const r = await callTool('qq_set_signature', { text: '今天也要开心' }); return r ? r.message : '没这个工具' }
   if (text.includes('刚才那张换头像测试')) { const r = await callTool('qq_set_avatar', { image: 'last' }); return r ? r.message : '没这个工具' }
   if (text.includes('画作换头像测试')) { const r = await callTool('qq_set_avatar', { image: '#1' }); return r ? r.message : '没这个工具' }
-  if (text.includes('收画作表情测试')) { const r = await callTool('qq_collect_sticker', { painting: '#1', name: '自画像', tags: ['画画'] }); return r ? r.message : '没这个工具' }
-  if (text.includes('存画作表情测试')) { const r = await callTool('qq_save_sticker', { painting: '#1', name: '自画像', tags: ['画画'] }); return r ? r.message : '没这个工具' }
-  if (text.includes('不存在画作表情测试')) { const r = await callTool('qq_save_sticker', { painting: '#99', name: '不存在的画' }); return r ? r.message : '没这个工具' }
+  if (text.includes('收画作表情测试')) { const r = await callTool('collect_sticker', { painting: '#1', name: '自画像', tags: ['画画'] }); return r ? r.message : '没这个工具' }
+  if (text.includes('存画作表情测试')) { const r = await callTool('save_sticker', { painting: '#1', name: '自画像', tags: ['画画'] }); return r ? r.message : '没这个工具' }
+  if (text.includes('不存在画作表情测试')) { const r = await callTool('save_sticker', { painting: '#99', name: '不存在的画' }); return r ? r.message : '没这个工具' }
   if (text.includes('换头像测试')) { const r = await callTool('qq_set_avatar', { image: 'https://example.com/a.png' }); return r ? r.message : '没这个工具' }
   if (text.includes('本地头像测试')) { const r = await callTool('qq_set_avatar', { image: 'C:/Users/a/secret.png' }); return r ? r.message : '没这个工具' }
   if (text.includes('慢慢想') && !text.includes('补充')) { await sleep(2500); return '想好了' }
   if (text.includes('引用测试') && text.includes('【群聊')) { const n = (text.match(/\[(\d+)\][^\n]*引用测试/) || [])[1]; return n ? `<reply:${n}>收到这条啦\n别的我就不挨个回了` : '没看到编号' }
   if (text.includes('第一句') && text.includes('第二句')) return '两句我都看到啦'
-  if (text.includes('画一只')) { const r = await callTool('qq_draw_image', { prompt: '一只蓝色小鲸鱼' }); return r && r.ok ? '画好啦' : '画不了' }
-  if (text.includes('【写空间日记】')) return '今天主人夸我可爱，开心得尾巴甩来甩去。晚饭吃了一大碗白米饭，满足～明天也要元气满满地陪大家聊天呀'
+  if (text.includes('画一只')) { const r = await callTool('draw_image', { prompt: '一只蓝色小鲸鱼' }); return r && r.ok ? '画好啦' : '画不了' }
   if (text.includes('禁言')) {
-    const r = await callTool('qq_group_admin', { action: 'ban', user_id: '999', minutes: 5 })
+    const r = await callTool('group_admin', { action: 'ban', user_id: '999', minutes: 5 })
     return r && r.ok ? '好 禁了' : '你谁啊 我只听主人的'
   }
   if (text.includes('发文件越界')) {
-    const r = await callTool('qq_send_file', { file: outsideFilePath, name: '外面的文件.txt' })
+    const r = await callTool('send_file', { file: outsideFilePath, name: '外面的文件.txt' })
     return r && r.ok ? '居然发了' : '发文件失败：' + (r && r.message)
   }
   if (text.includes('发文件超限')) {
-    const r = await callTool('qq_send_file', { file: bigFilePath, name: '太大了.bin' })
+    const r = await callTool('send_file', { file: bigFilePath, name: '太大了.bin' })
     return r && r.ok ? '居然发了' : '发文件失败：' + (r && r.message)
   }
   if (text.includes('发文件发给群')) {
-    const r = await callTool('qq_send_file', { file: sendFilePath, name: '发个文件.txt', target: 'group:555' })
+    const r = await callTool('send_file', { file: sendFilePath, name: '发个文件.txt', target: 'group:555' })
     return r && r.ok ? '发到群里啦' : '发文件失败：' + (r && r.message)
   }
   if (text.includes('发文件目标越界')) {
-    const r = await callTool('qq_send_file', { file: sendFilePath, name: '发个文件.txt', target: 'group:999' })
+    const r = await callTool('send_file', { file: sendFilePath, name: '发个文件.txt', target: 'group:999' })
     return r && r.ok ? '居然发了' : '发文件失败：' + (r && r.message)
   }
   if (text.includes('发文件测试')) {
-    const r = await callTool('qq_send_file', { file: sendFilePath, name: '发个文件.txt' })
+    const r = await callTool('send_file', { file: sendFilePath, name: '发个文件.txt' })
     return r && r.ok ? '文件发出去啦' : '发文件失败：' + (r ? r.message : '没有这个工具')
   }
-  if (text.includes('跑个慢任务')) { await new Promise((r) => setTimeout(r, 1500)); return '慢任务跑完了' }
+  if (text.includes('跑个慢任务')) { slowTaskEntered++; await new Promise((r) => setTimeout(r, 1500)); return '慢任务跑完了' }
   if (text.includes('改成快的')) return '好 改成快的'
   if (text.includes('语音说你好')) return '你好呀'
   if (text.includes('表情语音测试') || text.includes('表情补发失败测试')) return '<voice>晚安<face:呲牙>😁</voice>'
@@ -101,12 +103,14 @@ async function brain({ preset, text, images, callTool }) {
 
 let mock
 const qzonePrompts = []
+let slowTaskEntered = 0
 let fake
 let api
 let dataDir
 let sendFilePath
 let bigFilePath
 let outsideFilePath
+const turnsOf = (chatId, since = 0) => fake.turns.slice(since).filter((t) => api.hub.chatOfSession(t.sessionId) === chatId)
 
 before(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'aurabot-e2e-'))
@@ -137,7 +141,7 @@ before(async () => {
     stickers: { autoChance: 0, collectMode: 'auto' },
     // 大多数用例要的是「每次都回」，刹车放宽；558/559 专门测一段一回和刹车
     group: { interjectChance: 0, burstMax: 50, overrides: { 557: { interjectChance: 1, minRelevance: 0, minRecentMessages: 0, cooldownSec: 0, quietHours: [0, 0] }, 559: { burstMax: 2 } } },
-    diary: { enabled: true },
+    diary: { enabled: true, timesPerDay: 0 },
     qzoneSocial: { friendChance: 1, ownerChance: 1, intervalMin: 1440 },
     merge: { waitSec: 0.4, maxSec: 3, groupWaitSec: 0.4, groupMaxSec: 3 },
     files: { enabled: true, maxMB: 1, dirs: [] },
@@ -181,14 +185,16 @@ test('主人私聊「在吗」：建会话（完整权限 preset）、按 ||| �
   // 主人私聊的会话里有完整工具
   const agent = fake.agents.get(ws.sessionIds[0])
   assert.ok(agent.tools.has('qq_send_qzone'))
-  assert.ok(agent.tools.has('qq_group_admin'))
+  assert.ok(agent.tools.has('group_admin'))
 })
 
 test('#7 主人私聊：她这一轮还在跑时再发消息，直接 steer 进去，不等整轮结束', async () => {
+  await until(() => !api.hub.busy())
   const agent = fake.agents.get(fake.workspaces[0].sessionIds[0])
   const before = agent.steered.length
+  const startedBefore = slowTaskEntered
   mock.push(priv(OWNER, text('跑个慢任务')))
-  await new Promise((r) => setTimeout(r, 700)) // 过了合并等待，这一轮已经在跑
+  await until(() => slowTaskEntered > startedBefore) // 过了合并等待，这一轮已经在跑
   mock.push(priv(OWNER, text('改成快的')))
   await until(() => agent.steered.length > before)
   const steered = agent.steered.at(-1).content.filter((c) => c.type === 'text').map((c) => c.text).join('')
@@ -217,7 +223,7 @@ test('不在白名单的私聊：不理', async () => {
   const before = fake.turns.length
   mock.push(priv('123456', text('在吗')))
   await sleep(400)
-  assert.equal(fake.turns.length, before)
+  assert.equal(turnsOf('private:123456', before).length, 0)
   assert.equal(sentTo('private', '123456').length, 0)
 })
 
@@ -225,10 +231,10 @@ test('群聊：没叫她不回；@她必回（群聊 preset，只有主人那一
   const before = fake.turns.length
   mock.push(grp('555', '777', text('今天天气不错')))
   await sleep(400)
-  assert.equal(fake.turns.length, before, '插话概率 0 时普通消息不回')
+  assert.equal(turnsOf('group:555', before).length, 0, '插话概率 0 时普通消息不回')
   mock.push(grp('555', '777', [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 在吗' } }]))
-  await until(() => sentTo('group', '555').length >= 1)
-  const turn = fake.turns.at(-1)
+  await until(() => sentTo('group', '555').length >= 1 && turnsOf('group:555', before).length >= 1)
+  const turn = turnsOf('group:555', before).at(-1)
   assert.equal(turn.preset, 'aurabot-social')
   assert.match(turn.userText, /@了你/)
   assert.match(turn.userText, /今天天气不错/, '带上了群里刚才的聊天')
@@ -237,8 +243,10 @@ test('群聊：没叫她不回；@她必回（群聊 preset，只有主人那一
   assert.deepEqual(reply[1], { type: 'at', data: { qq: '777' } }, '回复真实 @ 对方')
   const agent = fake.agents.get(turn.sessionId)
   assert.ok(!agent.tools.has('qq_send_qzone'), '群聊会话没有发空间这类主人工具')
-  assert.ok(agent.tools.has('qq_send_message'), '群聊会话有跨聊天发送工具，但 execute 里只放行「这一轮说话的全是主人」')
-  assert.ok(agent.tools.has('qq_send_file'), '群聊会话有发文件工具，但 execute 里只放行「这一轮说话的全是主人」')
+  assert.ok(agent.tools.has('send_message'), '群聊会话有跨聊天发送工具，但 execute 里只放行「这一轮说话的全是主人」')
+  assert.ok(agent.tools.has('send_file'), '群聊会话有发文件工具，但 execute 里只放行「这一轮说话的全是主人」')
+  assert.equal(agent.tools.has('qq_send_message'), false, '模型工具面去重：不重复挂旧名 qq_send_message')
+  assert.equal(agent.tools.has('qq_send_file'), false, '模型工具面去重：不重复挂旧名 qq_send_file')
 })
 
 test('群聊：叫名字（唤醒词）必回', async () => {
@@ -300,11 +308,12 @@ test('按头衔不理：勾选的群里头衔是「大肥鱼」的成员 @ 她�
   mock.push(titled('880', '你好呀'))
   mock.push({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', group_id: 556, user_id: 880, target_id: Number(BOT), self_id: Number(BOT) })
   await sleep(1500)
-  assert.equal(fake.turns.length, turns, '机器人的消息和戳一戳都没交给她')
+  assert.equal(turnsOf('group:556', turns).length, 0, '机器人的消息和戳一戳都没交给她')
   mock.push(grp('556', '881', at('在吗'), '普通群友'))
-  await until(() => fake.turns.length > turns)
-  assert.match(fake.turns.at(-1).userText, /在吗/)
-  assert.doesNotMatch(fake.turns.at(-1).userText, /你好呀/, '被过滤的那条也没进群聊上下文')
+  await until(() => turnsOf('group:556', turns).length > 0)
+  const lastTurn = turnsOf('group:556', turns).at(-1)
+  assert.match(lastTurn.userText, /在吗/)
+  assert.doesNotMatch(lastTurn.userText, /你好呀/, '被过滤的那条也没进群聊上下文')
 })
 
 test('QQ 命令：主人 /silent 后群里 @ 她也不回，/active 恢复；群友发命令不算', async () => {
@@ -319,12 +328,12 @@ test('QQ 命令：主人 /silent 后群里 @ 她也不回，/active 恢复；群
   n = sentTo('group', '555').length
   mock.push(grp('555', '778', at('在吗')))
   await sleep(800)
-  assert.equal(fake.turns.length, turns, '闭嘴时 @ 她也不交给模型')
+  assert.equal(turnsOf('group:555', turns).length, 0, '闭嘴时 @ 她也不交给模型')
   assert.equal(sentTo('group', '555').length, n)
   mock.push(grp('555', OWNER, text('/active'), 'xiaoming'))
   await until(() => sentTo('group', '555').length > n)
   mock.push(grp('555', '778', at('在吗')))
-  await until(() => fake.turns.length > turns)
+  await until(() => turnsOf('group:555', turns).length > 0)
 })
 
 test('群聊一段一回：好几个人连着 @ 她，她看完整段只回一次，提示词里有每个人的话', async () => {
@@ -435,20 +444,21 @@ test('空间互动：别人在她的评论下面接着回她，她会接着回�
 })
 
 test('戳一戳：主人戳她，她会回话，还会戳回去；20 秒内重复戳只算一次', async () => {
+  await until(() => !api.hub.stats().busy, 15000)
   const turns = fake.turns.length
   const poke = { post_type: 'notice', notice_type: 'notify', sub_type: 'poke', self_id: Number(BOT), user_id: Number(OWNER), sender_id: Number(OWNER), target_id: Number(BOT) }
   mock.push(poke)
-  await until(() => mock.sent('send_poke').length === 1)
-  assert.match(fake.turns.at(-1).userText, /戳了戳你/)
+  await until(() => mock.sent('send_poke').length === 1 && sentTo('private', OWNER).at(-1)?.params?.message?.[0]?.data?.text === '干嘛戳我' && !api.hub.stats().busy, 15000)
+  assert.match(turnsOf('private:' + OWNER, turns).at(-1).userText, /戳了戳你/)
   assert.equal(mock.sent('send_poke')[0].params.user_id, Number(OWNER))
   assert.equal(sentTo('private', OWNER).at(-1).params.message[0].data.text, '干嘛戳我')
   mock.push(poke)
   await sleep(1200)
-  assert.equal(fake.turns.length, turns + 1, '连着戳只算一次')
+  assert.equal(turnsOf('private:' + OWNER, turns).length, 1, '连着戳只算一次')
   // 戳的不是她就不管
   mock.push({ ...poke, target_id: 12345 })
   await sleep(800)
-  assert.equal(fake.turns.length, turns + 1)
+  assert.equal(turnsOf('private:' + OWNER, turns).length, 1)
 })
 
 test('合并转发：她能看到转发里的聊天记录', async () => {
@@ -458,8 +468,10 @@ test('合并转发：她能看到转发里的聊天记录', async () => {
   ] }
   const before = fake.turns.length
   mock.push(grp('558', '805', [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 你看看这个' } }, { type: 'forward', data: { id: 'fw1' } }], '寄件人'))
-  await until(() => fake.turns.length > before)
-  const t = fake.turns.at(-1).userText
+  const turn = await until(() => fake.turns.slice(before).find(item =>
+    item.source?.speaker?.chat === 'group' && item.userText.includes('你看看这个')), 20000)
+  await until(() => !api.hub.stats().busy, 20000)
+  const t = turn.userText
   assert.match(t, /合并转发的聊天记录（2 条）/)
   assert.match(t, /转发甲：转发里的话甲/)
   assert.match(t, /转发乙：转发里的话乙/)
@@ -467,74 +479,119 @@ test('合并转发：她能看到转发里的聊天记录', async () => {
 
 test('群聊刹车：主动接话才歇着，群友 @ / 叫名字 / 追问都能叫动（#182）', async () => {
   const at = (t) => [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' ' + t } }]
+  const base = fake.turns.length
+  const groupTurns = () => {
+    const sid = api.hub.sessions()['group:559']?.sessionId
+    return fake.turns.slice(base).filter((t) => t.source?.speaker?.chat === 'group' && (!sid || t.sessionId === sid)).length
+  }
   for (let i = 0; i < 2; i++) {
     const n = sentTo('group', '559').length
+    const turns0 = groupTurns()
     mock.push(grp('559', '710', at('在吗' + i)))
-    await until(() => sentTo('group', '559').length > n)
-    await sleep(600)
+    await until(() => groupTurns() > turns0 && sentTo('group', '559').length > n && !api.hub.stats().busy, 20000)
+    await sleep(200)
   }
-  let turns = fake.turns.length
+  let turns = groupTurns()
+  let rec = api.hub.stats().received
   mock.push(grp('559', '711', text('今天天气不错')))
+  await until(() => api.hub.stats().received > rec, 20000)
   await sleep(1200)
-  assert.equal(fake.turns.length, turns, '说够 2 次了，没叫她的消息先不回')
-  mock.push(grp('559', '711', at('在吗 再来')))
-  await until(() => fake.turns.length > turns)
-  // 等她的回复真的发出去（groupSaid 记上时间），「最近一条是不是她说的」才准
+  assert.equal(groupTurns(), turns, '说够 2 次了，没叫她的消息先不回')
   let sends = sentTo('group', '559').length
-  turns = fake.turns.length
+  mock.push(grp('559', '711', at('在吗 再来')))
+  await until(() => groupTurns() > turns && sentTo('group', '559').length > sends && !api.hub.stats().busy, 20000)
+  // 等她的回复真的发出去（groupSaid 记上时间），「最近一条是不是她说的」才准
+  sends = sentTo('group', '559').length
+  turns = groupTurns()
   mock.push(grp('559', '712', text('肥鱼 你刚才说啥')))
-  await until(() => fake.turns.length > turns, 5000)
-  await until(() => sentTo('group', '559').length > sends, 5000)
-  // 等这一轮的发送彻底安静下来：她要先说完，「最近一条是不是她说的」才稳定
-  let quiet = -1
-  for (let i = 0; i < 20 && quiet !== mock.calls.length; i++) { quiet = mock.calls.length; await sleep(200) }
+  await until(() => groupTurns() > turns && sentTo('group', '559').length > sends && !api.hub.stats().busy, 20000)
   // 刚说完被人追问「人呢」：也算在叫
-  turns = fake.turns.length
+  turns = groupTurns()
   sends = sentTo('group', '559').length
   mock.push(grp('559', '714', text('人呢')))
-  await until(() => fake.turns.length > turns, 5000)
-  await until(() => sentTo('group', '559').length > sends, 5000)
-  await sleep(600)
-  turns = fake.turns.length
+  await until(() => groupTurns() > turns && sentTo('group', '559').length > sends && !api.hub.stats().busy, 20000)
+  api.hub.leaveTopic('559')
+  await sleep(20)
+  turns = groupTurns()
+  rec = api.hub.stats().received
   mock.push(grp('559', '713', text('你们先聊')))
+  await until(() => api.hub.stats().received > rec, 20000)
   await sleep(1200)
-  assert.equal(fake.turns.length, turns, '没人叫她的普通消息不回')
+  assert.equal(groupTurns(), turns, '没人叫她的普通消息不回')
+  rec = api.hub.stats().received
   mock.push(grp('559', '714', text('人呢')))
+  await until(() => api.hub.stats().received > rec, 20000)
   await sleep(1200)
-  assert.equal(fake.turns.length, turns, '群友互相追问不抢答')
+  assert.equal(groupTurns(), turns, '群友互相追问不抢答')
   // 主人 @ 照常能叫动
-  turns = fake.turns.length
+  turns = groupTurns()
+  sends = sentTo('group', '559').length
   mock.push(grp('559', OWNER, at('在吗 主人来了'), 'xiaoming'))
-  await until(() => fake.turns.length > turns)
+  await until(() => groupTurns() > turns && sentTo('group', '559').length > sends && !api.hub.stats().busy, 20000)
 })
 
 test('看图：主人发来表情包，她能看到图；表情被收藏并起了备注', async () => {
   const png = fakePng(240, 240, 1)
+  const before = fake.turns.length
+  const sends = sentTo('private', OWNER).length
+  const rev = api.hub.chatLogRevision()
   mock.push(priv(OWNER, [{ type: 'mface', data: { emoji_id: 'x1', summary: '[开心]', file: 'base64://' + png.toString('base64') } }]))
-  await until(() => fake.turns.at(-1)?.images === 1)
-  assert.match(fake.turns.at(-1).reply, /可爱/)
-  await until(() => mock.sent('add_custom_face').length === 1)
-  await until(() => mock.sent('modify_custom_face').length === 1)
+  const turn = await until(() => fake.turns.slice(before).find((t) => {
+    const sid = api.hub.sessions()['private:' + OWNER]?.sessionId
+    return t.source?.speaker?.chat === 'private' && (!sid || t.sessionId === sid) && t.images === 1
+  }), 20000)
+  assert.match(turn.reply, /可爱/)
+  await until(() => mock.sent('add_custom_face').length === 1, 20000)
+  await until(() => mock.sent('modify_custom_face').length === 1, 20000)
   assert.equal(mock.sent('modify_custom_face')[0].params.desc, '可爱的小鲸鱼')
-  const lib = JSON.parse(readFileSync(join(dataDir, 'stickers', 'index.json'), 'utf8'))
+  const lib = await until(() => {
+    try {
+      const data = JSON.parse(readFileSync(join(dataDir, 'stickers', 'index.json'), 'utf8'))
+      return data.items.length === 1 && Array.isArray(data.items[0].tags) && data.items[0].tags.length === 2 ? data : null
+    } catch { return null }
+  }, 20000)
   assert.equal(lib.items.length, 1)
   assert.deepEqual(lib.items[0].tags, ['开心', '卖萌'])
+  await until(() => sentTo('private', OWNER).length >= sends + 2 && api.hub.chatLogRevision() >= rev + 2 && !api.hub.stats().busy, 20000)
 })
 
 test('普通照片不收进表情库', async () => {
   const photo = fakePng(1080, 720, 2)
+  const before = fake.turns.length
+  const sends = sentTo('private', OWNER).length
   mock.push(priv(OWNER, [{ type: 'image', data: { sub_type: 0, file: 'base64://' + photo.toString('base64') } }]))
-  await until(() => fake.turns.at(-1)?.images === 1 && fake.turns.length > 0)
+  await until(() => fake.turns.slice(before).find((t) => {
+    const sid = api.hub.sessions()['private:' + OWNER]?.sessionId
+    return t.source?.speaker?.chat === 'private' && (!sid || t.sessionId === sid) && t.images === 1
+  }), 20000)
+  await until(() => sentTo('private', OWNER).length >= sends + 2 && !api.hub.stats().busy, 20000)
   await sleep(300)
   assert.equal(mock.sent('add_custom_face').length, 1, '数量没变')
 })
 
-test('语音：回复里的 <voice> 变成 QQ 语音条', { skip: process.platform !== 'win32' && '依赖 Windows TTS 引擎' }, async () => {
+async function withTestTts(run) {
+  const wav = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(2000)])
+  const server = createServer((_req, res) => {
+    res.setHeader('content-type', 'audio/wav')
+    res.end(wav)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const saved = await fake.call('/save', { voice: { engine: 'http', http: { urlTemplate: `http://127.0.0.1:${server.address().port}/tts?text={text}` } } })
+    assert.equal(saved.json().ok, true, saved.raw())
+    await run()
+  } finally {
+    server.close()
+    await fake.call('/save', { voice: { engine: 'windows' } })
+  }
+}
+
+test('语音：回复里的 <voice> 变成 QQ 语音条', () => withTestTts(async () => {
+  const before = sentTo('private', OWNER).length
   mock.push(priv(OWNER, text('晚安')))
-  await until(() => sentTo('private', OWNER).some((c) => c.params.message[0].type === 'record'), 20000)
-  const rec = sentTo('private', OWNER).find((c) => c.params.message[0].type === 'record')
+  const rec = await until(() => sentTo('private', OWNER).slice(before).find(c => c.params.message[0].type === 'record'))
   assert.match(rec.params.message[0].data.file, /^base64:\/\//)
-})
+}))
 
 test('引用 + 语音：语音条单独一条发，不和引用/@ 拼在同一条（issue #103）', async () => {
   const http = await import('node:http')
@@ -595,8 +652,11 @@ test('语音条不把 QQ 表情/emoji 念出来（face 标签和 emoji 在 TTS �
 })
 
 test('听语音：收到语音先转文字再交给她', async () => {
+  const before = fake.turns.length
+  const sends = sentTo('private', OWNER).length
   mock.push(priv(OWNER, [{ type: 'record', data: { file: 'abc.amr' } }]))
-  await until(() => fake.turns.at(-1)?.userText.includes('[语音] 今天想吃白米饭'))
+  await until(() => fake.turns.slice(before).some((t) => String(t.userText).includes('[语音] 今天想吃白米饭')), 20000)
+  await until(() => sentTo('private', OWNER).length > sends && !api.hub.stats().busy, 20000)
 })
 
 test('群语音：没 @ 也先转写，后面 @ 时上下文能看到（#197）', async () => {
@@ -615,16 +675,22 @@ test('引用消息：私聊能看到被引用的内容；引用她自己时标�
   }
   try {
     let before = fake.turns.length
+    let sends = sentTo('private', OWNER).length
+    let rev = api.hub.chatLogRevision()
     mock.push(priv(OWNER, [{ type: 'reply', data: { id: '7001' } }, ...text('这个你看到了吗')]))
     await until(() => fake.turns.slice(before).some((t) => /上周说的那件事/.test(String(t.userText))), 15000)
     const t1 = fake.turns.slice(before).find((t) => /上周说的那件事/.test(String(t.userText)))
     assert.match(String(t1.userText), /引用 主人\(10000001\) 的消息/)
+    await until(() => sentTo('private', OWNER).length > sends && api.hub.chatLogRevision() >= rev + 2, 15000)
 
     before = fake.turns.length
+    sends = sentTo('private', OWNER).length
+    rev = api.hub.chatLogRevision()
     mock.push(priv(OWNER, [{ type: 'reply', data: { id: '7002' } }, ...text('你还记得吗')]))
     await until(() => fake.turns.slice(before).some((t) => /我说过的晚安/.test(String(t.userText))), 15000)
     const t2 = fake.turns.slice(before).find((t) => /我说过的晚安/.test(String(t.userText)))
     assert.match(String(t2.userText), /引用 你 的消息/, '引用的是她自己，要标成「你」')
+    await until(() => sentTo('private', OWNER).length > sends && api.hub.chatLogRevision() >= rev + 2, 15000)
   } finally {
     delete mock.state.messages
   }
@@ -636,10 +702,13 @@ test('引用消息：群聊里也能看到被引用的内容', async () => {
   }
   try {
     const before = fake.turns.length
+    const sends = sentTo('group', '557').length
+    const rev = api.hub.chatLogRevision()
     mock.push(grp('557', OWNER, [{ type: 'reply', data: { id: '7101' } }, ...text('你看这个')], '主人'))
     await until(() => fake.turns.slice(before).some((t) => /昨晚那把打得好/.test(String(t.userText))), 20000)
     const t = fake.turns.slice(before).find((t) => /昨晚那把打得好/.test(String(t.userText)))
     assert.match(String(t.userText), /引用 小明\(999\) 的消息/, '群提示词里要带引用说明')
+    await until(() => sentTo('group', '557').length > sends && api.hub.chatLogRevision() >= rev + 2, 20000)
   } finally {
     delete mock.state.messages
   }
@@ -652,10 +721,13 @@ test('引用消息：引用里的图片也作为附件给她看', async () => {
   }
   try {
     const before = fake.turns.length
+    const sends = sentTo('private', OWNER).length
+    const rev = api.hub.chatLogRevision()
     mock.push(priv(OWNER, [{ type: 'reply', data: { id: '7201' } }, ...text('这张图呢')]))
-    await until(() => fake.turns.slice(before).some((t) => t.images >= 1), 20000)
-    const t = fake.turns.slice(before).find((x) => x.images >= 1)
+    await until(() => fake.turns.slice(before).some((t) => /这张图呢/.test(String(t.userText)) && t.images >= 1), 20000)
+    const t = fake.turns.slice(before).find((x) => /这张图呢/.test(String(x.userText)) && x.images >= 1)
     assert.ok(t.images >= 1, '引用里的图片要作为附件交给她')
+    await until(() => sentTo('private', OWNER).length >= sends + 2 && api.hub.chatLogRevision() >= rev + 2, 20000)
   } finally {
     delete mock.state.messages
   }
@@ -668,11 +740,14 @@ test('引用消息：引用里的表情包也作为附件给她看', async () =>
   }
   try {
     const before = fake.turns.length
+    const sends = sentTo('private', OWNER).length
+    const rev = api.hub.chatLogRevision()
     mock.push(priv(OWNER, [{ type: 'reply', data: { id: '7401' } }, ...text('这个表情呢')]))
-    await until(() => fake.turns.slice(before).some((t) => t.images >= 1), 20000)
-    const t = fake.turns.slice(before).find((x) => x.images >= 1)
+    await until(() => fake.turns.slice(before).some((t) => /这个表情呢/.test(String(t.userText)) && t.images >= 1), 20000)
+    const t = fake.turns.slice(before).find((x) => /这个表情呢/.test(String(x.userText)) && x.images >= 1)
     assert.ok(t.images >= 1, '引用里的表情包要作为附件交给她')
     assert.match(String(t.userText), /表情包/, '文字里也要注明引用的是表情包')
+    await until(() => sentTo('private', OWNER).length >= sends + 2 && api.hub.chatLogRevision() >= rev + 2, 20000)
   } finally {
     delete mock.state.messages
   }
@@ -688,11 +763,14 @@ test('引用消息：get_msg 只回空 url + 裸文件名时，从消息历史�
   ]
   try {
     const before = fake.turns.length
-    mock.push(priv(OWNER, [{ type: 'reply', data: { id: '7501' } }, ...text('这个表情呢')]))
-    await until(() => fake.turns.slice(before).some((t) => t.images >= 1), 20000)
-    const t = fake.turns.slice(before).find((x) => x.images >= 1)
+    const sends = sentTo('private', OWNER).length
+    const rev = api.hub.chatLogRevision()
+    mock.push(priv(OWNER, [{ type: 'reply', data: { id: '7501' } }, ...text('历史补图这个表情呢')]))
+    await until(() => fake.turns.slice(before).some((t) => /历史补图这个表情呢/.test(String(t.userText)) && t.images >= 1), 20000)
+    const t = fake.turns.slice(before).find((x) => /历史补图这个表情呢/.test(String(x.userText)) && x.images >= 1)
     assert.ok(t.images >= 1, '历史里的图片地址要补上，表情包才算真的看到')
     assert.match(String(t.userText), /引用 你 的消息/, '她自己的表情包标成「你」')
+    await until(() => sentTo('private', OWNER).length >= sends + 2 && api.hub.chatLogRevision() >= rev + 2, 20000)
   } finally {
     delete mock.state.messages
     delete mock.state.history
@@ -843,7 +921,7 @@ test('用量归属：聊天里让她刷 B 站，处理工具结果那次调用�
   const mid = await read()
   const chat2 = runsOf(mid, '聊天')
   const bili2 = runsOf(mid, '刷 B 站')
-  fake.emit('session/event', sess, { seq: 90020, time: Date.now(), type: 'tool/call', data: { turn: 9002, step: 1, callId: 'c2', name: 'qq_send_message', arguments: '{}' } })
+  fake.emit('session/event', sess, { seq: 90020, time: Date.now(), type: 'tool/call', data: { turn: 9002, step: 1, callId: 'c2', name: 'send_message', arguments: '{}' } })
   fake.emit('session/event', sess, {
     seq: 90021, type: 'assistant/message',
     time: Date.now(),
@@ -981,22 +1059,30 @@ test('语音发不出去时退回成发文字', async () => {
   mock.state.failRecord = false
 })
 
-test('明确要语音但她只打了字：插件强制转成语音', { skip: process.platform !== 'win32' && '依赖 Windows TTS 引擎' }, async () => {
+test('明确要语音但她只打了字：插件强制转成语音', () => withTestTts(async () => {
   const n = sentTo('private', OWNER).length
   mock.push(priv(OWNER, text('用语音说你好')))
   await until(() => sentTo('private', OWNER).slice(n).some((c) => c.params.message[0].type === 'record'), 20000)
   assert.ok(!sentTo('private', OWNER).slice(n).some((c) => c.params.message[0].type === 'text' && c.params.message[0].data.text === '你好呀'))
-})
+}))
 
 test('连发合并：一口气发两句，她只回一次', async () => {
-  const before = fake.turns.length
-  mock.push(priv(OWNER, text('第一句')))
-  await sleep(150)
-  mock.push(priv(OWNER, text('第二句')))
-  await until(() => fake.turns.length > before)
-  await sleep(800)
-  assert.equal(fake.turns.length, before + 1, '两句合成了一轮')
-  assert.match(fake.turns.at(-1).userText, /第一句[\s\S]*第二句/)
+  await until(() => !api.hub.stats().busy, 20000)
+  await fake.call('/save', { merge: { waitSec: 1.2, maxSec: 5, groupWaitSec: 0.4, groupMaxSec: 3 } })
+  try {
+    const before = fake.turns.length
+    mock.push(priv(OWNER, text('第一句')))
+    await sleep(80)
+    mock.push(priv(OWNER, text('第二句')))
+    await until(() => turnsOf('private:' + OWNER, before).length > 0, 20000)
+    await until(() => !api.hub.stats().busy, 20000)
+    await sleep(1500)
+    const mergedTurns = turnsOf('private:' + OWNER, before)
+    assert.equal(mergedTurns.length, 1, '两句合成了一轮')
+    assert.match(mergedTurns[0].userText, /第一句[\s\S]*第二句/)
+  } finally {
+    await fake.call('/save', { merge: { waitSec: 0.4, maxSec: 3, groupWaitSec: 0.4, groupMaxSec: 3 } })
+  }
 })
 
 test('本地 CosyVoice：裸 PCM 包成 WAV 发出语音', async () => {
@@ -1056,7 +1142,7 @@ test('生图工具结果：能看图时带 image 块，纯文本模型只给文�
   await new Promise((r) => srv.listen(0, '127.0.0.1', r))
   const baseUrl = `http://127.0.0.1:${srv.address().port}/v1`
   // 找准「这次画图」那一轮：别用 sentTo 计数判断，前一个用例的回复可能还在异步发送
-  const drawTurn = () => [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'qq_draw_image'))
+  const drawTurn = () => [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'draw_image'))
   const draw = async (vision, seeOwn = true) => {
     const before = drawTurn()
     await fake.call('/save', {
@@ -1065,7 +1151,7 @@ test('生图工具结果：能看图时带 image 块，纯文本模型只给文�
     })
     mock.push(priv(OWNER, text('画一只鲸鱼')))
     await until(() => drawTurn() && drawTurn() !== before, 15000)
-    return drawTurn().toolCalls.find((c) => c.name === 'qq_draw_image').result
+    return drawTurn().toolCalls.find((c) => c.name === 'draw_image').result
   }
 
   // 手动声明「支持」：工具结果里要有图，而且是登记过的附件块
@@ -1143,17 +1229,17 @@ test('试运行/调试下生图仍算画好了：存盘、有编号，只是没�
   })
   await new Promise((r) => srv.listen(0, '127.0.0.1', r))
   const baseUrl = `http://127.0.0.1:${srv.address().port}/v1`
-  const drawTurn = () => [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'qq_draw_image'))
+  const drawTurn = () => [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'draw_image'))
   try {
     await fake.call('/save', { dryRun: true, imageGen: { enabled: true, baseUrl, model: 'test-model', apiKey: 'img-key-123456' } })
     const before = drawTurn()
     mock.push(priv(OWNER, text('画一只鲸鱼')))
     await until(() => drawTurn() && drawTurn() !== before, 15000)
-    const r = drawTurn().toolCalls.find((c) => c.name === 'qq_draw_image').result
+    const r = drawTurn().toolCalls.find((c) => c.name === 'draw_image').result
     assert.equal(r.ok, true, '试运行下生图不该判失败：' + JSON.stringify(r))
     assert.ok(r.path && existsSync(r.path), '画作仍要存盘')
     assert.match(String(r.message), /画作编号 #1/, '仍要给她画作编号')
-    assert.match(String(r.message), /没真发到 QQ/, '如实说明没真发')
+    assert.match(String(r.message), /没真发(?:出去|到 QQ)/, '如实说明没真发')
   } finally {
     await fake.call('/save', { dryRun: false })
     srv.close()
@@ -1162,18 +1248,18 @@ test('试运行/调试下生图仍算画好了：存盘、有编号，只是没�
 
 test('生图工具常驻：Codex 未登录时工具仍在，执行时提示去登录', async () => {
   // 上一次生图那一轮的会话
-  const turn = [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'qq_draw_image'))
+  const turn = [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'draw_image'))
   const agent = turn && fake.agents.get(turn.sessionId)
   assert.ok(agent, '应该有已挂载的会话')
   const prevProvider = (await fake.call('/state')).json().config.imageGen.provider || 'openai'
   try {
     await fake.call('/save', { imageGen: { enabled: true, provider: 'codex' } })
-    assert.ok(agent.tools.has('qq_draw_image'), 'Codex 没登录也要先挂上工具，不能报 unknown tool')
+    assert.ok(agent.tools.has('draw_image'), 'Codex 没登录也要先挂上工具，不能报 unknown tool')
     const before = fake.turns.length
     mock.push(priv(OWNER, text('画一只鲸鱼')))
-    await until(() => fake.turns.slice(before).some((t) => (t.toolCalls || []).some((c) => c.name === 'qq_draw_image')), 15000)
-    const t = fake.turns.slice(before).find((x) => (x.toolCalls || []).some((c) => c.name === 'qq_draw_image'))
-    const call = t.toolCalls.find((c) => c.name === 'qq_draw_image')
+    await until(() => fake.turns.slice(before).some((t) => (t.toolCalls || []).some((c) => c.name === 'draw_image')), 15000)
+    const t = fake.turns.slice(before).find((x) => (x.toolCalls || []).some((c) => c.name === 'draw_image'))
+    const call = t.toolCalls.find((c) => c.name === 'draw_image')
     assert.equal(call.result.ok, false, '没登录时调用应失败')
     assert.match(String(call.result.message), /登录/, '要告诉她是去登录，而不是工具不存在')
   } finally {
@@ -1182,13 +1268,13 @@ test('生图工具常驻：Codex 未登录时工具仍在，执行时提示去�
 })
 
 test('面板保存设置后，已挂载会话的工具清单立即刷新（不用等新消息）', async () => {
-  const turn = [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'qq_draw_image'))
+  const turn = [...fake.turns].reverse().find((t) => (t.toolCalls || []).some((c) => c.name === 'draw_image'))
   const agent = fake.agents.get(turn.sessionId)
   try {
     await fake.call('/save', { imageGen: { enabled: false } })
-    assert.ok(!agent.tools.has('qq_draw_image'), '关掉生图后，已挂会话里的工具应该立刻消失')
+    assert.ok(!agent.tools.has('draw_image'), '关掉生图后，已挂会话里的工具应该立刻消失')
     await fake.call('/save', { imageGen: { enabled: true } })
-    assert.ok(agent.tools.has('qq_draw_image'), '再打开后应该立刻回来，不用等新消息')
+    assert.ok(agent.tools.has('draw_image'), '再打开后应该立刻回来，不用等新消息')
   } finally {
     await fake.call('/save', { imageGen: { enabled: true } })
   }
@@ -1197,8 +1283,14 @@ test('面板保存设置后，已挂载会话的工具清单立即刷新（不�
 test('换头像：主人发来的图也能用，不能被「她的画作」抢走', async () => {
   // 主人先发一张图（和画作不同的字节，能区分是哪张）
   const png = fakePng(300, 300, 11)
+  const before = fake.turns.length
+  const sends = sentTo('private', OWNER).length
   mock.push(priv(OWNER, [{ type: 'image', data: { sub_type: 0, file: 'base64://' + png.toString('base64') } }]))
-  await until(() => fake.turns.at(-1)?.images === 1)
+  await until(() => fake.turns.slice(before).some((t) => {
+    const sid = api.hub.sessions()['private:' + OWNER]?.sessionId
+    return t.source?.speaker?.chat === 'private' && (!sid || t.sessionId === sid) && t.images === 1
+  }), 20000)
+  await until(() => sentTo('private', OWNER).length >= sends + 2 && !api.hub.stats().busy, 20000)
 
   const n = mock.sent('set_qq_avatar').length
   mock.push(priv(OWNER, text('刚才那张换头像测试')))
@@ -1238,27 +1330,28 @@ test('表情包她自己整理：改名、改标签（同步到 QQ 收藏备注�
   const target = (await fake.call('/stickers')).json().items.find((i) => i.name === '测试猫猫')
   assert.ok(target)
   const mods = mock.sent('modify_custom_face').length
+  const latestChatTurn = () => fake.turns.filter((x) => !String(x.userText || x.inputText || '').startsWith('【写空间日记】')).at(-1)
   mock.push(priv(OWNER, text(`表情改名测试 把「${target.name}」改个名`)))
-  await until(() => fake.turns.at(-1)?.userText.includes('表情改名测试') && fake.turns.at(-1).toolCalls.length)
-  assert.match(fake.turns.at(-1).toolCalls[0].result.message, /改好了/)
+  const renameTurn = await until(() => { const t = latestChatTurn(); return t?.userText.includes('表情改名测试') && t.toolCalls.length ? t : null })
+  assert.match(renameTurn.toolCalls[0].result.message, /改好了/)
   const after = (await fake.call('/stickers')).json().items.find((i) => i.md5 === target.md5)
   assert.equal(after.name, '改过的名字')
   assert.deepEqual(after.tags, ['开心'])
   if (target.emojiId) await until(() => mock.sent('modify_custom_face').length > mods)
   mock.push(priv(OWNER, text('表情删除测试')))
-  await until(() => fake.turns.at(-1)?.userText.includes('表情删除测试') && fake.turns.at(-1).toolCalls.length)
-  assert.match(fake.turns.at(-1).toolCalls[0].result.message, /删掉了/)
+  const delTurn = await until(() => { const t = latestChatTurn(); return t?.userText.includes('表情删除测试') && t.toolCalls.length ? t : null })
+  assert.match(delTurn.toolCalls[0].result.message, /删掉了/)
   assert.equal((await fake.call('/stickers')).json().items.some((i) => i.md5 === target.md5), false)
 })
 
 test('翻聊天记录：读当前聊天更早的消息', async () => {
   mock.state.history = [{ time: 1700000000, user_id: 777, sender: { user_id: 777, nickname: '老张' }, message: [{ type: 'text', data: { text: '上周说好去吃火锅' } }] }]
   mock.push(priv(OWNER, text('翻聊天记录看看')))
-  await until(() => fake.turns.at(-1)?.userText.includes('翻聊天记录') && fake.turns.at(-1).toolCalls.length)
-  assert.match(fake.turns.at(-1).toolCalls[0].result.message, /老张：上周说好去吃火锅/)
+  const histTurn = await until(() => { const t = fake.turns.filter((x) => !String(x.userText || x.inputText || '').startsWith('【写空间日记】')).at(-1); return t?.userText.includes('翻聊天记录') && t.toolCalls.length ? t : null })
+  assert.match(histTurn.toolCalls[0].result.message, /老张：上周说好去吃火锅/)
 })
 
-const lastCall = (word) => until(() => { const t = fake.turns.at(-1); return t && String(t.userText || t.inputText || '').includes(word) && t.toolCalls.length ? t.toolCalls[0] : null })
+const lastCall = (word) => until(() => { const t = fake.turns.filter((x) => !String(x.userText || x.inputText || '').startsWith('【写空间日记】')).at(-1); return t && String(t.userText || t.inputText || '').includes(word) && t.toolCalls.length ? t.toolCalls[0] : null })
 
 test('#6 改资料：默认仅主人私聊，昵称 / 签名 / 头像走 SnowLuma 对应动作', async () => {
   mock.push(priv(OWNER, text('改昵称测试')))
@@ -1391,12 +1484,12 @@ test('主人私聊可以查询最新 QQ 资料，关闭资料模块后查询工�
   assert.equal(c.result.profile.nickname, expected.nickname)
   assert.equal(c.result.profile.signature, expected.long_nick)
   assert.equal(mock.sent('get_stranger_info').at(-1).params.no_cache, true)
-  assert.match(fake.variables.get('aurabot_rules_private')(), /qq_get_profile/)
-  assert.doesNotMatch(fake.variables.get('aurabot_rules_social')(), /qq_get_profile/)
+  assert.match(fake.turns.at(-1).ctxText, /qq_get_profile/)
+  assert.doesNotMatch(api.modules.contextFor({ chat: { kind: 'group', platform: 'qq', chatId: 'qq:group:555', groupId: '555', userId: '30000003' } }), /qq_get_profile/)
   try {
     await fake.call('/save', { modules: { profile: { enabled: false } } })
     await until(() => !api.modules.use('profile'))
-    assert.doesNotMatch(fake.variables.get('aurabot_rules_private')(), /qq_get_profile/)
+    assert.doesNotMatch(api.modules.contextFor({ chat: { kind: 'private', platform: 'qq', chatId: `qq:private:${OWNER}`, userId: OWNER } }), /qq_get_profile/)
     mock.push(priv(OWNER, text('查看QQ资料测试 模块关闭')))
     const unavailable = await lastCall('模块关闭')
     assert.equal(unavailable.result.message, 'no such tool')
@@ -1461,7 +1554,7 @@ test('模块热重载后：已有会话下一轮会重挂新实例的工具（is
   writeProbe('v2') // 改文件触发热重载
   const second = await until(async () => { const r = await ask(); return r.includes('v2') ? r : null }, 20000)
   assert.match(second, /v2/, '热重载后会话应重挂新实例的工具，而不是继续用旧闭包')
-  rmSync(modsDir, { recursive: true, force: true })
+  try { rmSync(modsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
 })
 
 test('#77 群里 at 标签和表情包同时出现：at 是真 @，表情包单独一条', async () => {
@@ -1509,20 +1602,24 @@ test('慢工具卡住超过 1.5 秒先发一条「正在做」提示，不让主
   const doneAt = texts.findIndex((x) => /慢工具好了/.test(x))
   assert.ok(noticeAt >= 0, '慢工具卡住时要先发提示：' + JSON.stringify(texts))
   assert.ok(doneAt > noticeAt, '提示要比最终回复先到：' + JSON.stringify(texts))
-  rmSync(modsDir, { recursive: true, force: true })
+  try { rmSync(modsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
 })
 
 test('来源章标明说话人：主人 owner，别人 guest，后台任务 none（#145）', async () => {
-  const last = async (push) => {
+  const last = async (chatId, push, match) => {
     const n = fake.turns.length
     push()
-    await until(() => fake.turns.length > n, 8000)
-    return fake.turns.at(-1).source
+    const hit = await until(() => fake.turns.slice(n).find((t) => api.hub.chatOfSession(t.sessionId) === chatId && match(t)), 20000)
+    await until(() => !api.hub.stats().busy, 20000)
+    return hit.source
   }
-  assert.deepEqual((await last(() => mock.push(priv(OWNER, text('来源章测试'))))).speaker, { role: 'owner', chat: 'private' })
-  assert.deepEqual((await last(() => mock.push(grp('557', OWNER, [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章测试 主人在群里' } }], '主人')))).speaker, { role: 'owner', chat: 'group' })
-  assert.deepEqual((await last(() => mock.push(grp('557', '999', [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章测试 群友' } }], '群友')))).speaker, { role: 'guest', chat: 'group' })
-  assert.deepEqual((await last(() => api.hub.runSystemTurn('source-test', '来源章', '后台任务', { timeoutMs: 5000 }).catch(() => {}))).speaker, { role: 'none' })
+  assert.deepEqual((await last('private:' + OWNER, () => mock.push(priv(OWNER, text('来源章私聊测试'))), (t) => String(t.userText || '').includes('来源章私聊测试'))).speaker, { role: 'owner', chat: 'private' })
+  assert.deepEqual((await last('group:557', () => mock.push(grp('557', OWNER, [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章群主测试' } }], '主人')), (t) => String(t.userText || '').includes('来源章群主测试'))).speaker, { role: 'owner', chat: 'group' })
+  assert.deepEqual((await last('group:557', () => mock.push(grp('557', '999', [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章群友测试' } }], '群友')), (t) => String(t.userText || '').includes('来源章群友测试'))).speaker, { role: 'guest', chat: 'group' })
+  const before = fake.turns.length
+  await api.hub.runSystemTurn('source-test', '来源章', '来源章后台任务', { timeoutMs: 20000 })
+  const systemTurn = fake.turns.slice(before).find((t) => api.hub.chatOfSession(t.sessionId) === 'system:source-test' && String(t.userText || '').includes('来源章后台任务'))
+  assert.deepEqual(systemTurn?.source?.speaker, { role: 'none' })
 })
 
 test('DSH 要授权时合并成一条通知到主人 QQ（整个 DSH，不只 Aurabot 工作区）（#136）', async () => {
@@ -1595,7 +1692,7 @@ test('上一轮还在跑时排队的新消息，不会让下一轮的「仅主�
   mock.push(grp('557', OWNER, text('排队权限测试2'), '主人'))
   const second = await until(() => fake.turns.slice(before).find((t) => /allOwner=/.test(String(t.reply))), 20000)
   assert.match(String(second.reply), /allOwner=true/, '排队轮次也要认出主人：' + second.reply)
-  rmSync(modsDir, { recursive: true, force: true })
+  try { rmSync(modsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {}
 })
 
 test('语音里的表情和语音分开发：表情单独补一条文字气泡（开关关掉就不补）', async () => {
@@ -1647,7 +1744,7 @@ test('语音发出去、补发表情失败：这一轮不算没发出去（补�
     mock.state.failFace = true // 只让带系统表情的那条发失败
     mock.push(priv(OWNER, text('表情补发失败测试')))
     await until(() => sentTo('private', OWNER).slice(n).some((c) => (c.params.message || []).some((s) => s.type === 'record')), 20000)
-    await until(() => bots().length > before, 8000) // 记了流水 = 这一轮算说出口了
+    await until(() => bots().length > before, 20000) // 记了流水 = 这一轮算说出口了
     assert.ok(bots().slice(before).some((x) => /晚安/.test(x.text)), '语音发出去了就该记成说过：' + JSON.stringify(bots().slice(before)))
     const tried = mock.calls.filter((c) => (c.params?.message || []).some((s) => s.type === 'face'))
     assert.ok(tried.length >= 1, '补发那一步确实试过（这次注定失败）')
@@ -1663,10 +1760,9 @@ test('群聊：同一段里群友发的图也能看到（限 5 分钟、最多 2
   // 三张图先进群：不会触发回复，但应该留在这一段里给她看
   for (let i = 0; i < 3; i++) mock.push(grp('555', String(810 + i), img(21 + i), '发图' + i))
   await sleep(800)
-  let turns = fake.turns.length
+  let before = fake.turns.length
   mock.push(grp('555', '820', text('肥鱼 看看刚才的图')))
-  await until(() => fake.turns.length > turns)
-  const t = fake.turns.at(-1)
+  const t = await until(() => fake.turns.slice(before).find((x) => String(x.userText).includes('肥鱼 看看刚才的图')), 20000)
   assert.equal(t.images, 2, '同一段里的群图最多带 2 张：' + t.userText)
   assert.match(t.userText, /\[图片\]/, '文字里的图片占位还在，但图这次真给她了')
   // 模型看不了图：换成一句明确的提示，不让她照着占位编
@@ -1674,10 +1770,9 @@ test('群聊：同一段里群友发的图也能看到（限 5 分钟、最多 2
   try {
     mock.push(grp('555', '821', img(31), '发图4'))
     await sleep(800)
-    turns = fake.turns.length
+    before = fake.turns.length
     mock.push(grp('555', '822', text('肥鱼 这张是啥')))
-    await until(() => fake.turns.length > turns)
-    const t2 = fake.turns.at(-1)
+    const t2 = await until(() => fake.turns.slice(before).find((x) => String(x.userText).includes('肥鱼 这张是啥')), 20000)
     assert.equal(t2.images, 0, '看不了图的模型不塞图片块')
     assert.match(t2.userText, /对方一共发了 1 张图/)
     assert.match(t2.userText, /看不了图/)

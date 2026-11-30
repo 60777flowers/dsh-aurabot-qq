@@ -31,7 +31,7 @@ async function makeManager (kind = 'user') {
     fetchImpl: async (url, init) => {
       calls.push({ url, init })
       if (url.includes('getAppAccessToken')) return response({ access_token: 'access-1' })
-      return response({ url: 'wss://gateway.example/ws' })
+      return response({ url: 'wss://api.sgroup.qq.com/websocket' })
     },
   })
   const started = manager.start({ type: kind, appId: 'app-1', clientSecret: 'secret-1' })
@@ -50,25 +50,38 @@ async function makeManager (kind = 'user') {
   return { manager, socket, started, waiting, calls }
 }
 
-test('绑定用户：收到 C2C 验证码后返回 author.user_openid', async () => {
+test('绑定用户：收到 C2C 验证码后返回 author.user_openid', async t => {
   const { manager, socket, started, waiting } = await makeManager('user')
-  socket.message({ op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { author: { user_openid: 'user-openid' }, content: `验证码 ${waiting.code}` } })
+  t.after(() => manager.cancel(started.id))
+  socket.message({ op: 0, t: 'FRIEND_ADD', s: 2, d: { openid: 'unverified' } })
+  assert.equal(manager.status(started.id).binding.status, 'waiting')
+  socket.message({ op: 0, t: 'C2C_MESSAGE_CREATE', s: 3, d: { author: { user_openid: 'unverified' }, content: `0${waiting.code}1` } })
+  assert.equal(manager.status(started.id).binding.status, 'waiting')
+  socket.message({ op: 0, t: 'C2C_MESSAGE_CREATE', s: 4, d: { author: { user_openid: 'user-openid' }, content: ` ${waiting.code} ` } })
   const binding = manager.status(started.id).binding
   assert.equal(binding.status, 'success')
   assert.equal(binding.openId, 'user-openid')
+  assert.equal(manager.matches(started.id, 'user', 'user-openid', { appId: 'app-1', clientSecret: 'secret-1' }), true)
+  assert.equal(manager.matches(started.id, 'group', 'user-openid', { appId: 'app-1', clientSecret: 'secret-1' }), false)
+  assert.equal(manager.matches(started.id, 'user', 'user-openid', { appId: 'app-1', clientSecret: 'rotated' }), false)
 })
 
-test('绑定群：收到 GROUP_ADD_ROBOT 后返回 group_openid', async () => {
+test('绑定群：入群只生成候选，确认选中的群后才返回成功', async t => {
   const { manager, socket, started } = await makeManager('group')
+  t.after(() => manager.dispose?.())
   socket.message({ op: 0, t: 'GROUP_ADD_ROBOT', s: 2, d: { group_openid: 'group-openid' } })
   const binding = manager.status(started.id).binding
-  assert.equal(binding.status, 'success')
-  assert.equal(binding.openId, 'group-openid')
+  assert.equal(binding.status, 'candidate')
+  assert.equal(binding.openId, '')
+  assert.equal(binding.candidateOpenId, 'group-openid')
+  assert.equal(manager.confirm(started.id, 'different').ok, false)
+  assert.equal(manager.confirm(started.id, binding.candidateOpenId).binding.openId, 'group-openid')
 })
 
-test('绑定群：群里 @机器人 的验证码也能匹配 group_openid', async () => {
+test('绑定群：群里 @机器人 的验证码也能匹配 group_openid', async t => {
   const { manager, socket, started, waiting } = await makeManager('group')
-  socket.message({ op: 0, t: 'GROUP_AT_MESSAGE_CREATE', s: 2, d: { group_openid: 'group-openid', content: `@机器人 ${waiting.code}` } })
+  t.after(() => manager.dispose?.())
+  socket.message({ op: 0, t: 'GROUP_AT_MESSAGE_CREATE', s: 2, d: { group_openid: 'group-openid', content: `<@!bot> ${waiting.code}` } })
   assert.equal(manager.status(started.id).binding.openId, 'group-openid')
 })
 
@@ -78,4 +91,42 @@ test('缺少 AppID/AppSecret 不启动绑定；取消可中断流程', async () 
   const started = manager.start({ type: 'user', appId: 'app-1', clientSecret: 'secret-1' })
   manager.cancel(started.id)
   assert.equal(manager.status(started.id).binding.status, 'cancelled')
+})
+
+test('取消发生在 token 或 gateway REST 等待中时，中止请求且不会创建迟到 socket', async () => {
+  for (const blockToken of [true, false]) {
+    const step = Promise.withResolvers()
+    const reached = Promise.withResolvers()
+    let created = 0
+    const manager = createQqBindingManager({
+      WebSocketImpl: class { constructor() { created++ } },
+      fetchImpl: (url, init) => {
+        if (url.includes('getAppAccessToken') && !blockToken) return response({ access_token: 'token' })
+        reached.resolve(init.signal)
+        return step.promise
+      },
+    })
+    const start = manager.start({ appId: 'app', clientSecret: 'secret' })
+    const signal = await reached.promise
+    manager.cancel(start.id)
+    step.resolve(response(blockToken ? { access_token: 'late' } : { url: 'wss://api.sgroup.qq.com/websocket' }))
+    await tick()
+    assert.equal(signal.aborted, true)
+    assert.equal(created, 0)
+  }
+})
+
+test('活跃任务数有限，终态到期回收，卸载中止所有任务', () => {
+  let now = 0
+  const manager = createQqBindingManager({ log: {}, now: () => now, fetchImpl: () => new Promise(() => {}) })
+  const starts = Array.from({ length: 8 }, () => manager.start({ appId: 'app', clientSecret: 'secret' }))
+  assert.ok(starts.every(r => r.ok))
+  assert.equal(manager.start({ appId: 'app', clientSecret: 'secret' }).ok, false)
+  manager.cancel(starts[0].id)
+  assert.equal(manager.status(starts[0].id).binding.status, 'cancelled')
+  now += 121_000
+  assert.equal(manager.status(starts[0].id).ok, false)
+  manager.dispose()
+  assert.equal(manager.status(starts[1].id).ok, false)
+  assert.equal(manager.start({ appId: 'app', clientSecret: 'secret' }).ok, false)
 })

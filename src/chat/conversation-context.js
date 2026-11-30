@@ -2,8 +2,10 @@
 // Source-grounded conversation recall. Generated replies remain labelled replies,
 // never promoted to facts about a person. This module makes no model/network calls.
 import { randomUUID, createHash } from 'node:crypto'
-import { existsSync, readFileSync, mkdirSync, appendFileSync, writeFileSync, renameSync } from 'node:fs'
+import { existsSync, closeSync, openSync, readSync, readFileSync, mkdirSync, appendFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { writeJsonAtomicFsync } from '../core/store.js'
 
 const POINTER = /然后|后来|那个|这个|那件|这件|当时|刚才|继续|上次|之前|还记得|接着|\b(it|that|then|continue|previous|earlier)\b/i
 const RESET = /^(换个话题|另一个问题|不说这个|先不聊|new topic\b)/i
@@ -108,63 +110,191 @@ export function recentWithin(messages, maxCharacters = 6000) {
   return result
 }
 
+const CHAT_ID_RE = /^(?:[a-z][a-z0-9-]*(?:#[a-zA-Z0-9_-]+)?:)?(private|group):[^\s:]+$/
+
 /** Durable, persona- and chat-isolated archive; append-only journal is the source. */
-export function createConversationArchive({ directory, namespace = 'default', now = Date.now, visible = () => true, visibleKey = null } = {}) {
+export function createConversationArchive({ directory, namespace = 'default', now = Date.now, visible = () => true, visibleKey = null, aliasesFor = () => [] } = {}) {
   if (!directory) throw new Error('Conversation archive directory required')
   const cache = new Map()
+  const MAX_CACHED_CHATS = 4
+  const MAX_MESSAGE_BYTES = 2 * 1024 * 1024
+  const EPISODE_SCAN_MAX = 20_000
+  // Fixed-size hint for IDs ever seen. A hit outside the tail is verified
+  // against the journals, so deduplication remains exact after eviction.
+  const ID_WORDS = 1 << 14
+  let generation = 0
   const keyFor = chatId => createHash('sha256').update(namespace + '\0' + String(chatId)).digest('hex')
-  function state(chatId) {
-    if (!/^(private|group):[^\s:]+$/.test(String(chatId))) throw new Error('Invalid conversation identity')
-    const key = keyFor(chatId)
-    if (cache.has(key)) return cache.get(key)
-    const journal = join(directory, key + '.jsonl'), checkpoint = join(directory, key + '.json')
-    const exclusions = join(directory, key + '.excluded.json')
-    const excluded = new Set(existsSync(exclusions) ? JSON.parse(readFileSync(exclusions, 'utf8')) : [])
-    const value = { journal, checkpoint, exclusions, excluded, messages: [], revision: 0 }
-    // Recover from the journal, including a turn appended before a checkpoint
-    // write was interrupted. Reject malformed committed lines rather than reset.
-    if (existsSync(journal)) {
-      const raw = readFileSync(journal, 'utf8'), lines = raw.split('\n')
-      for (let i = 0; i < lines.length; i++) {
-        if (!lines[i].trim()) continue
-        try { value.messages.push(JSON.parse(lines[i])) }
-        catch (error) {
-          if (i !== lines.length - 1) throw new Error('Conversation journal is corrupt; preserving source')
-          throw new Error('Conversation journal has an incomplete tail; preserving source for recovery')
+  const exclusionsFor = key => join(directory, key + '.excluded.json')
+  const validContextId = id => typeof id === 'string' && id.length > 0
+
+  function readExcludedIds(filePath) {
+    let text
+    try { text = readFileSync(filePath, 'utf8') }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error }
+    let ids
+    try { ids = JSON.parse(text) }
+    catch { throw new Error('Conversation exclusions are corrupt; preserving source') }
+    if (!Array.isArray(ids) || !ids.every(validContextId)) {
+      throw new Error('Conversation exclusions are corrupt; preserving source')
+    }
+    return ids
+  }
+
+  function* readJournal(filePath) {
+    let fd
+    try { fd = openSync(filePath, 'r') }
+    catch (error) { if (error.code === 'ENOENT') return; throw error }
+    const decoder = new StringDecoder('utf8')
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    let pending = ''
+    try {
+      for (;;) {
+        const count = readSync(fd, buffer, 0, buffer.length, null)
+        pending += count ? decoder.write(buffer.subarray(0, count)) : decoder.end()
+        const lines = pending.split('\n')
+        pending = lines.pop()
+        for (const line of lines) {
+          if (!line.trim()) continue
+          try { yield JSON.parse(line) }
+          catch { throw new Error('Conversation journal is corrupt; preserving source') }
         }
+        if (!count) break
+      }
+      if (pending.trim()) {
+        try { yield JSON.parse(pending) }
+        catch { throw new Error('Conversation journal has an incomplete tail; preserving source for recovery') }
+      }
+    } finally { closeSync(fd) }
+  }
+
+  function indexId(words, id, add = false) {
+    const digest = createHash('sha256').update(String(id)).digest()
+    let found = true
+    for (let i = 0; i < 16; i += 4) {
+      const bit = digest.readUInt32LE(i) % (words.length * 32)
+      const mask = 1 << (bit & 31)
+      if ((words[bit >>> 5] & mask) === 0) found = false
+      if (add) words[bit >>> 5] |= mask
+    }
+    return found
+  }
+
+  function rememberTail(value, message) {
+    const bytes = 2 * String(message.text || '').length + 2 * String(message.id || '').length
+      + 2 * String(message.speakerId || '').length + 2 * String(message.contextId || '').length + 128
+    value.messages.push(message)
+    value.sizes.push(bytes)
+    value.bytes += bytes
+    if (message.id) value.tailIds.add(message.id)
+    if (value.bytes <= MAX_MESSAGE_BYTES && value.messages.length <= EPISODE_SCAN_MAX) return
+    let remove = 0
+    const batch = Math.min(value.messages.length - 1, 64)
+    while (remove < batch || (remove < value.messages.length && value.bytes > MAX_MESSAGE_BYTES)) {
+      value.bytes -= value.sizes[remove]
+      value.tailIds.delete(value.messages[remove].id)
+      remove++
+    }
+    value.messages.splice(0, remove)
+    value.sizes.splice(0, remove)
+    value.start += remove
+  }
+
+  function state(chatId) {
+    const cid = String(chatId)
+    if (!CHAT_ID_RE.test(cid)) throw new Error('Invalid conversation identity')
+    const key = keyFor(cid)
+    if (cache.has(key)) {
+      const hit = cache.get(key)
+      cache.delete(key); cache.set(key, hit)
+      return hit
+    }
+    const journal = join(directory, key + '.jsonl'), checkpoint = join(directory, key + '.json')
+    const value = {
+      journal, checkpoint, exclusions: exclusionsFor(key), excluded: new Set(),
+      messages: [], sizes: [], bytes: 0, start: 0, count: 0,
+      generation: ++generation, hint: new Uint32Array(ID_WORDS), tailIds: new Set(), sources: [],
+    }
+    const aliasIds = []
+    const seenAliases = new Set([cid])
+    if (typeof aliasesFor === 'function') {
+      for (const raw of aliasesFor(cid) || []) {
+        const alias = String(raw || '').trim()
+        if (!alias || seenAliases.has(alias) || !CHAT_ID_RE.test(alias)) continue
+        seenAliases.add(alias)
+        aliasIds.push(alias)
       }
     }
-    cache.set(key, value); return value
+    const aliasKeys = aliasIds.map(keyFor)
+    value.sources = [...aliasKeys.map(aliasKey => join(directory, aliasKey + '.jsonl')), journal]
+    value.exclusionSources = [...aliasKeys.map(exclusionsFor), value.exclusions]
+    for (const source of value.exclusionSources) {
+      for (const contextId of readExcludedIds(source)) value.excluded.add(contextId)
+    }
+    const sources = value.sources.filter(existsSync)
+    const seenIds = sources.length > 1 ? new Set() : null
+    // Retain only a bounded tail per source, then sort the alias tails by
+    // time. The journal remains authoritative for older IDs and history.
+    const merged = []
+    for (const source of sources) {
+      const tail = sources.length > 1 ? { messages: [], sizes: [], tailIds: new Set(), bytes: 0, start: 0 } : value
+      for (const item of readJournal(source)) {
+        if (item?.id && seenIds?.has(item.id)) continue
+        if (item?.id) {
+          seenIds?.add(item.id)
+          indexId(value.hint, item.id, true)
+        }
+        value.count++
+        rememberTail(tail, item)
+      }
+      if (tail !== value) merged.push(...tail.messages)
+    }
+    if (merged.length) {
+      merged.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0))
+      for (const item of merged) rememberTail(value, item)
+    }
+    cache.set(key, value)
+    while (cache.size > MAX_CACHED_CHATS) cache.delete(cache.keys().next().value)
+    return value
   }
   function append(chatId, { role, text, id = randomUUID(), speakerId = '', at = now(), contextAt = at, contextId }) {
     if (!['user', 'assistant'].includes(role)) throw new Error('Invalid conversation role')
     const value = state(chatId), body = String(text || '').trim()
-    if (!body || value.messages.some(m => m.id === id)) return false
-    const message = { ...(contextId ? { contextId } : {}), id, role, text: body, speakerId: String(speakerId), at: Number(at) || now(), contextAt: Number(contextAt) || Number(at) || now() }
+    if (!body || value.tailIds.has(id)) return false
+    if (indexId(value.hint, id)) {
+      for (const source of value.sources) {
+        for (const item of readJournal(source)) if (item.id === id) return false
+      }
+    }
+    const message = { id, role, text: body, speakerId: String(speakerId), at: Number(at) || now(), contextAt: Number(contextAt) || Number(at) || now() }
+    if (validContextId(contextId)) message.contextId = contextId
     mkdirSync(directory, { recursive: true })
     appendFileSync(value.journal, JSON.stringify(message) + '\n', { encoding: 'utf8', mode: 0o600 })
-    value.messages.push(message); value.revision++
+    indexId(value.hint, id, true)
+    value.count++
+    rememberTail(value, message)
     // Checkpoint is inspectable metadata, not a second source of truth.
     const temp = value.checkpoint + '.' + process.pid + '.tmp'
-    writeFileSync(temp, JSON.stringify({ version: 1, namespace, chatId, messages: value.messages.length, lastId: id }), { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(temp, JSON.stringify({ version: 1, namespace, chatId, messages: value.count, lastId: id }), { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, value.checkpoint)
     return true
   }
-  const available = chatId => {
-    const value = state(chatId)
-    return value.messages.filter(m => !value.excluded.has(m.contextId) && visible(chatId, m))
-  }
   function recent(chatId, limit = 32) {
     const count = Math.max(0, Math.min(256, Math.trunc(Number(limit) || 0)))
-    return count ? available(chatId).slice(-count).map(m => ({ ...m })) : []
+    if (!count) return []
+    const { messages: rows, excluded } = state(chatId)
+    const result = []
+    for (let i = rows.length - 1; i >= 0 && result.length < count; i--) {
+      const row = rows[i]
+      if (!excluded.has(row.contextId) && visible(chatId, row)) result.push({ ...row })
+    }
+    return result.reverse()
   }
   // 群聊每轮都会重算「相关较早片段」，语密的群历史能到几万条：整份重切要逐条 JSON.stringify，
   // 卡在回合开头（#520 之后群里一开口就慢）。这里按聊天缓存切块结果，只补追加的尾部；
   // 可见性规则或清理记忆截止时间一变就整份重建（visibleKey 由宿主给）。
   // 窗口设上限：超过后只保留最近 EPISODE_SCAN_MAX 条参与召回，避免历史越长每轮越慢。
   const episodeCache = new Map() // `${chatId}|${maxCharacters}` → { vis, start, consumed, list, block, serializedSize }
-  const EPISODE_CACHE_MAX = 16
-  const EPISODE_SCAN_MAX = 20_000
+  const EPISODE_CACHE_MAX = 6
   // 窗口起点按步长对齐：否则每来一条消息窗口就滑动一格，缓存全废、整份重切。
   const EPISODE_WINDOW_STEP = 2_000
   const viewStamp = (chatId) => {
@@ -187,8 +317,9 @@ export function createConversationArchive({ directory, namespace = 'default', no
     const start = overflow <= 0 ? 0 : Math.floor(overflow / EPISODE_WINDOW_STEP) * EPISODE_WINDOW_STEP
     let entry = episodeCache.get(key)
     episodeCache.delete(key) // 命中与否都重插到队尾，当 LRU 用
-    if (!entry || entry.vis !== vis || entry.start !== start || entry.consumed > value.messages.length) {
-      entry = { vis, start, consumed: start, list: [], block: [], serializedSize: 0 }
+    if (!entry || entry.vis !== vis || entry.start !== start || entry.base !== value.start
+      || entry.generation !== value.generation || entry.consumed > value.messages.length) {
+      entry = { vis, start, base: value.start, generation: value.generation, consumed: start, list: [], block: [], serializedSize: 0 }
     }
     const emit = () => {
       if (!entry.block.length) return
@@ -237,15 +368,18 @@ export function createConversationArchive({ directory, namespace = 'default', no
     return packEvidence(hits, render, maxCharacters)
   }
   function excludeContext(chatId, contextId) {
+    if (!validContextId(contextId)) return
     const value = state(chatId)
-    if (value.excluded.has(contextId)) return
-    const next = new Set(value.excluded).add(contextId)
-    mkdirSync(directory, { recursive: true })
-    const temp = value.exclusions + '.' + process.pid + '.tmp'
-    writeFileSync(temp, JSON.stringify([...next]), { encoding: 'utf8', mode: 0o600 })
-    renameSync(temp, value.exclusions)
-    value.excluded = next
-    for (const key of episodeCache.keys()) if (key.startsWith(chatId + '|')) episodeCache.delete(key)
+    const next = new Set(readExcludedIds(value.exclusions))
+    if (next.has(contextId)) return
+    next.add(contextId)
+    writeJsonAtomicFsync(value.exclusions, [...next])
+    // Rebuild episode entries on next access, including other cached views that read this alias.
+    for (const cached of cache.values()) {
+      if (!cached.exclusionSources.includes(value.exclusions)) continue
+      cached.excluded.add(contextId)
+      cached.generation = ++generation
+    }
   }
   return { append, recent, recall, episodes, excludeContext }
 }

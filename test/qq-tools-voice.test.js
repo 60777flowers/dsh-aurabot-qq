@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import qqTools from '../src/modules/qq-tools/index.js'
+import chatTools from '../src/modules/chat-tools/index.js'
 import { createHub } from '../src/chat/hub.js'
 import { hasInvalidVoiceMarkup } from '../src/chat/reply.js'
 import { normalize } from '../src/core/config.js'
@@ -32,8 +32,8 @@ function setup(t, { patch = {}, synthFails = false, sendFails = false, outbox, h
     tts: { async speak(text) { spoken.push(text); if (synthFails) throw new Error('secret/local/path'); return { file, engine: 'test' } } },
   })
   let build
-  qqTools.setup({ core: scopeCoreForModule({ hub, onebot }, 'qq-tools'), config: () => cfg, tool: fn => { build = fn } })
-  const tool = build({ chat: { kind, chatId: kind === 'private' ? 'private:1' : 'group:8' }, level, sessionId: 's' }).find(x => x.name === 'qq_send_message')
+  chatTools.setup({ core: scopeCoreForModule({ hub, onebot }, 'chat-tools'), config: () => cfg, tool: fn => { build = fn } })
+  const tool = build({ chat: { kind, chatId: kind === 'private' ? 'private:1' : 'group:8' }, level, sessionId: 's' }).find(x => x.name === 'send_message')
   t.after(() => { hub.dispose(); if (old === undefined) delete process.env.AURABOT_DATA_DIR; else process.env.AURABOT_DATA_DIR = old; rmSync(dir, { recursive: true, force: true }) })
   return { tool, hub, calls, spoken }
 }
@@ -178,8 +178,8 @@ test('两个目标并发投递的回执不串台', async t => {
 
 test('跨聊天发送抛异常也不透传路径或代码，不自动重发',async()=>{
   let build, calls=0
-  qqTools.setup({core:{hub:{deliver:async()=>{calls++;throw Error('ENOENT /home/private/voice.js at send()')}},onebot:{}},config:()=>normalize({ownerQQ:'1',allow:{groups:['9']}}),tool:f=>build=f,log:{warn(){}}})
-  const tool=build({chat:{kind:'private',chatId:'private:1'},level:'full',sessionId:'s'}).find(t=>t.name==='qq_send_message')
+  chatTools.setup({core:{hub:{deliver:async()=>{calls++;throw Error('ENOENT /home/private/voice.js at send()')}},onebot:{}},config:()=>normalize({ownerQQ:'1',allow:{groups:['9']}}),tool:f=>build=f,log:{warn(){}}})
+  const tool=build({chat:{kind:'private',chatId:'private:1'},level:'full',sessionId:'s'}).find(t=>t.name==='send_message')
   const r=await tool.execute({target:'group:9',text:'你好',voice:true})
   assert.equal(r.ok,false);assert.match(r.message,/发送结果未确认/);assert.doesNotMatch(r.message,/private|ENOENT|voice\.js|send\(\)/);assert.equal(calls,1)
 })

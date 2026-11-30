@@ -4,44 +4,64 @@ import { readFileSync } from 'node:fs'
 import { createBili } from '../../bili/duty.js'
 import { createGroupShare } from '../../bili/group-share.js'
 import { defineTool, str } from '../../tools/tools.js'
-import { permOf, profileToolVisible, profilePermits } from '../../chat/access.js'
+import { permOf, profileToolVisible, profilePermits, isOwnerPrivateChat } from '../../chat/access.js'
 import { avatarSource } from '../profile/index.js'
 import { resolvePainting } from '../../features/paintings.js'
 import { segmentBytes } from '../../core/net.js'
 import { createDanmaku, danmakuPanelRequest } from './danmaku.js'
 import { createQrLogin } from '../../bili/qr-login.js'
 import { dataDir } from '../../core/store.js'
+import { normalizeChatId } from '../../gateway/address.js'
+
+export const toolAliases = Object.freeze({
+  qq_send_shot: 'bili_send_shot',
+  qq_list_shots: 'bili_list_shots',
+})
 
 export default {
   id: 'bili',
   name: 'B站',
   version: '1.1.0',
-  description: '看别人发的 B 站视频；定时自己刷、评论、回评论；可选发弹幕；抽帧看画面、发截图；按权限改自己的头像 / 签名（bili_watch / bili_comment / bili_danmaku / qq_send_shot / bili_set_avatar / bili_set_sign）',
+  api: 3,
+  platforms: ['*'],
+  toolAliases,
+  description: '看别人发的 B 站视频；定时自己刷、评论、回评论；可选发弹幕；抽帧看画面、发截图；按权限改自己的头像 / 签名（bili_watch / bili_comment / bili_danmaku / bili_send_shot / bili_set_avatar / bili_set_sign）',
   tab: 'bili',
   files: ['bili/duty.js', 'bili/group-share.js', 'bili/api.js', 'bili/vision.js', 'bili/shots.js', 'bili/danmaku.js', 'bili/login-pause.js', 'bili/qr-login.js'],
   setup(api) {
-    const { hub } = api.core
+    const { hub, identity, routeOwner, resolveOwnerRoute } = api.core
     const lastImage = new Map() // chatId → 最近一张图的网址（给 bili_set_avatar 的 last 用）
     // 想发到群里的视频先攒成待批，主人在私聊里回「发 1」才真发
     const groupShare = createGroupShare({
-      getConfig: api.config, hub, log: api.log,
+      getConfig: api.config, hub, identity, routeOwner, resolveOwnerRoute, log: api.log,
       // 截图库和「补一张」都在 createBili 里：用闭包延迟取，建完之后才真的被调用
       shotPathOf: (name) => bili.shotFileOf(name),
       captureShot: (bvid) => bili.captureShot(bvid),
-      // 群名：缓存命中直接用，没命中由 hub 走一次 get_group_info（拿不到就退回群号）
+      // 群名：缓存命中直接用，QQ 走 get_group_info（非 QQ 或拿不到退回群号）
       groupNameOf: (gid) => hub.groupName(gid),
     })
     api.on('message', (msg) => {
-      const url = (msg.images || []).slice(-1)[0]?.data?.url
-      if (url && /^https?:\/\//i.test(url)) lastImage.set(msg.chatId, url)
+      const partUrl = (msg.parts || []).filter((p) => p?.type === 'image').map((p) => p.media?.url).filter(Boolean).at(-1)
+      const url = partUrl || (msg.images || []).slice(-1)[0]?.data?.url
+      if (url && /^https?:\/\//i.test(url)) {
+        const key = normalizeChatId(msg.chatId) || msg.chatId
+        if (key) lastImage.set(key, url)
+      }
       return groupShare.handleReply(msg.chatId, msg.userId, msg.text)
     })
     const danmaku = createDanmaku(api)
     const bili = createBili({
-      getConfig: api.config, hub, memory: api.lazy('memory'), log: api.log, dsh: api.dsh,
+      getConfig: api.config, hub, identity, routeOwner, resolveOwnerRoute, memory: api.lazy('memory'), log: api.log, dsh: api.dsh,
       afterBrowse: danmaku.afterBrowse, groupShare,
     })
-    api.every(60_000, () => (api.core.onebot?.state && api.core.onebot.state !== 'connected' ? undefined : bili.tick()), '刷B站')
+    const gatewayIdle = () => {
+      const insts = api.core.gateway?.instances?.()
+      if (Array.isArray(insts) && insts.some((s) => s?.enabled && s.caps !== null)) {
+        return !insts.some((s) => s?.enabled && s.state === 'connected')
+      }
+      return Boolean(api.core.onebot?.state && api.core.onebot.state !== 'connected')
+    }
+    api.every(60_000, () => (gatewayIdle() ? undefined : bili.tick()), '刷B站')
 
     // 看视频谁发的链接都能看，评论要主人开口
     api.tool(({ chat, sessionId }) => {
@@ -69,7 +89,7 @@ export default {
         }),
         // 截图：刷 B 站看画面时截下来的那些帧，存在本机，随时能挑一张发出来
         defineTool({
-          name: 'qq_send_shot',
+          name: 'bili_send_shot',
           description: '把你在 B 站视频里截到的画面发到当前聊天。主人说「发张截图」「给我看看你刷到的」「刚才那个视频长啥样」这类话时用。query 填视频标题里的词或想看的内容，不填就挑最近的一张。',
           properties: { query: str('可选：视频标题关键词，或想看的内容') },
           required: [],
@@ -79,7 +99,7 @@ export default {
           },
         }),
         defineTool({
-          name: 'qq_list_shots',
+          name: 'bili_list_shots',
           description: '看看你手上还有哪些 B 站截图（来自哪个视频、第几秒）。挑截图之前可以先看一眼。',
           properties: { query: str('可选，按视频标题筛选') },
           required: [],
@@ -90,13 +110,17 @@ export default {
         }),
       ]
     })
+    api.context?.(({ chat }) => {
+      if (!api.config().bili.enabled || !chat || chat.kind === 'system') return ''
+      return '- 需要看 B 站视频用 bili_watch，查看或发送 B 站截图用 bili_list_shots / bili_send_shot；不要在正文里写 /bili 或 /shot 之类的斜杠命令。'
+    })
 
     // 改 B 站头像 / 签名：权限在面板「权限」页（关 / 仅主人私聊 / 所有人），默认仅主人私聊
     api.tool(({ chat, sessionId }) => {
       const cfg = api.config()
       if (!cfg.bili.enabled) return []
       const tools = []
-      if (profileToolVisible(cfg, 'biliAvatar', chat)) tools.push(defineTool({
+      if (profileToolVisible(cfg, 'biliAvatar', chat, identity)) tools.push(defineTool({
         name: 'bili_set_avatar',
         description: '换你自己 B 站账号的头像。image 填图片网址；填 last 就用这个聊天里刚才别人发的那张图；填「画作 #1」就用你自己刚画的那张（画完时会告诉你编号）。图超过 2MB 会自动缩小。',
         properties: { image: str('图片网址（http/https）／last（刚才那张图）／画作编号（如 #1）') },
@@ -104,7 +128,7 @@ export default {
         execute: async ({ image }) => {
           const c = api.config()
           if (!c.bili.enabled) return { ok: false, message: 'B 站没打开' }
-          const p = profilePermits(c, 'biliAvatar', chat, hub.turnSendersAllOwner(sessionId))
+          const p = profilePermits(c, 'biliAvatar', chat, hub.turnSendersAllOwner(sessionId), identity)
           if (!p.ok) return p
           const chatId = hub.chatOfSession?.(sessionId) || chat.chatId
           const raw = String(image || '').trim()
@@ -123,17 +147,19 @@ export default {
             }
             return bili.setAvatar(buf)
           }
-          // ② 刚才那张图：优先取图片字节，拿不到再退回记下的网址
+          // ② 刚才那张图：优先走中枢取图字节（网关 / QQ 均兼容），拿不到再退回记下的网址
           if (!raw || /^(last|刚才|上一张|最近)/i.test(raw)) {
             const media = hub.recentMedia?.(chatId) || []
             const pick = media.filter((x) => !x.sticker).at(-1) || media.at(-1)
             if (pick) {
               try {
-                const buf = await segmentBytes(pick.seg, api.core.onebot, { maxBytes: 10 * 1024 * 1024 })
+                const buf = typeof hub.mediaBytes === 'function'
+                  ? await hub.mediaBytes(chatId, pick.seg, { maxBytes: 10 * 1024 * 1024 })
+                  : await segmentBytes(pick.seg, null, { maxBytes: 10 * 1024 * 1024 })
                 if (buf && buf.length) return bili.setAvatar(buf)
               } catch (error) { /* 退回网址 */ }
             }
-            const previous = lastImage.get(chatId)
+            const previous = lastImage.get(normalizeChatId(chatId) || chatId) ?? lastImage.get(chatId)
             if (!previous) return { ok: false, message: '最近半小时这个聊天里没人发过图片，先把图发过来' }
             return bili.setAvatar(previous)
           }
@@ -143,7 +169,7 @@ export default {
           return bili.setAvatar(src.file)
         },
       }))
-      if (!profileToolVisible(cfg, 'biliSign', chat)) return tools
+      if (!profileToolVisible(cfg, 'biliSign', chat, identity)) return tools
       return [...tools, defineTool({
         name: 'bili_set_sign',
         description: '改你自己 B 站账号的个性签名（最多 70 字）。有人让你改 B 站签名时用。',
@@ -152,7 +178,7 @@ export default {
         execute: async ({ text }) => {
           const c = api.config()
           if (!c.bili.enabled) return { ok: false, message: 'B 站没打开' }
-          const p = profilePermits(c, 'biliSign', chat, hub.turnSendersAllOwner(sessionId))
+          const p = profilePermits(c, 'biliSign', chat, hub.turnSendersAllOwner(sessionId), identity)
           if (!p.ok) return p
           return bili.setSign(text)
         },
@@ -173,7 +199,7 @@ export default {
     api.tool(({ chat, level, sessionId }) => {
       const cfg = api.config()
       if (!cfg.bili.enabled || !cfg.bili.danmakuEnabled || level !== 'full'
-        || chat.kind !== 'private' || String(chat.userId) !== String(cfg.ownerQQ)) return []
+        || !isOwnerPrivateChat(identity, chat)) return []
       return defineTool({
         name: 'bili_danmaku',
         description: '只有主人明确让你发弹幕时才用。link 为视频或番剧链接；seconds 为当前分P内的出现时间（秒），part 为分P或ss链接的选集序号。不要替主人猜时间或内容。',

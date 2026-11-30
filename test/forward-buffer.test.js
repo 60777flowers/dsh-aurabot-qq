@@ -30,7 +30,7 @@ function setup(t, { patch = {}, beforeRead = async () => {}, beforeVoice = async
   process.env.AURABOT_DATA_DIR = dir
   const cfg = normalize({
     enabled: true, dryRun: true, setupDone: true, ownerQQ: OWNER, botQQ: BOT,
-    workspaceDir: join(dir, 'workspace'), allow: { groups: [GROUP] },
+    workspaceDir: join(dir, 'workspace'), allow: { private: [OWNER], groups: [GROUP] },
     merge: { enabled: false }, voice: { enabled: false },
     stickers: { enabled: false, collect: false, autoChance: 0 }, titleFilter: { enabled: false }, ...patch,
   })
@@ -114,6 +114,31 @@ test('其他群的唤醒不会读取本群卡片', async t => {
   await s.hub.onMessage(event([at, text('这是什么')], { group: '50000005', id: 102 }))
   assert.doesNotMatch(body(await ready(s)), /CARD_BODY_CANARY/)
   assert.equal(reads(s).length, 0)
+})
+
+test('不同网关实例的同号群各自保留本号发言', async t => {
+  const alternate = 'qq#2'
+  const s = setup(t, { patch: { allow: { groups: [GROUP, `${alternate}:group:${GROUP}`] } } })
+  s.hub.setGateway({
+    caps: () => ({ listenAllInGroup: true }),
+    instances: () => [{ instance: 'qq', self: { account: BOT } }, { instance: alternate, self: { account: '20000003' } }],
+  })
+  const post = (instance, account, messageId, text, mentionedMe = false) => s.hub.onGatewayMessage({
+    instance, platform: 'qq', chatId: `${instance}:group:${GROUP}`,
+    chat: { kind: 'group', id: GROUP, title: '检查群' }, sender: { account, name: account },
+    messageId, parts: [{ type: 'text', text }], mentionedMe,
+  })
+  await post('qq', BOT, 'echo', 'DEFAULT_ECHO_CANARY')
+  await post(alternate, '20000003', 'echo', 'ALTERNATE_ECHO_CANARY')
+  assert.equal(s.prompts.length, 0)
+  await post(alternate, GUEST, 'call-alt', '在吗', true)
+  const alternatePrompt = body(await ready(s))
+  assert.match(alternatePrompt, /ALTERNATE_ECHO_CANARY/)
+  assert.doesNotMatch(alternatePrompt, /DEFAULT_ECHO_CANARY/)
+  await post('qq', GUEST, 'call-default', '在吗', true)
+  const defaultPrompt = body(await ready(s, 2))
+  assert.match(defaultPrompt, /DEFAULT_ECHO_CANARY/)
+  assert.doesNotMatch(defaultPrompt, /ALTERNATE_ECHO_CANARY/)
 })
 
 test('读取中同一人又发消息，内容仍写回卡片那条', async t => {

@@ -71,11 +71,18 @@ test('面板闸：外网来源被 403 拦下（P1-2 回归：看 socket 不看 X
 
 test('面板闸：覆盖所有管理面，不只是 /panel/*（P1-1 回归）', async () => {
   // 这些是首审实测能 200 的核心管理接口，现在必须一起拦
-  const paths = ['/state', '/save', '/logs', '/modules', '/bridge/token', '/commands', '/snowluma/password']
+  const paths = ['/state', '/save', '/logs', '/modules', '/bridge/token', '/commands', '/snowluma/password', '/reply-status?sessionId=unowned']
   for (const p of paths) {
     const r = await fake.call(p, null, {}, '203.0.113.7')
     assert.equal(r.status, 403, `${p} 属于管理面，外网来源必须拒绝`)
   }
+})
+
+test('稿件状态的批量和旧版查询都忽略不属于 Aurabot 的会话', async () => {
+  const batched = await fake.call('/reply-status?sessionId=unowned')
+  assert.deepEqual(batched.json(), { ok: true, statuses: [] })
+  const individual = await fake.call('/reply-status?sessionId=unowned&startSeq=1&endSeq=2')
+  assert.deepEqual(individual.json(), { ok: true, status: null })
 })
 
 test('面板闸：/ext 与 /asset 不受限制（客户端跨机直连的正当通道）', async () => {
@@ -117,4 +124,58 @@ test('面板闸：panelRemoteAccess 打开后放行远端（配置必须可持�
   setCfg({ security: { ...api.getConfig().security, panelRemoteAccess: false } })
   const back = await fake.call('/panel/pet/behavior/status', null, {}, '203.0.113.7')
   assert.equal(back.status, 403, '关掉后立刻恢复拦截')
+})
+
+test('面板闸：video-understand 路由受面板闸与 POST 方法门控，且密钥不在 /panel/config 明文回传', async () => {
+  const remoteStatus = await fake.call('/video-understand/status', null, {}, '203.0.113.7')
+  assert.equal(remoteStatus.status, 403, '外网访问 /video-understand/status 必须返回 403')
+
+  const remoteClearGet = await fake.call('/video-understand/clear-cache', null, {}, '203.0.113.7', 'GET')
+  assert.equal(remoteClearGet.status, 403, '外网 GET /video-understand/clear-cache 必须返回 403')
+
+  const remoteClearPost = await fake.call('/video-understand/clear-cache', {}, {}, '203.0.113.7', 'POST')
+  assert.equal(remoteClearPost.status, 403, '外网 POST /video-understand/clear-cache 必须返回 403')
+
+  const localStatus = await fake.call('/video-understand/status', null, {}, '127.0.0.1', 'GET')
+  assert.equal(localStatus.status, 200)
+  assert.equal(localStatus.json().ok, true)
+
+  const localClearGet = await fake.call('/video-understand/clear-cache', null, {}, '127.0.0.1', 'GET')
+  assert.equal(localClearGet.status, 200)
+  assert.equal(localClearGet.json().ok, false, 'GET /video-understand/clear-cache 不得执行清缓存')
+
+  const localClearPost = await fake.call('/video-understand/clear-cache', {}, {}, '127.0.0.1', 'POST')
+  assert.equal(localClearPost.status, 200)
+  assert.equal(localClearPost.json().ok, true)
+
+  const prev = api.getConfig()
+  api.setConfig({
+    ...prev,
+    ext: {
+      ...prev.ext,
+      'video-understand': {
+        ...(prev.ext?.['video-understand'] || {}),
+        visualApiKey: 'secret-visual-key-1234',
+        asrApiKey: 'secret-asr-key-5678',
+        nativeApiKey: 'secret-native-key-9012',
+      },
+    },
+  })
+  try {
+    const cfgRes = await fake.call('/panel/config', null, {}, '127.0.0.1', 'GET')
+    assert.equal(cfgRes.status, 200)
+    const raw = cfgRes.raw()
+    assert.ok(!raw.includes('secret-visual-key-1234'), '/panel/config 不得回传 visualApiKey 明文')
+    assert.ok(!raw.includes('secret-asr-key-5678'), '/panel/config 不得回传 asrApiKey 明文')
+    assert.ok(!raw.includes('secret-native-key-9012'), '/panel/config 不得回传 nativeApiKey 明文')
+    const vu = cfgRes.json().config?.ext?.['video-understand']
+    assert.equal(vu?.visualApiKey, '')
+    assert.equal(vu?.visualApiKeySet, true)
+    assert.equal(vu?.asrApiKey, '')
+    assert.equal(vu?.asrApiKeySet, true)
+    assert.equal(vu?.nativeApiKey, '')
+    assert.equal(vu?.nativeApiKeySet, true)
+  } finally {
+    api.setConfig(prev)
+  }
 })

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, appendFileSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { makeTestIdentity } from './helpers/identity.js'
 import { createObserve, createChatCollector } from '../src/autotelic/observe.js'
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
@@ -15,7 +16,7 @@ test('core 暴露 identity.owner()，否则采集器会静默零采集', () => {
   const a = host.indexOf('const core = {')
   const b = host.indexOf('mods = createModules', a)
   assert.ok(a > 0 && b > a, '应能定位 core 定义')
-  assert.match(host.slice(a, b), /identity\s*:\s*\{[^}]*owner\s*:/, 'core 必须暴露 identity.owner()')
+  assert.match(host.slice(a, b), /(?:\bidentity,|identity\s*:\s*\{[^}]*owner\s*:)/, 'core 必须暴露 identity.owner()')
   assert.match(read('../src/modules/autotelic/index.js'), /identity:\s*api\.core\?\.identity/)
 })
 
@@ -23,19 +24,20 @@ test('identity 有效时，主人私聊流水进观察层', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'autotelic-identity-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const now = Date.now()
-  const ownerQQ = '1240819805'
+  const owner = 'ou_owner'
+  const privateChat = `feishu:private:${owner}`
   const rows = [
-    { t: now - 5000, chatId: 'private:999999', who: '陌生人', uid: '999999', text: '别人的私聊不该进观察' },
-    { t: now - 4000, chatId: `private:${ownerQQ}`, who: 'bot', text: '这是我自己的回复，不该进观察' },
-    { t: now - 3000, chatId: `private:${ownerQQ}`, who: '主人', uid: ownerQQ, text: '今天去吃了火锅，很好吃，下次带你去' },
-    { t: now - 2000, chatId: `private:${ownerQQ}`, who: '主人', uid: ownerQQ, text: '帮我查一下明天的天气，为什么下雨' },
+    { t: now - 5000, chatId: 'feishu:private:ou_visitor', who: '陌生人', text: '别人的私聊不该进观察' },
+    { t: now - 4000, chatId: privateChat, who: 'bot', text: '这是我自己的回复，不该进观察' },
+    { t: now - 3000, chatId: privateChat, who: '主人', uid: owner, text: '今天去吃了火锅，很好吃，下次带你去' },
+    { t: now - 2000, chatId: 'feishu:group:g1', who: '群友', text: '帮我查一下明天的天气，为什么下雨' },
   ]
   const hub = { chatLogDays: () => ['2026-11-23'], chatLogOf: () => rows }
   const observe = createObserve({
     file: join(dir, 'observations.jsonl'),
     hooks: { write: (f, s) => appendFileSync(f, s, 'utf8'), schedule: () => () => {} },
   })
-  const r = createChatCollector({ hub, identity: { owner: () => ownerQQ }, observe, now: () => now }).collect()
+  const r = createChatCollector({ hub, identity: makeTestIdentity(owner, 'feishu'), observe, now: () => now }).collect()
   assert.equal(r.written, 2)
   const chat = observe.list({ source: 'chat' })
   assert.equal(chat.length, 2)
@@ -71,7 +73,7 @@ test('窗口条目超过旧去重上限时，第二轮不重复写', (t) => {
     file: join(dir, 'observations.jsonl'),
     hooks: { write: (f, s) => appendFileSync(f, s, 'utf8'), schedule: () => () => {} },
   })
-  const collector = createChatCollector({ hub, identity: { owner: () => ownerQQ }, observe, now: () => now })
+  const collector = createChatCollector({ hub, identity: makeTestIdentity(ownerQQ), observe, now: () => now })
   assert.equal(collector.collect().written, 3000)
   assert.equal(collector.collect().written, 0, '第二轮不该重复写')
   assert.equal(collector.collect().written, 0, '第三轮也不该')

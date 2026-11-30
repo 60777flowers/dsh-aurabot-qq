@@ -1,26 +1,29 @@
-// 面板首屏提速：三条轻量 GET（/panel/bootstrap|pulse|config）+ /save 保存回执 回归测试
+// 面板首屏读取与 /save 保存回执回归测试。
 //
 // 被测改动（feat/panel-firstscreen）：
 //   · src/core/config.js：configRevision() / commitConfig(cfg, previous)（值不变不递增）
 //   · src/core/modules.js：summarizeModules()（纯内存摘要）与 navigationRevision()（启停/失败递增）
-//   · src/host.js：bootId、三条轻量 GET（未就绪 503 BOOTSTRAPPING、connections 只读缓存无探测）、
+//   · src/host.js：bootId、轻量 GET（未就绪 503 BOOTSTRAPPING、connections 只读缓存无探测）、
 //     /save 回执新增 bootId / configRevision / committedPaths / unchangedPaths（RFC6901 路径）
 //
 // 启动方式对齐 test/panel-access-gate.test.js：AURABOT_DATA_DIR 隔离 + createFakeDsh。
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 
 const OWNER = '10000001'
 const BOT = '20000002'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const FIRSTSCREEN_GETS = ['/panel/bootstrap', '/panel/pulse', '/panel/config', '/panel/overview']
 
 let fake
 let api
 let dataDir
+let tickWatchdog
 
 before(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'aurabot-panel-firstscreen-'))
@@ -48,6 +51,12 @@ before(async () => {
   writeFileSync(join(broken, 'index.mjs'), "export default { id: 'broken-mod', name: '坏模块', setup() { throw new Error('boom-测试炸') } }\n")
   fake = createFakeDsh({ brain: async () => '嗯' })
   fake.ctx.webServer.port = 5123
+  const interval = fake.ctx.interval
+  fake.ctx.interval = (fn, ms) => {
+    if (ms !== 30_000) return interval(fn, ms)
+    tickWatchdog = fn
+    return () => { tickWatchdog = null }
+  }
   const host = await import('../src/host.js')
   api = host.apply(fake.ctx)
   await api.ready.catch(() => {})
@@ -59,7 +68,7 @@ after(async () => {
 })
 
 // ---- 小工具：自带 header 捕获的原始调用（fake.call 的 res 不记 header，测 no-store 用它） ----
-async function callRaw(path, { method, headers = {}, body } = {}) {
+async function callRaw(path, { method, headers = {}, body, response = {}, events = new EventEmitter(), socket } = {}) {
   const full = '/aurabot/api' + path.split('?')[0]
   const r = fake.routes.get(full)
   assert.ok(r, `路由没注册：${path}`)
@@ -70,13 +79,19 @@ async function callRaw(path, { method, headers = {}, body } = {}) {
     url: '/aurabot/api' + path,
     headers: { host: '127.0.0.1:5123', ...headers },
     method: method || (body != null ? 'POST' : 'GET'),
+    ...(socket ? { socket: { remoteAddress: socket } } : {}),
     async *[Symbol.asyncIterator]() { if (body) yield JSON.stringify(body) },
   }
   const res = {
+    get destroyed() { return response.destroyed },
+    get writableEnded() { return response.writableEnded },
+    get writable() { return response.writable },
     set statusCode(v) { status = v },
     get statusCode() { return status },
     setHeader(k, v) { resHeaders[k.toLowerCase()] = v },
-    end(s) { out = s },
+    once(event, fn) { events.once(event, fn) },
+    removeListener(event, fn) { events.removeListener(event, fn) },
+    end(s) { out = s; events.emit('finish'); events.emit('close') },
   }
   await r.handler(req, res)
   let json = null
@@ -139,6 +154,8 @@ test('/panel/config 走 publicConfig 脱敏：密钥不回原文，只回 *Set �
   assert.equal(config.snowluma.webuiPasswordSet, true, '要回 webuiPasswordSet=true 告诉面板已设置')
   assert.equal(config.snowluma.httpToken, '')
   assert.equal(config.snowluma.httpTokenSet, true)
+  assert.equal(config.platforms.qq.webuiPassword, '', '派生到平台实例的控制台密码也要脱敏')
+  assert.equal(config.platforms.qq.webuiPasswordSet, true)
   assert.equal(config.imageGen.apiKey, '')
   assert.equal(config.imageGen.apiKeySet, true)
   assert.equal(Object.hasOwn(config, 'ownerAuthorization'), false, '主人授权内部记录不能回面板')
@@ -147,28 +164,152 @@ test('/panel/config 走 publicConfig 脱敏：密钥不回原文，只回 *Set �
   assert.deepEqual(config, publicConfig(api.getConfig()))
 })
 
-test('三条 GET 都带 no-store（首屏轮询绝不能被缓存）', async () => {
-  for (const p of ['/panel/bootstrap', '/panel/pulse', '/panel/config']) {
+test('bootstrap 仅在显式请求时合并同一实例和版本的脱敏配置', async () => {
+  assert.equal(Object.hasOwn((await callRaw('/panel/bootstrap')).json, 'config'), false)
+  assert.equal(Object.hasOwn((await callRaw('/panel/bootstrap?config=0')).json, 'config'), false)
+  const { status, headers, json, raw } = await callRaw('/panel/bootstrap?config=1')
+  const config = await jsonOf('/panel/config')
+  assert.equal(status, 200)
+  assert.equal(headers['cache-control'], 'no-store')
+  assert.match(headers['server-timing'], /^aurabot-bootstrap;dur=\d+\.\d{2}$/)
+  assert.equal(json.bootId, config.bootId)
+  assert.equal(json.configRevision, config.configRevision)
+  assert.equal(json.setupDone, config.config.setupDone)
+  assert.deepEqual(json.config, config.config)
+  assert.equal(Object.hasOwn(json.config, 'ownerAuthorization'), false)
+  assert.equal(/pw-secret-12345|tok-secret-6789|img-key-98765/.test(raw()), false, '合并响应不能返回密钥原文')
+})
+
+test('完成向导后的合并 bootstrap 只读取四项内存统计', async (t) => {
+  const original = api.getConfig()
+  t.after(() => api.setConfig(original))
+  const counts = { received: 12, sent: 2, voice: 0, stickers: 4 }
+  let data = { ...counts, errors: 1, day: 'today' }
+  const stats = t.mock.method(api.hub, 'stats', () => data)
+  const sessions = t.mock.method(api.hub, 'panelSessionSummary')
+  for (const path of ['/panel/bootstrap', '/panel/bootstrap?config=0', '/panel/pulse', '/panel/config']) {
+    assert.equal(Object.hasOwn(await jsonOf(path), 'overviewStats'), false)
+  }
+  assert.equal(stats.mock.callCount(), 0)
+  assert.deepEqual((await jsonOf('/panel/bootstrap?config=1')).overviewStats, counts)
+  data = { ...data, voice: NaN }
+  assert.equal(Object.hasOwn(await jsonOf('/panel/bootstrap?config=1'), 'overviewStats'), false)
+  assert.equal(stats.mock.callCount(), 2)
+
+  api.setConfig({ ...original, setupDone: false })
+  const pendingSetup = await jsonOf('/panel/bootstrap?config=1')
+  assert.equal(pendingSetup.setupDone, false)
+  assert.equal(Object.hasOwn(pendingSetup, 'overviewStats'), false)
+  assert.equal(stats.mock.callCount(), 2)
+  assert.equal(sessions.mock.callCount(), 0)
+})
+
+test('首屏计时由合法关联 ID 开启，仅保留指定路由的计时元数据', async () => {
+  const routes = [
+    ['/panel/bootstrap?config=1&', 'startuptrace001'],
+    ['/panel/config?', 'startuptrace002'],
+    ['/panel/overview?', 'startuptrace003'],
+  ]
+  for (const [route, traceId] of routes) {
+    const r = await callRaw(route + 'trace=' + traceId + '&opaque=ignored-value', {
+      headers: { authorization: 'Bearer ignored-secret' },
+    })
+    assert.equal(r.status, 200)
+    assert.equal(r.headers['x-aurabot-trace-id'], traceId)
+    assert.equal(r.headers['cache-control'], 'no-store')
+  }
+  const pulse = await callRaw('/panel/pulse?trace=startuptrace004')
+  assert.equal(pulse.headers['x-aurabot-trace-id'], undefined)
+  const invalid = await callRaw('/panel/bootstrap?trace=bad%0Astartuptrace')
+  assert.equal(invalid.headers['x-aurabot-trace-id'], undefined)
+  const bare = await callRaw('/panel/bootstrap?config=1')
+  assert.equal(bare.headers['x-aurabot-trace-id'], undefined)
+
+  const metrics = await callRaw('/panel/timing')
+  assert.equal(metrics.headers['cache-control'], 'no-store')
+  assert.doesNotMatch(metrics.raw(), /ignored-value|ignored-secret|pw-secret-12345|bad|startuptrace004/)
+  for (const [route, traceId] of routes) {
+    const entries = metrics.json.entries.filter((entry) => entry.traceId === traceId)
+    assert.deepEqual(entries.map((entry) => entry.event), ['enter', 'finish'])
+    assert.ok(entries.every((entry) => entry.path === route.split('?')[0]))
+    const [enter, finish] = entries
+    assert.deepEqual(Object.keys(enter).sort(), ['at', 'elapsedMs', 'event', 'path', 'traceId'])
+    assert.deepEqual(Object.keys(finish).sort(), ['at', 'elapsedMs', 'event', 'path', 'status', 'traceId'])
+    assert.ok(Number.isInteger(enter.at) && Number.isInteger(finish.at))
+    assert.equal(enter.elapsedMs, 0)
+    assert.ok(finish.elapsedMs >= 0)
+    assert.equal(finish.status, 200)
+  }
+})
+
+test('合并首屏配置和计时查询均经过现有面板访问闸', async () => {
+  const traceId = 'blockedtrace001'
+  for (const caller of [{ headers: { host: 'unexpected.example' } }, { socket: '203.0.113.7' }]) {
+    const bootstrap = await callRaw('/panel/bootstrap?config=1&trace=' + traceId, caller)
+    assert.equal(bootstrap.status, 403)
+    assert.equal(Object.hasOwn(bootstrap.json, 'config'), false)
+    assert.equal(Object.hasOwn(bootstrap.json, 'overviewStats'), false)
+    assert.equal(bootstrap.headers['x-aurabot-trace-id'], undefined)
+    const metrics = await callRaw('/panel/timing', caller)
+    assert.equal(metrics.status, 403)
+    assert.equal(Object.hasOwn(metrics.json, 'entries'), false)
+  }
+  const { entries } = await jsonOf('/panel/timing')
+  assert.equal(entries.some((entry) => entry.traceId === traceId), false)
+})
+
+test('首屏 GET 都带 no-store（面板状态绝不能被缓存）', async () => {
+  for (const p of FIRSTSCREEN_GETS) {
     const r = await callRaw(p)
     assert.equal(r.status, 200)
     assert.equal(r.headers['cache-control'], 'no-store', `${p} 必须带 cache-control: no-store`)
   }
 })
 
+test('只有 bootstrap 回传宿主侧 Server-Timing，供桌面端分离排队与处理耗时', async () => {
+  for (const path of FIRSTSCREEN_GETS) {
+    const { status, headers, json } = await callRaw(path)
+    assert.equal(status, 200)
+    assert.equal(json.ok, true)
+    if (path === '/panel/bootstrap') assert.match(headers['server-timing'], /^aurabot-bootstrap;dur=\d+\.\d{2}$/)
+    else assert.equal(headers['server-timing'], undefined)
+  }
+})
+
+test('响应已关闭时不会再构建或编码 bootstrap', async (t) => {
+  let summarized = 0
+  let serialized = 0
+  t.mock.method(api.modules, 'summarizeModules', () => {
+    summarized++
+    return {
+      navigationRevision: 1,
+      modules: { toJSON() { serialized++; return [] } },
+    }
+  })
+  const closed = await callRaw('/panel/bootstrap?config=1', { response: { writableEnded: true } })
+  assert.equal(closed.raw(), '')
+  assert.deepEqual(closed.headers, {})
+  assert.equal(summarized, 0)
+  assert.equal(serialized, 0)
+
+  const open = await callRaw('/panel/bootstrap?config=1')
+  assert.deepEqual(open.json.modules, [])
+  assert.equal(summarized, 1)
+  assert.equal(serialized, 1)
+})
+
 // ================= 2. 503 BOOTSTRAPPING =================
 
-test('503 闸：三条路由都先过 bootstrapping 闸（静态契约），就绪后 200（动态）', async () => {
+test('首屏路由都先过 bootstrapping 闸（静态契约），就绪后 200（动态）', async () => {
   const src = hostSource()
   // 闸本体：未就绪 → 503 + { ok:false, code:'BOOTSTRAPPING', bootId }
   assert.match(src, /const bootstrapping = \(res\) => \{[\s\S]{0,200}?panelCoreReady[\s\S]{0,200}?send\(res, 503, \{ ok: false, code: 'BOOTSTRAPPING', bootId \}\)/, '要有 503 BOOTSTRAPPING 闸')
-  // 三条路由都在第一行过闸
-  for (const p of ['/panel/bootstrap', '/panel/pulse', '/panel/config']) {
+  for (const p of FIRSTSCREEN_GETS) {
     assert.match(src, new RegExp(`route\\('${p.replace(/\//g, '\\/')}', async \\(req, res\\) => \\{\\s*if \\(bootstrapping\\(res\\)\\) return`), `${p} 必须先过 503 闸`)
   }
-  // panelCoreReady 在三条路由注册完才放开
   assert.match(src, /panelCoreReady = true/, '要有就绪开关')
   // 动态：宿主就绪后绝不回 503
-  for (const p of ['/panel/bootstrap', '/panel/pulse', '/panel/config']) {
+  for (const p of FIRSTSCREEN_GETS) {
     const r = await get(p)
     assert.equal(r.status, 200, `${p} 就绪后应是 200`)
     assert.notEqual(r.json().code, 'BOOTSTRAPPING')
@@ -177,22 +318,211 @@ test('503 闸：三条路由都先过 bootstrapping 闸（静态契约），就�
 
 // ================= 3. 无探测隔离 =================
 
-test('无探测隔离：三条 GET 期间全局 fetch 0 次调用（不打 SnowLuma/OneBot）', async () => {
-  const realFetch = globalThis.fetch
-  let calls = 0
-  globalThis.fetch = (...args) => { calls++; return realFetch(...args) }
-  try {
-    await get('/panel/bootstrap')
-    await get('/panel/pulse')
-    await get('/panel/config')
-  } finally {
-    globalThis.fetch = realFetch
+test('首屏 GET 不触发 SnowLuma 或 OneBot 网络探测', async (t) => {
+  const network = t.mock.method(globalThis, 'fetch', () => { throw new Error('隔离测试不访问网络') })
+  for (const path of FIRSTSCREEN_GETS) {
+    const response = await get(path)
+    assert.equal(response.status, 200, path)
+    assert.equal(response.json().ok, true, path)
   }
-  assert.equal(calls, 0, `三条轻量 GET 打了 ${calls} 次网络探测（首屏铁规矩：只读内存）`)
+  assert.equal(network.mock.callCount(), 0)
   // 顺手确认没把网关带起来：连接快照仍是非连接态
   const { connections } = await jsonOf('/panel/pulse')
   const qq = connections.find((c) => c.platform === 'qq')
   assert.ok(['unconfigured', 'disconnected', 'connecting'].includes(qq.stage), '轻量 GET 不允许触发网关连接')
+})
+
+test('会话索引为空或损坏时，概览仍返回其他摘要并能读取恢复后的会话', async (t) => {
+  const { personaDataDir, personaNow } = await import('../src/persona/personas.js')
+  const cfg = api.getConfig()
+  const file = personaDataDir(cfg, personaNow(cfg), 'sessions.json')
+  const original = existsSync(file) ? readFileSync(file) : null
+  t.after(() => {
+    if (original) writeFileSync(file, original)
+    else if (existsSync(file)) unlinkSync(file)
+  })
+  mkdirSync(dirname(file), { recursive: true })
+  for (const content of ['', '{"chats":', '[]']) {
+    writeFileSync(file, content, 'utf8')
+    const summary = await jsonOf('/panel/overview')
+    assert.equal(summary.ok, true, summary.message)
+    assert.equal(summary.sessionCount, 0)
+    assert.deepEqual(summary.sessionTitles, {})
+    assert.equal(typeof summary.stats.received, 'number')
+    assert.equal(typeof summary.mood.value, 'number')
+    assert.equal(typeof summary.stickers.count, 'number')
+    assert.equal(readFileSync(file, 'utf8'), content, '摘要读取不修写会话文件')
+  }
+  writeFileSync(file, JSON.stringify({ chats: { 'private:10000001': { title: '恢复后的会话' } } }))
+  const recovered = await jsonOf('/panel/overview')
+  assert.equal(recovered.sessionCount, 1)
+  assert.deepEqual(recovered.sessionTitles, { 'private:10000001': { title: '恢复后的会话' } })
+})
+
+test('详细状态的 SnowLuma 探测挂起时，概览摘要仍可独立返回', { timeout: 10000 }, async (t) => {
+  const { bootId, overviewSummary } = await jsonOf('/panel/bootstrap')
+  assert.equal(overviewSummary, true)
+  const entered = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  t.mock.method(api.snowluma, 'detect', () => ({ installed: true }))
+  t.mock.method(api.snowluma, 'running', () => {
+    entered.resolve()
+    return probe.promise
+  })
+  const legacySessions = t.mock.method(api.hub, 'sessions')
+  t.mock.method(api.hub, 'panelSessionSummary', async () => ({
+    sessionCount: 1,
+    sessionTitles: { 'private:10000001': { title: '私聊会话' } },
+  }))
+  let detailDone = false
+  const detail = jsonOf('/state').finally(() => { detailDone = true })
+  try {
+    await entered.promise
+    const result = await jsonOf('/panel/overview')
+    assert.equal(result.ok, true)
+    assert.equal(result.bootId, bootId)
+    assert.equal(result.sessionCount, 1)
+    assert.deepEqual(result.sessionTitles, { 'private:10000001': { title: '私聊会话' } })
+    assert.equal(typeof result.stats.received, 'number')
+    assert.equal(typeof result.mood.value, 'number')
+    assert.equal(typeof result.stickers.count, 'number')
+    assert.equal(typeof result.outbox.count, 'number')
+    for (const key of ['config', 'sessions', 'snowluma', 'onebot', 'modules']) assert.equal(Object.hasOwn(result, key), false)
+    assert.equal(legacySessions.mock.callCount(), 0, '概览不应同步读取完整会话表')
+    assert.equal(detailDone, false)
+  } finally {
+    probe.resolve(false)
+    await detail
+  }
+})
+
+test('概览会话摘要读取期间配置变更，不会把旧摘要标记成新版本', { timeout: 10000 }, async (t) => {
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const original = api.getConfig()
+  let calls = 0
+  t.mock.method(api.hub, 'panelSessionSummary', async () => {
+    if (++calls === 1) {
+      started.resolve()
+      return pending.promise
+    }
+    return { sessionCount: 1, sessionTitles: { 'private:10000001': { title: '新快照' } } }
+  })
+  t.after(() => { pending.resolve({ sessionCount: 0, sessionTitles: {} }); api.setConfig(original) })
+  const overview = jsonOf('/panel/overview')
+  await started.promise
+  api.setConfig({ ...original, ownerName: '概览切换测试' })
+  const { configRevision } = await jsonOf('/panel/config')
+  pending.resolve({ sessionCount: 0, sessionTitles: {} })
+  const result = await overview
+  assert.equal(result.ok, true)
+  assert.equal(result.configRevision, configRevision)
+  assert.equal(result.sessionCount, 1)
+  assert.equal(result.sessionTitles['private:10000001'].title, '新快照')
+  assert.equal(calls, 2)
+})
+
+test('断开的概览响应不再处理卡片，共用会话摘要的活跃请求照常完成', { timeout: 10000 }, async (t) => {
+  const reading = Promise.withResolvers()
+  const shared = Promise.withResolvers()
+  const response = { destroyed: false }
+  const events = new EventEmitter()
+  const traceId = 'closetrace001'
+  let readers = 0
+  t.mock.method(api.hub, 'panelSessionSummary', () => {
+    if (++readers === 2) reading.resolve()
+    return shared.promise
+  })
+  const stats = t.mock.method(api.hub, 'stats')
+  try {
+    const closed = callRaw('/panel/overview?trace=' + traceId, { response, events })
+    const open = callRaw('/panel/overview')
+    await reading.promise
+    const getStages = async () => (await jsonOf('/panel/timing')).entries.filter((entry) => entry.traceId === traceId)
+    assert.deepEqual((await getStages()).map((entry) => entry.event), ['enter'])
+    response.destroyed = true
+    events.emit('close')
+    shared.resolve({ sessionCount: 5, sessionTitles: {} })
+    assert.equal((await closed).raw(), '')
+    assert.equal((await open).json.sessionCount, 5)
+    assert.equal(stats.mock.callCount(), 1)
+    const stages = await getStages()
+    assert.deepEqual(stages.map((entry) => entry.event), ['enter', 'close'])
+    assert.ok(stages[1].elapsedMs >= 0)
+    assert.equal(Object.hasOwn(stages[1], 'status'), false)
+    assert.equal(events.listenerCount('finish'), 0)
+  } finally { shared.resolve({ sessionCount: 0, sessionTitles: {} }) }
+})
+
+test('轻量首屏复用 SnowLuma 缓存，未知时返回空状态', async (t) => {
+  const original = api.getConfig()
+  api.setConfig({ ...original, gateway: 'snowluma', legacyQqEnabled: true, enabled: false })
+  t.after(() => api.setConfig(original))
+  let snapshot = { installed: true, running: true }
+  t.mock.method(api.snowluma, 'statusSnapshot', () => snapshot)
+  const detect = t.mock.method(api.snowluma, 'detect')
+  const running = t.mock.method(api.snowluma, 'running')
+  assert.deepEqual((await jsonOf('/panel/bootstrap')).snowluma, snapshot)
+  assert.deepEqual((await jsonOf('/panel/pulse')).snowluma, snapshot)
+  snapshot = null
+  assert.equal((await jsonOf('/panel/pulse')).snowluma, null)
+  assert.equal(detect.mock.callCount(), 0)
+  assert.equal(running.mock.callCount(), 0)
+})
+
+test('面板活跃时看门狗续期 SnowLuma 缓存，关闭总开关或自动启动均可', async (t) => {
+  const original = api.getConfig()
+  const dir = join(dataDir, 'watchdog-snowluma')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'index.mjs'), '// test fixture')
+  api.setConfig({ ...original, gateway: 'snowluma', enabled: false,
+    snowluma: { ...original.snowluma, dir, autoStart: false, autoAttach: false } })
+  t.after(() => api.setConfig(original))
+
+  const openedAt = Date.now()
+  let now = openedAt
+  t.mock.method(Date, 'now', () => now)
+  const checked = { installed: true, running: true }
+  const firstProbe = Promise.withResolvers()
+  let calls = 0
+  const fetch = t.mock.method(globalThis, 'fetch', (url) => {
+    assert.match(String(url), /^http:\/\/127\.0\.0\.1:\d+\/api\/status$/)
+    return ++calls === 1 ? firstProbe.promise : Promise.resolve({ status: 200 })
+  })
+  const tick = async () => {
+    tickWatchdog()
+    await new Promise(setImmediate)
+  }
+
+  assert.equal((await jsonOf('/panel/bootstrap')).snowluma, null)
+  assert.equal(fetch.mock.callCount(), 0)
+  await tick()
+  await tick()
+  assert.equal(fetch.mock.callCount(), 1, '后台单飞，重复 tick 不会并发探测')
+  assert.equal((await jsonOf('/panel/pulse')).snowluma, null)
+  firstProbe.resolve({ status: 200 })
+  await new Promise(setImmediate)
+  assert.deepEqual((await jsonOf('/panel/pulse')).snowluma, checked)
+
+  now = openedAt + 30_000
+  await tick()
+  assert.deepEqual((await jsonOf('/panel/pulse')).snowluma, checked)
+  now = openedAt + 65_000
+  assert.deepEqual((await jsonOf('/panel/pulse')).snowluma, checked)
+  assert.equal(fetch.mock.callCount(), 2, '总开关关闭时后台仍会续期')
+
+  api.setConfig({ ...api.getConfig(), enabled: true })
+  await tick()
+  now = openedAt + 98_000
+  assert.deepEqual((await jsonOf('/panel/pulse')).snowluma, checked)
+  await tick()
+  now = openedAt + 131_000
+  assert.deepEqual((await jsonOf('/panel/pulse')).snowluma, checked)
+  assert.equal(fetch.mock.callCount(), 4, '自动启动关闭时也由后台续期')
+
+  now += 65_000
+  await tick()
+  assert.equal(fetch.mock.callCount(), 4, '面板离开后停止额外的后台探测')
 })
 
 // ================= 4. 保存回执 =================
@@ -340,4 +670,26 @@ test('summarizeModules 纯内存：不调 scanUser 重扫、不做文件系统�
   const body = src.slice(start, end)
   assert.ok(!/scanUser\s*\(/.test(body), 'summarizeModules 不准调 scanUser（首屏只准碰内存）')
   assert.ok(!/readdirSync|statSync|readFileSync/.test(body), 'summarizeModules 不准碰文件系统')
+})
+
+test('精简保存返回已提交配置与版本，跳过完整状态聚合', async () => {
+  const { config } = await jsonOf('/panel/bootstrap?config=1')
+  const reply = await callRaw('/save', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-aurabot-save-view': 'compact' },
+    body: { ownerName: '精简保存', platforms: { qq: config.platforms.qq } },
+  })
+  assert.equal(reply.status, 200)
+  assert.equal(reply.json.ok, true)
+  assert.equal(reply.json.config.ownerName, '精简保存')
+  assert.equal(reply.json.config.snowluma.webuiPassword, '')
+  assert.equal(reply.json.config.platforms.qq.webuiPassword, '')
+  const saved = api.getConfig()
+  assert.equal(saved.platforms.qq.webuiPassword, 'pw-secret-12345', '空白脱敏字段不能覆盖已保存密码')
+  assert.equal(Object.hasOwn(saved.platforms.qq, 'webuiPasswordSet'), false, '脱敏标记不能写回配置')
+  assert.ok(reply.json.committedPaths.includes('/ownerName'))
+  assert.equal(Object.hasOwn(reply.json, 'sessions'), false)
+  assert.equal(Object.hasOwn(reply.json, 'snowluma'), false)
+  const legacy = await callRaw('/save', { method: 'POST', body: { ownerName: '旧版保存' } })
+  assert.ok(legacy.json.sessions)
 })

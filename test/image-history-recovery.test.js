@@ -11,7 +11,7 @@ const user = (seq, content) => ({ seq, type: 'user/message', data: { role: 'user
 const end = { seq: 4, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate) }
 
-function fixture(events = [user(0, [text, image(true), image()]), rejection()], { owned = true, delay } = {}) {
+function fixture(events = [user(0, [text, image(true), image()]), rejection()], { owned = true, shared = false, delay } = {}) {
   const listeners = new Map(), disposers = [], appended = [], logs = []
   const messages = new Map(events.filter(x => x.type === 'user/message').map(e => [e.seq, structuredClone(e.data)]))
   let released = 0, flushed = 0, publishing = false
@@ -30,7 +30,8 @@ function fixture(events = [user(0, [text, image(true), image()]), rejection()], 
     appended.push(data)
   } }
   const api = { log: Object.fromEntries(['info', 'warn'].map(k => [k, msg => logs.push(msg)])),
-    core: { hub: { chatOfSession: () => owned ? 'group:12345' : '', sessions: () => owned ? { 'group:12345': { sessionId: session.id } } : {} } },
+    core: { hub: { chatOfSession: () => owned ? 'group:12345' : '', isSharedSession: () => shared,
+      sessions: () => owned ? { 'group:12345': { sessionId: session.id } } : {} } },
     onDispose: fn => disposers.push(fn),
     dsh: { sessions: { get: id => id === session.id ? session : undefined, flush: async () => { flushed++ } },
       get: () => ({ observeSession: async () => {
@@ -69,6 +70,17 @@ test('legacy gateway rejection restores an idle failed session while preserving 
   assert.equal(f.messages.get(0).content[0].text, text.text)
   assert.deepEqual(service.status(), { recovered: 1, omitted: 1, pending: 0, withdrawn: 0 })
   assert.deepEqual(f.counts(), { released: 2, flushed: 1 })
+  f.stop()
+})
+
+test('shared sessions stay outside legacy image and input recovery even with a default QQ address', async () => {
+  const f = fixture([user(0, [text, image()]), rejection(3, gatewayMessage)], { shared: true })
+  const service = definition.setup(f.api)
+  await service.recoverInput(f.session)
+  f.emit(rejection(5, gatewayMessage))
+  await settle()
+  assert.equal(f.appended.length, 0)
+  assert.deepEqual(f.counts(), { released: 0, flushed: 0 })
   f.stop()
 })
 

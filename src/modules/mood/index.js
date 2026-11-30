@@ -2,6 +2,9 @@
 // 导出 createMood 的返回值：nudge(变化, 原因, chatId?)、label()、state()、effects()、contextLine(chat)、observe()、judge()。
 
 import { createMood } from '../../features/mood.js'
+import { isOwnerPrivateChat } from '../../chat/access.js'
+import { parseChatId } from '../../gateway/address.js'
+
 
 /**
  * 事件里的说话人标签：主人用主人名，其他人用「群名片/昵称(QQ)」。
@@ -19,6 +22,8 @@ export default {
   id: 'mood',
   name: '心情',
   version: '1.0.0',
+  api: 2,
+  platforms: ['*'],
   description: '她的心情：会随聊天起伏，影响表情 / 语音频率和回复快慢',
   tab: 'mood',
   files: ['features/mood.js', 'features/mood-context.js', 'features/mood-emotions.js'],
@@ -35,10 +40,14 @@ export default {
       const cfg = api.config()
       if (a.kind === 'in' && a.text) mood.observe(a.text, speakerLabel(a, cfg), { direct: a.direct, owner: a.owner, chatId: a.chatId })
       if (a.kind === 'silent' && a.text && cfg.mood.judge) mood.observe(a.text, speakerLabel(a, cfg), { silent: true, chatId: a.chatId })
-      // 模型判心情（开了才判）：系统提醒开头的是她自己主动找人
-      if (a.kind === 'out' && a.reply && !String(a.chatId).startsWith('system:')) {
-        const speakUp = String(a.userText).startsWith('【系统提醒')
-        mood.judge({ userText: a.userText, reply: a.reply, who: String(a.chatId).startsWith('group:') ? '群里的人' : String(a.chatId) === `private:${cfg.ownerQQ}` ? cfg.ownerName || '主人' : '对方', origin: speakUp ? 'speak-up' : 'user', chatId: a.chatId }).catch(() => {})
+      // 模型判心情（开了才判）：优先依据上游显式标记 origin/proactive，仅缺失时兼容「【系统提醒」前缀
+      if (a.kind === 'out' && a.final !== false && a.reply && !String(a.chatId).startsWith('system:')) {
+        const speakUp = a.origin != null
+          ? a.origin === 'speak-up'
+          : typeof a.proactive === 'boolean'
+            ? a.proactive
+            : String(a.userText).startsWith('【系统提醒')
+        mood.judge({ userText: a.userText, reply: a.reply, who: parseChatId(a.chatId)?.kind === 'group' ? '群里的人' : isOwnerPrivateChat(api.core.identity, a.chatId) ? cfg.ownerName || '主人' : '对方', origin: speakUp ? 'speak-up' : 'user', chatId: a.chatId }).catch(() => {})
       }
     })
     // 心情历史单独取：/state 只带摘要，避免面板轮询把最多 200 条历史一起传

@@ -125,7 +125,7 @@ test('表情总开关和试运行原有约束照常生效', async t => {
 test('规则只在功能开启时解释限流，不让模型用工具补发绕过', () => {
   const cfg = normalize({ stickers: { limitTagged: true } })
   assert.match(rulesText('private', cfg), /不要为了补发而调用工具/)
-  assert.match(rulesText('private', cfg), /明确索要表情时才用 qq_send_sticker/)
+  assert.match(rulesText('private', cfg), /明确索要表情时才用 send_sticker/)
   assert.doesNotMatch(rulesText('private', cfg, { off: new Set(['stickers']) }), /回复附带的表情会按设置概率/)
   cfg.stickers.enabled = false
   assert.doesNotMatch(rulesText('private', cfg), /回复附带的表情会按设置概率/)

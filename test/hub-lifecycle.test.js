@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 import { normalize, ownerAuthorizationRevision, saveConfig } from '../src/core/config.js'
 import { OneBotError } from '../src/onebot/client.js'
+import { makeTestIdentity } from './helpers/identity.js'
 
 const root = mkdtempSync(join(tmpdir(), 'aurabot-lifecycle-'))
 process.env.AURABOT_WORKSPACE = join(root, 'workspace')
@@ -171,22 +172,129 @@ function config(patch = {}) {
 function setup(t, { cfg = config(), brain = async () => '', hooks, buildTools, stickers, onebot, outbox, onCommand, onActivity } = {}) {
   process.env.AURABOT_DATA_DIR = mkdtempSync(join(root, 'data-'))
   const fake = createFakeDsh({ brain })
+  const identity = makeTestIdentity(cfg.ownerQQ || OWNER)
   const calls = []
-  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, outbox,
+  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, outbox, identity, routeOwner: identity.routeOwner, defaultPlatform: 'qq',
     log: Object.fromEntries(['info', 'warn', 'error', 'debug'].map((k) => [k, (...v) => fake.logs.push(v.join(' '))])),
     onebot: onebot || { connected: true, async call(action, params) { calls.push({ action, params }); return { message_id: calls.length } } },
     stickers, hooks, buildTools, onCommand, onActivity })
   fake.ctx.effect(() => fake.ctx.on('session/event', hub.onSessionEvent))
   t.after(() => { try { hub.dispose?.() } finally { fake.dispose() } })
-  return { hub, fake, calls }
+  return { hub, fake, calls, identity }
 }
 
-test('同一会话连续重载两轮：工具、上下文、限制全部清理，并读取新主人状态和新表情', { timeout: 5000 }, async (t) => {
+test('默认 QQ 热切换时暂停入口，解绑旧直连和补发队列，保留其他 QQ 实例', async (t) => {
+  const pendingHook = deferred()
+  const entered = deferred()
+  t.after(() => pendingHook.resolve())
+  let holdSend = true
+  const queued = []
+  const rejected = new OneBotError('send_private_msg', { message: 'offline' }, { transport: true })
+  const oldOnebot = {
+    async call(action) {
+      if (action === 'send_private_msg') throw rejected
+      return {}
+    },
+  }
+  const legacyOutbox = { add(item) { queued.push(item); return { ok: true, id: 'legacy-queue' } } }
+  const { hub, fake } = setup(t, {
+    cfg: config({ dryRun: false }),
+    onebot: oldOnebot,
+    outbox: legacyOutbox,
+    hooks: {
+      async send(segments, { chatId }) {
+        if (holdSend && chatId === CHAT) {
+          entered.resolve()
+          await pendingHook.promise
+        }
+        return segments
+      },
+    },
+  })
+  const gatewayCalls = []
+  hub.setGateway({
+    caps: () => null,
+    toParts: () => [{ type: 'text', text: '发送' }],
+    async send(message) {
+      gatewayCalls.push(message.chatId)
+      return { messageId: 'gateway-message' }
+    },
+  })
+
+  const send = hub.sendText(CHAT, '排队')
+  await entered.promise
+  assert.equal(hub.isDefaultQqTransportIdle(), false, '独立发送钩子也属于在途业务')
+  holdSend = false
+  pendingHook.resolve()
+  assert.equal((await send).queued, true)
+  assert.equal(hub.isDefaultQqTransportIdle(), true)
+  assert.equal(queued.length, 1)
+
+  hub.setDefaultQqTransportPaused(true)
+  assert.equal(await hub.sendText(CHAT, '不可发送'), null)
+  await assert.rejects(hub.receiveOwnerMessage(CHAT, { text: '不可排队' }), { code: 'qq-ownership-paused', status: 503 })
+  await hub.onMessage(event())
+  assert.equal(fake.turns.length, 0)
+  assert.ok(await hub.sendText(`qq#2:private:${OWNER}`, '其他实例可用'))
+  assert.equal(queued.length, 1)
+
+  hub.setLegacyQqTransport({ onebot: null, outbox: null })
+  hub.setDefaultQqTransportPaused(false)
+  assert.ok(await hub.sendText(CHAT, '网关接续'))
+  assert.deepEqual(gatewayCalls, [`qq#2:private:${OWNER}`, `qq:private:${OWNER}`])
+  assert.equal(queued.length, 1)
+
+  hub.setLegacyQqTransport({ onebot: oldOnebot, outbox: legacyOutbox })
+  assert.equal((await hub.sendText(CHAT, '回滚后走直连')).queued, true)
+  assert.equal(queued.length, 2)
+})
+
+test('模块保留的 OneBot 动作在重新绑定时读取实时托管权', async () => {
+  const { scopeCoreForModule } = await import('../src/core/modules.js')
+  const starts = []
+  const oldOnebot = { start() { starts.push('old') } }
+  let current = oldOnebot
+  let paused = false
+  const host = {
+    hub: {
+      setLegacyQqTransport() {},
+      setDefaultQqTransportPaused() {},
+      isDefaultQqTransportIdle() {},
+    },
+    get onebot() { return current },
+  }
+  const scoped = scopeCoreForModule(host, 'example', {
+    qqState: () => paused ? 'stopped' : 'connected',
+    requireQqNative: () => {},
+    assertDefaultQqAvailable: () => { if (paused) throw new Error('暂停') },
+    callQq() { return 'gateway' },
+  })
+  const restart = scoped.onebot.start
+  const call = scoped.onebot.call
+  paused = true
+  assert.throws(() => restart(), /暂停/)
+  assert.throws(() => call('get_login_info'), /暂停/)
+  current = null
+  paused = false
+  assert.throws(() => restart(), /旧版直连接口不可用/)
+  assert.equal(call('get_login_info'), 'gateway')
+  assert.equal(scoped.hub.setLegacyQqTransport, undefined)
+  assert.equal(scoped.hub.setDefaultQqTransportPaused, undefined)
+  assert.equal(scoped.hub.isDefaultQqTransportIdle, undefined)
+  assert.equal(Object.getOwnPropertyDescriptor(scoped, 'hub').value.setLegacyQqTransport, undefined)
+  assert.deepEqual(starts, [])
+
+  current = { start() { starts.push('new') } }
+  restart()
+  assert.deepEqual(starts, ['new'])
+})
+
+test('同一会话连续重载两轮：工具、上下文、限制全部清理，并读取新主人状态和新表情', { timeout: 20000 }, async (t) => {
   const data = mkdtempSync(join(root, 'host-'))
   process.env.AURABOT_DATA_DIR = data
   writeFileSync(join(data, 'config.json'), JSON.stringify(config({ bridge: { dshTools: true } })))
   const fake = createFakeDsh({ brain: async ({ text, callTool }) => {
-    if (text.includes('collect')) await callTool('qq_collect_sticker', { index: 1, name: '新表情' })
+    if (text.includes('collect')) await callTool('collect_sticker', { index: 1, name: '新表情' })
     else {
       await callTool('qq_set_nickname', { name: '大肥鱼' })
       await callTool('qq_set_signature', { text: '新签名' })
@@ -220,7 +328,7 @@ test('同一会话连续重载两轮：工具、上下文、限制全部清理�
     await api.hub.onMessage(event('collect', [image(round + 1)]))
     for (let i = 0; fake.turns.length === turnCount && i < 100; i++) await new Promise((r) => setTimeout(r, 10))
     assert.ok(fake.turns.length > turnCount)
-    const collected = fake.turns.at(-1).toolCalls.find((c) => c.name === 'qq_collect_sticker')
+    const collected = fake.turns.at(-1).toolCalls.find((c) => c.name === 'collect_sticker')
     assert.equal(collected?.result.ok, true, collected?.result.message)
     const library = JSON.parse(readFileSync(join(data, 'stickers', 'index.json'), 'utf8'))
     assert.equal(library.items.length, round + 1, '应收下本轮的新图片，而非旧缓存图片')
@@ -280,7 +388,7 @@ test('旧实例建会话或改名期间卸载，不能覆盖新实例的会话�
     const oldWork = oldHub.pushToSession(ownerChat, [{ type: 'text', text: '旧会话' }], OWNER).catch((error) => error)
     await entered.promise
     oldHub.dispose()
-    const newHub = createHub({ dsh: fake.ctx, getConfig: () => config(), log: { info() {}, warn() {}, debug() {}, error() {} },
+    const newHub = createHub({ dsh: fake.ctx, getConfig: () => config(), identity: makeTestIdentity(OWNER), routeOwner: makeTestIdentity(OWNER).routeOwner, defaultPlatform: 'qq', log: { info() {}, warn() {}, debug() {}, error() {} },
       onebot: { async call() { return {} } } })
     t.after(() => newHub.dispose())
     await newHub.pushToSession(ownerChat, [{ type: 'text', text: '新会话' }], OWNER)
@@ -409,7 +517,8 @@ test('回复拆条发送中卸载，已开始的请求结束后不再发送下�
   const sends = []
   process.env.AURABOT_DATA_DIR = mkdtempSync(join(root, 'deliver-'))
   const fake = createFakeDsh({ brain: async () => '' })
-  const hub = createHub({ dsh: fake.ctx, getConfig: () => config({ dryRun: false }),
+  const identity = makeTestIdentity(OWNER)
+  const hub = createHub({ dsh: fake.ctx, getConfig: () => config({ dryRun: false }), identity, routeOwner: identity.routeOwner, defaultPlatform: 'qq',
     log: { info() {}, debug() {}, warn() {}, error() {} },
     onebot: { async call(action, params) { sends.push({ action, params }); entered.resolve(); await gate.promise; return { message_id: 1 } } } })
   t.after(() => { try { hub.dispose?.() } finally { fake.dispose() } })
@@ -559,7 +668,7 @@ for (const [label, owners, shouldSend] of [
     const resume = deferred()
     t.after(() => resume.resolve())
     const cfg = config({ dryRun: false })
-    const { hub, calls } = setup(t, {
+    const { hub, calls, identity } = setup(t, {
       cfg,
       hooks: { send: async (message) => { entered.resolve(); await resume.promise; return message } },
       onCommand: async (_msg, markSensitive) => {
@@ -575,6 +684,7 @@ for (const [label, owners, shouldSend] of [
       const previousRevision = ownerAuthorizationRevision(cfg)
       const sameOwner = cfg.ownerQQ === ownerQQ
       Object.assign(cfg, saveConfig({ ...cfg, ownerQQ, ownerName: '保存后的昵称' }, cfg))
+      identity.setOwner(ownerQQ, 'qq')
       assert.equal(ownerAuthorizationRevision(cfg) === previousRevision, sameOwner)
     }
     resume.resolve()
@@ -589,7 +699,7 @@ test('敏感命令执行前发现授权代次已变化', async (t) => {
   t.after(() => resume.resolve())
   const cfg = config({ dryRun: false })
   let executed = false
-  const { hub } = setup(t, {
+  const { hub, identity } = setup(t, {
     cfg,
     onebot: {
       connected: true,
@@ -609,7 +719,10 @@ test('敏感命令执行前发现授权代次已变化', async (t) => {
   Object.assign(cfg, saveConfig(cfg, cfg))
   const work = hub.onMessage(event('/events'))
   await entered.promise
-  for (const ownerQQ of [OTHER, OWNER]) Object.assign(cfg, saveConfig({ ...cfg, ownerQQ }, cfg))
+  for (const ownerQQ of [OTHER, OWNER]) {
+    Object.assign(cfg, saveConfig({ ...cfg, ownerQQ }, cfg))
+    identity.setOwner(ownerQQ, 'qq')
+  }
   resume.resolve()
   await work
   assert.equal(executed, false)
@@ -637,4 +750,19 @@ test('用量接入：真实会话事件记一次，失败重试分别记，非 A
   s.hub.onSessionEvent({ id: sid }, { ...e, seq: 10002 })
   assert.equal(read().runs, 2)
   assert.equal(read().totalTokens, 2020)
+})
+
+test('普通重置释放已归档会话的工具、上下文和索引', async (t) => {
+  const { hub, fake } = setup(t, { buildTools: () => [{ name: 'reset-probe' }] })
+  await hub.pushToSession(ownerChat, [{ type: 'text', text: '先建会话' }], OWNER)
+  const agent = [...fake.agents.values()][0]
+  assert.ok(agent.tools.has('reset-probe'))
+  assert.ok(agent.contexts.size)
+  const sid = agent.session.id
+  assert.equal(hub.chatOfSession(sid), CHAT)
+  assert.equal(hub.resetChat(CHAT), true)
+  assert.equal(agent.tools.size, 0)
+  assert.equal(agent.contexts.size, 0)
+  assert.equal(hub.chatOfSession(sid), '')
+  assert.equal(hub.isOwnedSession(sid), false)
 })

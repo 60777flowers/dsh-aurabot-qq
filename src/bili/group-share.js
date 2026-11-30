@@ -7,8 +7,10 @@
 //   understand —— 主人回「那就发吧，多发几个群也行」这种自然话，交给模型听懂
 // 规则快判（发 1 / 不发）仍然保留：秒回，也让模型挂掉时还有路可走。
 
+import { isOwnerPrivateChat } from '../chat/access.js'
 import { dataDir, readJson, writeJson } from '../core/store.js'
 import { reallySent } from '../chat/hub.js'
+import { normalizeChatId, parseChatId, sameChat } from '../gateway/address.js'
 
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 export const linkOf = (bvid) => (bvid ? `https://www.bilibili.com/video/${bvid}` : '')
@@ -64,19 +66,66 @@ export function parsePlan(raw) {
   return { action, items, groups }
 }
 
-export function createGroupShare({ getConfig, hub, log = console, think: thinkInjected = null, groupNameOf, shotPathOf, captureShot } = {}) {
+export function createGroupShare({ getConfig, hub, identity = null, routeOwner = null, resolveOwnerRoute = null, log = console, think: thinkInjected = null, groupNameOf, shotPathOf, captureShot } = {}) {
   // 默认借她自己的后台会话写话/读话：人设、语气都现成，不用另外拼 prompt 风格
   const think = thinkInjected || (async (kind, prompt) => {
     if (!hub?.runSystemTurn) return ''
-    const title = kind === 'ask' ? 'QQ · 群分享问一句' : kind === 'receipt' ? 'QQ · 群分享回执' : 'QQ · 读懂回复'
+    const title = kind === 'ask' ? '群分享问一句' : kind === 'receipt' ? '群分享回执' : '读懂回复'
     // 用「主人私聊」那档预设：她本人在跟主人说话，不是群里的样子
     return String(await hub.runSystemTurn('bili-groupshare', title, prompt, { level: 'full', timeoutMs: 60_000, key: kind }))
   })
+  const warnedBad = new Set()
+  function warnBadOnce(context, value) {
+    const key = `${context}:${String(value)}`
+    if (warnedBad.has(key)) return
+    warnedBad.add(key)
+    log.warn?.(`B 站群分享存在无效群地址（${context}），已跳过：${String(value)}`)
+  }
+
+  function resolveGroupEntry(raw, { context = '' } = {}) {
+    const s = String(raw ?? '').trim()
+    if (!s) return null
+    if (/^\d+$/.test(s)) {
+      const canon = normalizeChatId(`qq:group:${s}`)
+      if (canon) return { canon, sendAs: `group:${s}`, id: s }
+    }
+    try {
+      const parsed = parseChatId(s)
+      if (parsed && parsed.kind === 'group' && parsed.id) {
+        const canon = normalizeChatId(s)
+        if (canon) return { canon, sendAs: canon, id: parsed.id }
+      }
+    } catch {}
+    if (context) warnBadOnce(context, s)
+    return null
+  }
+
+  const sameGroup = (a, b) => {
+    const ea = resolveGroupEntry(a)
+    const eb = resolveGroupEntry(b)
+    return Boolean(ea && eb && sameChat(ea.canon, eb.canon))
+  }
+
   const file = () => dataDir('bili-group-share.json')
   const load = () => {
     const s = readJson(file(), () => ({ day: '', sentToday: 0, nextId: 1, items: [] }))
     if (!s || typeof s !== 'object') return { day: dayKey(), sentToday: 0, nextId: 1, items: [] }
-    if (!Array.isArray(s.items)) s.items = []
+    const rawItems = Array.isArray(s.items) ? s.items : []
+    const cleanItems = []
+    for (const it of rawItems) {
+      if (!it || typeof it !== 'object') {
+        warnBadOnce('history.item', String(it))
+        continue
+      }
+      if (it.groupId != null && String(it.groupId).trim() !== '') {
+        const entry = resolveGroupEntry(it.groupId, { context: 'history.groupId' })
+        if (!entry) continue
+        cleanItems.push({ ...it, groupId: entry.canon })
+      } else {
+        cleanItems.push(it)
+      }
+    }
+    s.items = cleanItems
     if (!Number.isFinite(Number(s.nextId))) s.nextId = 1
     if (s.day !== dayKey()) { s.day = dayKey(); s.sentToday = 0 }
     return s
@@ -91,29 +140,53 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
     chain = chain.then(task).catch((error) => log.warn('处理群分享出错：', error.message))
     return chain
   }
-  const ownerChat = () => `private:${getConfig().ownerQQ}`
-
-  /** 默认群 + 额外授权群；没配额外群就只认 groupId。 */
-  function allowedGroups() {
-    const c = cfg()
-    const list = [String(c.groupId || '').trim(), ...(Array.isArray(c.groups) ? c.groups : [])]
-      .map((x) => String(x || '').trim()).filter(Boolean)
-    return [...new Set(list)]
+  const ownerRoute = () => {
+    if (typeof resolveOwnerRoute === 'function') return resolveOwnerRoute({ purpose: 'proactive' })
+    const cid = typeof routeOwner === 'function' ? routeOwner() : hub?.ownerChat?.()
+    return cid ? { chatId: String(cid), blocked: false, reason: 'ok' } : { chatId: '', blocked: false, reason: 'no-route' }
+  }
+  const ownerChat = () => {
+    const r = ownerRoute()
+    return r && !r.blocked ? String(r.chatId || '') : ''
   }
 
-  async function nameOf(gid) {
+  /** 默认群 + 额外授权群；没配额外群就只认 groupId。兼容旧纯数字 QQ 群号与规范 ChatId。 */
+  function allowedGroups() {
+    const c = cfg()
+    const raw = [String(c.groupId || '').trim(), ...(Array.isArray(c.groups) ? c.groups : [])]
+      .map((x) => String(x || '').trim()).filter(Boolean)
+    const out = []
+    const seen = new Set()
+    for (const item of raw) {
+      const entry = resolveGroupEntry(item, { context: 'config.groups' })
+      if (!entry || seen.has(entry.canon)) continue
+      seen.add(entry.canon)
+      out.push(entry)
+    }
+    return out
+  }
+
+  async function nameOf(entryOrId) {
+    const entry = typeof entryOrId === 'object' && entryOrId?.canon ? entryOrId : resolveGroupEntry(entryOrId)
+    const label = entry?.id || String(entryOrId || '')
     try {
-      if (groupNameOf) return String(await groupNameOf(String(gid))) || String(gid)
+      if (groupNameOf) {
+        const got = await groupNameOf(entry?.canon || label)
+        if (got && got !== entry?.canon && got !== label) return String(got)
+      }
       const m = hub?.groupNames
-      if (m && typeof m.get === 'function') return String(m.get(String(gid)) || gid)
+      if (m && typeof m.get === 'function') return String(m.get(entry?.canon) || m.get(label) || label)
     } catch {}
-    return String(gid)
+    return label
   }
 
   /** 让她用自己的口气写问话；模型挂了或说废话就退回一句朴素模板。 */
   async function askSpeech(list, groups) {
     const names = []
-    for (const gid of groups) names.push(`${await nameOf(gid)}（${gid}）`)
+    for (const g of groups) {
+      const entry = typeof g === 'object' && g?.canon ? g : resolveGroupEntry(g)
+      names.push(`${await nameOf(entry || g)}（${entry?.id || g}）`)
+    }
     const lines = list.map((it, i) => `${i + 1}.《${clip(it.title, 40)}》——我的点评：${clip(it.text, 80)}`)
     const prompt = [
       '【写一句私聊：问主人这批 B 站视频能不能发到群里】',
@@ -140,14 +213,19 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
   async function ask(s) {
     const list = pendingOf(s)
     if (!list.length) return true
+    const to = ownerChat()
+    if (!to) {
+      log.warn('当前联系不上主人，群分享审批先作废')
+      return false
+    }
     const groups = allowedGroups().slice(0, 1)
     const speech = await askSpeech(list, groups)
     // 编号 → 条目 id 的快照：之后有过期或已处理，编号也不会错位到别的条目。
     // 必须在这里落盘：submit 是先 save 再 ask 的，不存的话主人回复时就只剩「当前顺序」。
-    s.lastAsked = { at: Date.now(), ids: list.map((x) => x.id) }
+    s.lastAsked = { at: Date.now(), ids: list.map((x) => x.id), chatId: to }
     save(s)
     try {
-      const r = await hub.sendText(ownerChat(), speech, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare-ask' })
+      const r = await hub.sendText(to, speech, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare-ask' })
       const shown = reallySent(r)
       if (!shown) log.warn('群分享的审批消息没发出去，这批先作废')
       return shown
@@ -164,14 +242,23 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
   async function submit(items = []) {
     const g = getConfig()
     const c = cfg()
-    if (!c.enabled || !String(c.groupId || '').trim()) return { ok: false, why: '群分享没开（没配群号）' }
+    const defaultTarget = resolveGroupEntry(c.groupId, { context: c.groupId ? 'config.groupId' : '' })
+    if (!c.enabled || !defaultTarget) return { ok: false, why: '群分享没开（没配群号）' }
     if (!g.enabled) return { ok: false, why: '总开关关着' }
     if (g.dryRun) return { ok: false, why: '试运行，不攒待批' }
-    if (!g.ownerQQ) return { ok: false, why: '没配主人的 QQ' }
+    const r = ownerRoute()
+    if (!r || r.blocked || !r.chatId) {
+      return {
+        ok: false,
+        blocked: Boolean(r?.blocked),
+        reason: r?.reason || 'no-route',
+        why: r?.blocked ? `主账号当前不可用（${r.reason}），群分享审批已暂停` : '当前联系不上主人',
+      }
+    }
     const s = load()
     if (s.sentToday >= Number(c.dailyLimit)) return { ok: false, why: `今天已经发够 ${c.dailyLimit} 条了` }
     const have = pendingOf(s)
-    if (have.some((x) => String(x.groupId) !== String(c.groupId))) return { ok: false, why: '还有别的群的待批没回，先处理完' }
+    if (have.some((x) => !x.groupId || !sameGroup(x.groupId, defaultTarget.canon))) return { ok: false, why: '还有别的群的待批没回，先处理完' }
     const room = Math.max(0, Number(c.queueLimit) - have.length)
     if (!room) return { ok: false, why: '待批的还没回，先不攒新的' }
     const fresh = []
@@ -184,7 +271,7 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
       if (fresh.some((x) => x.bvid === bvid)) continue
       if (s.items.some((x) => x.bvid === bvid && x.state === 'sent')) continue
       const shotIds = Array.isArray(it.shotIds) ? it.shotIds.filter((x) => typeof x === 'string').slice(0, 2) : []
-      const item = { id: s.nextId++, at: Date.now(), bvid, title: clip(it.title, 80), text: clip(text, 300), shotIds, groupId: String(c.groupId), state: 'pending', decidedAt: 0 }
+      const item = { id: s.nextId++, at: Date.now(), bvid, title: clip(it.title, 80), text: clip(text, 300), shotIds, groupId: defaultTarget.canon, state: 'pending', decidedAt: 0 }
       s.items.push(item)
       fresh.push(item)
     }
@@ -203,7 +290,9 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
   }
 
   /** 发一条到某个群：先发截图（有就发，失败不影响文字），再发文字+链接。 */
-  async function sendOne(it, gid) {
+  async function sendOne(it, targetOrId) {
+    const target = typeof targetOrId === 'object' && targetOrId?.sendAs ? targetOrId : resolveGroupEntry(targetOrId, { context: 'send' })
+    if (!target) return false
     let shot = ''
     try {
       const name = Array.isArray(it.shotIds) ? it.shotIds[0] : ''
@@ -214,9 +303,9 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
       log.debug?.('群分享补截图失败：', error.message)
     }
     if (shot) {
-      try { await hub.sendImage(`group:${gid}`, shot, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare' }) } catch (error) { log.warn('群分享的截图没发出去：', error.message) }
+      try { await hub.sendImage(target.sendAs, shot, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare' }) } catch (error) { log.warn('群分享的截图没发出去：', error.message) }
     }
-    const r = await hub.sendText(`group:${gid}`, `${it.text}\n${linkOf(it.bvid)}`, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare' })
+    const r = await hub.sendText(target.sendAs, `${it.text}\n${linkOf(it.bvid)}`, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare' })
     // 只有网关真给了 message_id 才算发出去：模拟返回（sim-*）和「排队补发」都不占额度
     return reallySent(r)
   }
@@ -242,7 +331,7 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
     return said
   }
 
-  async function decide(ids, action, groups) {
+  async function decide(ids, action, groups, replyTo = '') {
     // 每次进链都重新读文件：排队期间上一条命令可能已经处理过同一批
     const s = load()
     const touched = []
@@ -251,10 +340,23 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
     let failed = 0
     const ok = allowedGroups()
     // 默认群总要发；主人额外点名的群排后面（「多发几个群」= 默认 + 点名）
-    const targets = [...new Set([String(cfg().groupId || ''), ...(Array.isArray(groups) ? groups : [])]
+    const rawTargets = [...new Set([String(cfg().groupId || ''), ...(Array.isArray(groups) ? groups : [])]
       .map((x) => String(x || '').trim()).filter(Boolean))]
-    const legal = [...new Set(targets.filter((gid) => ok.includes(gid)))]
-    const illegal = targets.filter((gid) => !ok.includes(gid))
+    const legal = []
+    const legalSeen = new Set()
+    const illegal = []
+    for (const rawTarget of rawTargets) {
+      const entry = resolveGroupEntry(rawTarget)
+      const matched = entry ? ok.find((o) => sameChat(o.canon, entry.canon)) : null
+      if (matched) {
+        if (!legalSeen.has(matched.canon)) {
+          legalSeen.add(matched.canon)
+          legal.push(matched)
+        }
+      } else {
+        illegal.push(rawTarget)
+      }
+    }
     for (const id of ids) {
       const it = s.items.find((x) => x.id === id)
       if (!it || it.state !== 'pending') continue // 已经处理过 / 过期了，跳过，绝不再发一次
@@ -306,7 +408,10 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
       if (left) tail.push(`还有 ${left} 条没发，今天 ${limit} 条的额度用完了`)
       if (failed) tail.push(`${failed} 条没确认发出去`)
       const text = spoken ? [spoken, ...tail.map((x) => `（${x}）`)].join('\n') : lines.join('；')
-      try { await hub.sendText(ownerChat(), text, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare-receipt' }) } catch (error) { log.warn('群分享回执没发出去：', error.message) }
+      const receiptTo = replyTo || s.lastAsked?.chatId || ownerChat()
+      if (receiptTo) {
+        try { await hub.sendText(receiptTo, text, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare-receipt' }) } catch (error) { log.warn('群分享回执没发出去：', error.message) }
+      }
     }
     return { sent, dropped, failed, left }
   }
@@ -315,7 +420,7 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
   async function understand(text, list) {
     if (!think) return null
     const names = []
-    for (const gid of allowedGroups()) names.push(`${await nameOf(gid)}（${gid}）`)
+    for (const g of allowedGroups()) names.push(`${await nameOf(g)}（${g.id}）`)
     // 编号必须跟问话时一一对应：过期那格留成空行，别让它后面的编号整体前移
     const lines = list.map((it, i) => (it
       ? `${i + 1}.《${clip(it.title, 40)}》——点评：${clip(it.text, 80)}`
@@ -339,8 +444,7 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
 
   /** 主人的私聊回复。认出来就返回 true（不再交给她），认不出返回 false。 */
   async function handleReply(chatId, userId, text) {
-    const g = getConfig()
-    if (!g.ownerQQ || chatId !== ownerChat() || String(userId) !== String(g.ownerQQ)) return false
+    if (!isOwnerPrivateChat(identity, chatId, userId)) return false
     const s = load()
     if (expireIn(s)) save(s) // 网关断线时 tick 可能很久没跑，回话前先清一次，别把过期的发出去
     const askedIds = Array.isArray(s.lastAsked?.ids) ? s.lastAsked.ids : null
@@ -363,21 +467,21 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
     const d = parseDecision(text)
     if (d) {
       if (d.all) {
-        enqueue(() => decide(list.map((x) => x.id), d.action))
+        enqueue(() => decide(list.map((x) => x.id), d.action, undefined, chatId))
         return true
       }
       if (d.index === 0) {
         // 裸「发」只发一条：发多了像刷屏，主人明确说「都发」才全发
-        enqueue(() => decide([list[0].id], d.action))
+        enqueue(() => decide([list[0].id], d.action, undefined, chatId))
         return true
       }
       const id = byNumber(d.index)
       const one = list.find((x) => x.id === id)
       if (!one) {
-        Promise.resolve().then(() => hub.sendText(ownerChat(), `第 ${d.index} 条已经不在了（过期或已经处理过），现在有 ${list.length} 条。`, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare-receipt' })).catch(() => {})
+        Promise.resolve().then(() => hub.sendText(chatId, `第 ${d.index} 条已经不在了（过期或已经处理过），现在有 ${list.length} 条。`, undefined, undefined, undefined, { proactive: true, proactiveCause: 'bili-groupshare-receipt' })).catch(() => {})
         return true
       }
-      enqueue(() => decide([one.id], d.action))
+      enqueue(() => decide([one.id], d.action, undefined, chatId))
       return true
     }
 
@@ -387,7 +491,7 @@ export function createGroupShare({ getConfig, hub, log = console, think: thinkIn
     // 模型没点名就发第一条：默认一次只挑一条，别刷屏
     const ids = (plan.items.length ? plan.items.map(byNumber) : [list[0].id]).filter((id) => list.some((x) => x.id === id))
     if (!ids.length) return false
-    enqueue(() => decide(ids, plan.action, plan.groups))
+    enqueue(() => decide(ids, plan.action, plan.groups, chatId))
     return true
   }
 

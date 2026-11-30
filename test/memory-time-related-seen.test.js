@@ -8,6 +8,7 @@ import { Script } from 'node:vm'
 import { normalize } from '../src/core/config.js'
 import { createMemoryStore, buildIndex, search, memoryLine, parseValidityDate, pastWindow, compressionClusters, shouldForget, SEEN_META_LIMITS, RELATED_LIMIT } from '../src/features/memory.js'
 import memoryModule from '../src/modules/memory/index.js'
+import { makeTestIdentity } from './helpers/identity.js'
 
 const OWNER = '10000001'
 const GUEST = '10000002'
@@ -38,7 +39,8 @@ function setup(t, options = {}) {
     deleteChatLog: (day) => { for (let i = rows.length - 1; i >= 0; i--) if (dayKey(rows[i].t) === day) rows.splice(i, 1) },
     speakersOf: () => [], groupNames: new Map(), forgetChatLog: () => 0,
   }
-  const make = () => createMemoryStore({ dsh, getConfig: () => cfg, hub, log })
+  const identity = makeTestIdentity(OWNER, 'qq', { legacyIds: [OWNER, GUEST] })
+  const make = () => createMemoryStore({ dsh, getConfig: () => cfg, hub, log, identity })
   const mem = make()
   const state = () => readMemoryState(dir)
   const seed = (items, extra = {}) => writeMemoryState(dir, { items, ...extra })
@@ -47,7 +49,7 @@ function setup(t, options = {}) {
     else process.env.AURABOT_DATA_DIR = previous
     rmSync(dir, { recursive: true, force: true })
   })
-  return { mem, make, cfg, calls, rows, hub, dsh, state, seed }
+  return { mem, make, cfg, calls, rows, hub, dsh, identity, state, seed }
 }
 
 const addPair = (mem, about = OWNER, chatId = `private:${OWNER}`) => {
@@ -263,7 +265,7 @@ test('只有 seen 的流水直接推进进度，不调用提炼、画像或经�
 })
 
 test('时间轴类型和平台筛选使用 meta.platform / via 汇总，路由沿用同一个 store', async (t) => {
-  const { mem, seed, cfg, hub, dsh } = setup(t)
+  const { mem, seed, cfg, hub, dsh, identity } = setup(t)
   seed([], { gists: [
     { id: 'qq', kind: 'gist', chatId: ownerChat.chatId, level: 1, text: '聊了天气', at: Date.now(), via: ['custom-chat', 'other-chat'] },
     { id: 'old-via', kind: 'gist', chatId: 'group:999', level: 2, text: '相处愉快', at: Date.now() - 1000, via: 'legacy-platform' },
@@ -277,10 +279,56 @@ test('时间轴类型和平台筛选使用 meta.platform / via 汇总，路由�
   const platforms = new Set(mem.timeline().flatMap((m) => m.platforms))
   assert.deepEqual(platforms, new Set(['custom-chat', 'other-chat', 'legacy-platform', 'custom-video']))
   const routes = new Map()
-  memoryModule.setup({ config: () => cfg, dsh, log, core: { hub, http: { query: (req) => req.query || {} } }, context() {}, on() {}, every() {}, tool() {}, route: (path, handler) => routes.set(path, handler) })
+  memoryModule.setup({ config: () => cfg, dsh, log, core: { hub, identity, routeOwner: identity.routeOwner, http: { query: (req) => req.query || {} } }, context() {}, on() {}, every() {}, tool() {}, route: (path, handler) => routes.set(path, handler) })
   const response = await routes.get('/memory/timeline')({ query: { kind: 'seen', platform: 'custom-video' } })
   assert.deepEqual(response.list.map((m) => m.id), [seen.id])
   assert.match(response.list[0].displayText, /看过《候鸟》/)
+})
+
+test('时间轴同一经历时间保持原有顺序，梗概先于见闻', (t) => {
+  const { mem, seed } = setup(t)
+  const saidAt = Date.now() - DAY
+  const base = { chatId: ownerChat.chatId, saidAt, text: '同一天的经历' }
+  seed([
+    { ...base, id: 'invalid', kind: 'seen', source: 'event', at: saidAt + 3, invalidAt: saidAt + 4 },
+    { ...base, id: 'older-seen', kind: 'seen', source: 'event', at: saidAt + 1 },
+    { ...base, id: 'newer-seen', kind: 'seen', source: 'event', at: saidAt + 2 },
+  ], { gists: [
+    { ...base, id: 'older-gist', kind: 'gist', at: saidAt + 1 },
+    { ...base, id: 'newer-gist', kind: 'gist', at: saidAt + 2 },
+  ] })
+  assert.deepEqual(mem.timeline().map((item) => item.id), ['newer-gist', 'older-gist', 'newer-seen', 'older-seen', 'invalid'])
+})
+
+test('时间轴路由只生成所请求的分页条目，保留总数和全局筛选项', async (t) => {
+  const { mem, seed, cfg, hub, dsh, identity } = setup(t)
+  const at = Date.now()
+  seed(Array.from({ length: 4 }, (_, i) => ({
+    id: `seen-${i}`, kind: 'seen', source: 'event', at: at - i, text: `见闻 ${i}`,
+    meta: { title: `见闻 ${i}`, platform: 'custom-video' },
+  })), { gists: [
+    { id: 'gist', kind: 'gist', chatId: ownerChat.chatId, level: 1, text: '梗概', at, via: 'custom-chat' },
+  ] })
+  const expected = mem.timeline({ kind: 'seen' })
+  let formatted = 0
+  const tierDays = cfg.memory.tierDays
+  Object.defineProperty(cfg.memory, 'tierDays', { get: () => { formatted++; return tierDays } })
+  const routes = new Map()
+  memoryModule.setup({ config: () => cfg, dsh, log, core: { hub, identity, routeOwner: identity.routeOwner, http: { query: (req) => req.query || {} } }, context() {}, on() {}, every() {}, tool() {}, route: (path, handler) => routes.set(path, handler) })
+  formatted = 0
+  const route = routes.get('/memory/timeline')
+  const response = await route({ query: { kind: 'seen', limit: '1', offset: '1' } })
+  assert.deepEqual(response.list, expected.slice(1, 2))
+  assert.equal(response.total, 4)
+  assert.equal(response.hasMore, true)
+  assert.deepEqual(response.facets, { chats: [ownerChat.chatId], platforms: ['custom-chat', 'custom-video'] })
+  assert.equal(formatted, 1, '只为本页的一条见闻生成展示字段')
+  const empty = await route({ query: { kind: 'seen', limit: '1', offset: '4' } })
+  assert.deepEqual(empty.list, [])
+  assert.equal(empty.total, 4)
+  assert.equal(empty.hasMore, false)
+  assert.deepEqual(empty.facets, response.facets)
+  assert.equal(formatted, 1, '空页不生成展示字段')
 })
 
 test('流水压成 gist 时保留所有 via，seen 不混入聊天梗概', async (t) => {

@@ -1,4 +1,4 @@
-// #47：生图配好了却没有 qq_draw_image —— 工具注册只看内置开关会漏掉本地接口/外部生图模块接管。
+// #47：生图配好了却没有 draw_image —— 工具注册只看内置开关会漏掉本地接口/外部生图模块接管。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import imagegenModule from '../src/modules/imagegen/index.js'
@@ -33,22 +33,22 @@ const userConfig = () => normalize({
 
 test('工单环境（OpenAI 格式 + 开关开 + 地址/Key/模型齐全）工具必须注册', () => {
   const tool = buildTool({ config: userConfig() })()
-  assert.ok(tool && typeof tool.execute === 'function', '应该有 qq_draw_image')
-  assert.equal(tool.name, 'qq_draw_image')
+  assert.ok(tool && typeof tool.execute === 'function', '应该有 draw_image')
+  assert.equal(tool.name, 'draw_image')
   assert.deepEqual(tool.parameters.required, ['prompt', 'notice'])
 })
 
 test('内置开关关着但本地接口接管生图：工具仍要注册（否则配了本地画图也没有工具）', () => {
   const cfg = normalize({ imageGen: { enabled: false } })
   const tool = buildTool({ config: cfg, localActive: true })()
-  assert.equal(tool?.name, 'qq_draw_image')
+  assert.equal(tool?.name, 'draw_image')
 })
 
 test('内置开关关着但外部生图模块（dsh-image）已就绪：工具仍要注册', () => {
   const cfg = normalize({ imageGen: { enabled: false } })
   const external = { ready: () => true, generate: async () => null }
   const tool = buildTool({ config: cfg, external })()
-  assert.equal(tool?.name, 'qq_draw_image')
+  assert.equal(tool?.name, 'draw_image')
 })
 
 test('什么接法都没开时不要凭空挂一个画图工具', () => {

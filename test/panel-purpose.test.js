@@ -163,4 +163,47 @@ test('手动试跑：引擎关着时明确拒绝；打开后能真跑一轮并�
   await call('/panel/purpose/config', { enabled: false, awakeFrom: 8, awakeTo: 23 })
 })
 
+test('uncap 契约：/panel/purpose/config 允许 maxPerDay > 20/24 及 0（不限），且 UI 输入无硬顶', async () => {
+  const high = await call('/panel/purpose/config', { maxPerDay: 50 })
+  assert.equal(high.ok, true)
+  assert.equal(high.purpose.dailyMax, 50)
+  const savedHigh = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8'))
+  assert.equal(savedHigh.speakUp.maxPerDay, 50, '超过旧上限 20/24 的值不被夹回')
+
+  const unlimited = await call('/panel/purpose/config', { maxPerDay: 0 })
+  assert.equal(unlimited.ok, true)
+  assert.equal(unlimited.purpose.dailyMax, 0)
+  const savedZero = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8'))
+  assert.equal(savedZero.speakUp.maxPerDay, 0, '0 = 不限原样落盘')
+
+  // 恢复默认，避免污染后续状态
+  const back = await call('/panel/purpose/config', { maxPerDay: 20 })
+  assert.equal(back.ok, true)
+
+  const clientSrc = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
+  const speakUpLine = clientSrc.match(/f\.num\('speakUp\.maxPerDay',\s*\{[^}]*\}\)/)?.[0] || ''
+  assert.ok(speakUpLine, 'client.js 存在 speakUp.maxPerDay 数字输入')
+  assert.equal(/\bmax\s*:/.test(speakUpLine), false, `speakUp.maxPerDay 不应有 max 上限限制：${speakUpLine}`)
+  const purposeInputLine = clientSrc.match(/label:\s*'每日上限'[\s\S]{0,180}value:\s*maxN/)?.[0] || ''
+  assert.ok(purposeInputLine, 'client.js 存在目的引擎每日上限输入')
+  assert.equal(/\bmax\s*:/.test(purposeInputLine), false, `目的引擎每日上限输入不应有 max 上限限制：${purposeInputLine}`)
+})
+
+// ---------- 面板源码契约（读源码断言模式，同上） ----------
+// beta 的目的引擎卡 hint 曾写「默认关闭」，与实际行为（P1/Q1 拍板 defaults.enabled=true、
+// ext.purpose.enabled 缺省视为开）相反；追问总闸 speakUp.enabled 在 maybeNudge 闸门里仍生效
+// （!cfg.enabled || !su.enabled || !config.nudge），但 speakup 模块退场后一直没有面板入口。
+// 这里锁住：总闸开关在「小闹钟与追问」卡里、启用行 hint 对齐默认开口径，防止退回旧口径。
+test('面板源码契约：追问总闸 speakUp.enabled 有面板入口（草稿 f.sw 模式）', () => {
+  const src = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
+  assert.match(src, /f\.sw\('speakUp\.enabled'\)/, '「小闹钟与追问」卡里要有追问总闸开关')
+  assert.match(src, /追问总闸（旧主动搭话开关）/, '开关 label 按用户可见口径命名')
+})
+
+test('面板源码契约：目的引擎启用行 hint 对齐默认开实际行为', () => {
+  const src = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
+  assert.match(src, /默认开（主动搭话已并入目的引擎）/, '启用行 hint 用默认开口径（与模块页 hint 一致）')
+  assert.doesNotMatch(src, /默认关闭。启用后按上面设定的节奏/, '不得再出现「默认关闭」旧口径')
+})
+
 // ---------- 桌宠（pet 模块与面板代理） ----------

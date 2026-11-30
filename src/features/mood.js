@@ -7,12 +7,27 @@ import { cleanText, clipText } from '../core/text.js'
 import { shouldDeferBackground } from '../core/offpeak.js'
 import { inHourWindow } from '../core/time-window.js'
 import { followUpHint } from './memory.js'
+import { isOwner, isOwnerChatMuted, resolveFriendTarget } from '../chat/access.js'
+import { parseChatId, sameChat } from '../gateway/address.js'
 import { moodReason } from './mood-context.js'
 import {
   DEFAULT_EMOTIONS, FALLBACK_EMOTION_ICON, deriveEmotionVector, emotionKeys,
   normalizeEmotionVector, normalizeEmotions, resolveEmotion, topEmotion,
 } from './mood-emotions.js'
 import { selfName, personaDataDir, personaNow } from '../persona/personas.js'
+
+/**
+ * 清洗角色标签，去掉换行和框标字符，避免注入或破坏说话人分段。
+ */
+function sanitizeRoleLabel(value, fallback = '对方') {
+  const cleaned = String(value ?? '')
+    .replace(/[\r\n<>【】]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 32)
+    .trim()
+  return cleaned || fallback
+}
 
 // ---------------- 心情 ----------------
 // 0~100，基线 60。聊天里的话按关键词推一推，随时间按半衰期回到基线。
@@ -235,27 +250,52 @@ export function createMood({ getConfig, dsh, log }) {
       nudge(d, `${who || '有人'}说「${clipText(text, 20)}」`, chatId)
     },
     /**
-     * 模型判心情（可选）：一轮聊完，看「对方说的 + 她回的」判断心情往哪走。没把握的（confidence < 0.6）不算。
+     * 模型判心情（可选）：一轮聊完，看「对方说的 + 自己回的」判断心情往哪走。没把握的（confidence < 0.6）不算。
      * origin：user = 有人在跟她说话；speak-up = 她自己主动找人（判她自己的心意，不是被叫来干活）。
      */
     async judge({ userText, reply, who = '对方', origin = 'user', chatId = '' }) {
-      const cfg = getConfig().mood
-      if (getConfig().debug) return null // 调试模式不判心情（省一次模型调用，也不留下状态）
+      const cfgAll = getConfig()
+      const cfg = cfgAll.mood
+      if (cfgAll.debug) return null // 调试模式不判心情（省一次模型调用，也不留下状态）
       if (!cfg.enabled || !cfg.judge || !dsh) return null
+      const replyText = String(reply ?? '').trim()
+      const incomingText = String(userText ?? '').trim()
+      if (!replyText) return null
+      const isSpeakUp = origin === 'speak-up'
+      if (!isSpeakUp && !incomingText) return null
       // 峰谷省钱：峰时不跑这次额外模型调用，observe() 已经用关键词兜底；谷时恢复模型判断
-      if (shouldDeferBackground(getConfig())) {
+      if (shouldDeferBackground(cfgAll)) {
         if (!judgeDeferLogged) { log?.debug?.('峰时：心情模型判断推迟到谷时（先用关键词）'); judgeDeferLogged = true }
         return null
       }
       judgeDeferLogged = false
       const v = current()
-      const scene = origin === 'speak-up' ? `这一轮是她自己想${who}了、主动去找${who}说话（不是被叫来干活）` : `这一轮是${who}在跟她说话`
+      const self = sanitizeRoleLabel(selfName(cfgAll), '你')
+      const safeWho = sanitizeRoleLabel(who, '对方')
+      const scene = isSpeakUp
+        ? `这一轮是「${self}」自己想${safeWho}了、主动去找${safeWho}说话（不是被叫来干活，也不是${safeWho}先发消息）`
+        : `这一轮是${safeWho}先跟「${self}」说话，随后「${self}」回复${safeWho}`
+      const roleRule = isSpeakUp
+        ? `角色归属规则（严禁反转）：【你（${self}）主动对${safeWho}说】是「${self}」自己主动发出的话，不是${safeWho}说的话；不要把「${self}」自己的嘱咐、提醒、催促或吐槽误判成${safeWho}对「${self}」的态度。`
+        : `角色归属规则（严禁反转）：【对方（${safeWho}）说】是${safeWho}对「${self}」说的话；【你（${self}）回】是「${self}」自己回复${safeWho}的话。严禁把【你（${self}）回】里的提醒、嘱咐、催促或吐槽当成${safeWho}对「${self}」说的话。`
+      const reasonHint = safeWho !== '对方'
+        ? `十几个字的理由（提到说话人时直接称「${safeWho}」，不要写成「对方」）`
+        : '十几个字的理由'
+      const system = [
+        `你在判断聊天角色「${self}」聊完一轮后的心情变化。现在心情 ${v}/100（${base()} 是平常）。${scene}。`,
+        roleRule,
+        `只看这一轮真正影响她心情的东西：被夸、被关心、被惦记会开心；被凶、被冷落、被嫌弃会难过。${safeWho}明显是在开玩笑、调侃、傲娇或亲昵称呼时（例如「讨厌~」「笨蛋」「坏蛋」「哼」），即使字面带负面词，也不要判成被嘲讽/被嫌弃，按轻松互动给 0 或轻微正向；只有明确恶意、攻击、羞辱或刻意冷落才降心情。`,
+        `只输出 JSON：{"delta": -15~15 的整数, "reason": "${reasonHint}", "confidence": 0~1 你有多确定}。没什么影响就 delta 为 0。`,
+      ].join('')
+      const text = isSpeakUp
+        ? `角色归属提醒：以下是你（${self}）主动发给${safeWho}的话，不是${safeWho}对你说的。\n\n【你（${self}）主动对${safeWho}说】\n${replyText.slice(0, 600)}`
+        : `角色归属提醒：【对方（${safeWho}）说】是${safeWho}对你（${self}）说的话，【你（${self}）回】是你（${self}）自己的回复，切勿混淆说话人。\n\n【对方（${safeWho}）说】\n${incomingText.slice(0, 600)}\n\n【你（${self}）回】\n${replyText.slice(0, 600)}`
       try {
         const out = await askModel(dsh, {
-        module: 'mood',
-          cfg: getConfig(),
-          system: `你在判断聊天角色「${selfName(getConfig())}」聊完一轮后的心情变化。她现在心情 ` + v + '/100（' + base() + ' 是平常）。' + scene + '。只看这一轮真正影响她心情的东西：被夸、被关心、被惦记会开心；被凶、被冷落、被嫌弃会难过。对方明显是在开玩笑、调侃、傲娇或亲昵称呼时（例如「讨厌~」「笨蛋」「坏蛋」「哼」），即使字面带负面词，也不要判成被嘲讽/被嫌弃，按轻松互动给 0 或轻微正向；只有明确恶意、攻击、羞辱或刻意冷落才降心情。只输出 JSON：{"delta": -15~15 的整数, "reason": "十几个字的理由", "confidence": 0~1 你有多确定}。没什么影响就 delta 为 0。',
-          text: `${origin === 'speak-up' ? '她主动说' : who + '说'}：${String(userText || '').slice(0, 600)}\n她回：${String(reply || '').slice(0, 600)}`,
+          module: 'mood',
+          cfg: cfgAll,
+          system,
+          text,
           maxTokens: 400,
           temperature: 0.2,
         })
@@ -284,4 +324,3 @@ export function createMood({ getConfig, dsh, log }) {
     },
   }
 }
-

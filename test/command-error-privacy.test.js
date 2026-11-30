@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdtempSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {makeTestIdentity} from './helpers/identity.js'
 import {createFakeDsh} from './helpers/fake-dsh.js'
 import {normalize} from '../src/core/config.js'
 process.env.AURABOT_DATA_DIR=mkdtempSync(join(tmpdir(),'cmd-privacy-'))
@@ -13,7 +14,7 @@ const errors=['ENOENT C:\\Users\\Private\\config.json','failed at /home/private/
 const owner='10000001',cfg=normalize({enabled:true,dryRun:false,ownerQQ:owner,botQQ:'20000002',merge:{enabled:false},voice:{enabled:false}})
 test('斜杠命令异常只回安全提示，详细错误留日志，下一条命令仍可执行',async t=>{
  const fake=createFakeDsh({brain:async()=>''}),sent=[],logs=[];let failing=true
- const hub=createHub({dsh:fake.ctx,getConfig:()=>cfg,log:{info(){},debug(){},warn:(...a)=>logs.push(a.join(' '))},onebot:{connected:true,call:async(action,p)=>{if(action==='send_private_msg')sent.push(p.message);return {message_id:sent.length}}},onCommand:async msg=>{if(failing)throw Error(msg.text.slice(6));return '状态正常'}})
+ const hub=createHub({dsh:fake.ctx,getConfig:()=>cfg,identity:makeTestIdentity(owner),log:{info(){},debug(){},warn:(...a)=>logs.push(a.join(' '))},onebot:{connected:true,call:async(action,p)=>{if(action==='send_private_msg')sent.push(p.message);return {message_id:sent.length}}},onCommand:async msg=>{if(failing)throw Error(msg.text.slice(6));return '状态正常'}})
  t.after(()=>{hub.dispose();fake.dispose()})
  let id=1
  const event=text=>({post_type:'message',message_type:'private',self_id:20000002,user_id:Number(owner),message_id:id++,sender:{user_id:Number(owner),nickname:'测试'},message:[{type:'text',data:{text}}]})
@@ -34,10 +35,10 @@ test('日记和记忆返回失败对象也不能把内部原因拼进聊天',asy
  const r=await runCommand(parseCommand('/diary'),{kind:'private'}, {getConfig:()=>cfg,qzone:{writeDiary:async()=>({ok:false,message:'上一篇还在写'})}})
  assert.match(r,/上一篇还在写/)
 })
-test('翻唱排队异常不透传，模型收到的失败概括不含路径代码',()=>{
+test('翻唱排队异常不透传，模型收到的失败概括不含路径代码',async()=>{
  for(const message of errors){
   const s=createSongStudio({getConfig:()=>{throw Error(message)},log:{warn(){}}})
-  const result=s.request({song:'红日'});assert.equal(result.ok,false);assert.match(result.message,/点歌未完成/)
+  const result=await s.request({song:'红日'});assert.equal(result.ok,false);assert.match(result.message,/点歌未完成/)
   assert.doesNotMatch(result.message+songFailureReason(Error(message)),/Private|private|wsl|Traceback|password|ENOENT|run\.js/)
  }
  assert.match(songFailureReason(Error('版权限制 /home/private/a')),/歌曲版本暂时下载不了/)

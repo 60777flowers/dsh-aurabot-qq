@@ -6,7 +6,8 @@
 // - 每个渠道独立重试/超时/模板；失败只记日志，不影响重连或消息主流程；
 // - 同一账号/实例/原因在 dedupeWindowSec 内只通知一次；
 // - 内置 telegram / webhook / qqbot（QQ 开放平台官方 Bot），并允许 registerChannel 扩展。
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { NoticeHttpError, noticeRequest, trustedNoticeUrl } from './notice-http.js'
 
 export const DEFAULT_TEMPLATE = 'QQ 连接断开\n时间: {time}\n账号: {account}\n实例: {instance}\n原因: {reason}'
 
@@ -37,6 +38,10 @@ const DEFAULT_CONFIG = {
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const asBool = (v) => v === true || v === 'true' || v === '1' || v === 'yes' || v === 'on'
+
+export function isDisconnectNoticeEnabled(config, envFlag = process.env.AURABOT_QQ_DISCONNECT_NOTIFY) {
+  return envFlag === undefined ? asBool(config?.enabled) : asBool(envFlag)
+}
 const asNumber = (v, fallback, min, max) => {
   const n = Number(v)
   if (!Number.isFinite(n)) return fallback
@@ -124,25 +129,19 @@ async function request(url, options, timeoutMs, fetchImpl) {
   }
 }
 
-async function responseJson(res) {
-  try { return await res.json() } catch (error) { return null }
-}
-
 function assertOk(res) {
   if (!res || !res.ok) throw new Error(`HTTP ${res?.status ?? '?'}`)
 }
 
 async function sendTelegram({ channel, message, timeoutMs, fetchImpl }) {
-  if (!channel.botToken || !channel.chatId) throw new Error('telegram 缺少 botToken 或 chatId')
-  const url = `${channel.apiBase}/bot${channel.botToken}/sendMessage`
-  const res = await request(url, {
+  if (!/^[A-Za-z0-9:_-]+$/.test(channel.botToken) || !channel.chatId) throw new Error('telegram 缺少有效的 botToken 或 chatId')
+  const api = trustedNoticeUrl(channel.apiBase).href.replace(/\/+$/, '')
+  const data = await noticeRequest(`${api}/bot${channel.botToken}/sendMessage`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ chat_id: channel.chatId, text: message, disable_web_page_preview: true }),
-  }, timeoutMs, fetchImpl)
-  assertOk(res)
-  const data = await responseJson(res)
-  if (data && data.ok === false) throw new Error(data.description || 'telegram 返回失败')
+  }, { timeoutMs, fetchImpl })
+  if (data?.ok !== true) throw new NoticeHttpError('Telegram API 拒绝发送')
 }
 
 function renderJsonBody(template, vars) {
@@ -187,48 +186,75 @@ async function sendWebhook({ channel, message, event, timeoutMs, fetchImpl }) {
   assertOk(res)
 }
 
-async function getQqbotAccessToken(channel, timeoutMs, fetchImpl, auth) {
-  const now = Date.now()
-  if (auth.token && auth.expiresAt > now) return auth.token
-  if (!channel.tokenUrl || !channel.appId || !channel.clientSecret) throw new Error('QQ 官方 Bot 缺少 tokenUrl、appId 或 clientSecret')
-  const res = await request(channel.tokenUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ appId: channel.appId, clientSecret: channel.clientSecret }),
-  }, timeoutMs, fetchImpl)
-  assertOk(res)
-  const data = await responseJson(res)
-  const token = data && data.access_token
-  if (!token) throw new Error((data && (data.message || data.error)) || 'QQ 官方 Bot 没有返回 access_token')
-  const expiresIn = Number(data.expires_in)
-  auth.token = String(token)
-  auth.expiresAt = now + Math.max((Number.isFinite(expiresIn) ? expiresIn : 60) - 60, 30) * 1000
-  return auth.token
+function qqbotAuthFor(cache, channel) {
+  const key = createHash('sha256').update(JSON.stringify([channel.appId, channel.clientSecret, channel.tokenUrl, channel.apiBase])).digest('hex')
+  let auth = cache.get(key)
+  if (!auth) {
+    auth = { token: null, pending: null }
+    cache.set(key, auth)
+    while (cache.size > 16) cache.delete(cache.keys().next().value)
+  }
+  return auth
 }
 
-async function sendQqbot({ channel, message, timeoutMs, fetchImpl, auth = {} }) {
-  if (!channel.apiBase) throw new Error('QQ 官方 Bot 缺少 apiBase')
-  const targets = []
-  if (channel.openId) targets.push(`${channel.apiBase}/v2/users/${encodeURIComponent(channel.openId)}/messages`)
-  if (channel.groupOpenId) targets.push(`${channel.apiBase}/v2/groups/${encodeURIComponent(channel.groupOpenId)}/messages`)
-  if (!targets.length) throw new Error('QQ 官方 Bot 缺少 C2C OpenID 或群 OpenID')
-  const token = await getQqbotAccessToken(channel, timeoutMs, fetchImpl, auth)
-  let success = 0
-  let lastError = null
-  for (const url of targets) {
-    try {
-      const res = await request(url, {
+async function getQqbotAccessToken(channel, timeoutMs, fetchImpl, auth) {
+  if (auth.token && auth.token.expiresAt > Date.now()) return auth.token
+  if (!channel.tokenUrl || !channel.appId || !channel.clientSecret) throw new Error('QQ 官方 Bot 缺少 tokenUrl、appId 或 clientSecret')
+  if (!auth.pending) {
+    auth.pending = (async () => {
+      const data = await noticeRequest(channel.tokenUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `QQBot ${token}` },
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ appId: channel.appId, clientSecret: channel.clientSecret }),
+      }, { timeoutMs, fetchImpl })
+      if (typeof data?.access_token !== 'string' || !data.access_token) throw new NoticeHttpError('QQ 官方 Bot 没有返回 access_token')
+      const ttl = Number(data.expires_in)
+      const seconds = Number.isFinite(ttl) && ttl > 0 ? Math.min(ttl, 86400) : 60
+      return auth.token = { value: data.access_token, expiresAt: Date.now() + seconds * 900 }
+    })().finally(() => { auth.pending = null })
+  }
+  return auth.pending
+}
+
+async function sendQqbot({ channel, message, timeoutMs, fetchImpl, auth, deliveries }) {
+  const base = trustedNoticeUrl(channel.apiBase).href.replace(/\/+$/, '')
+  const targets = [
+    ['user', channel.openId, 'users'], ['group', channel.groupOpenId, 'groups'],
+  ].filter(([, id]) => id)
+  if (!targets.length) throw new Error('QQ 官方 Bot 缺少 C2C OpenID 或群 OpenID')
+  for (const [target, id, path] of targets) {
+    const delivery = deliveries[target] ||= { ok: false, attempts: 0 }
+    if (delivery.ok || delivery.terminal) continue
+    const send = (token) => {
+      delivery.attempts++
+      return noticeRequest(`${base}/v2/${path}/${encodeURIComponent(id)}/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `QQBot ${token.value}` },
         body: JSON.stringify({ msg_type: 0, content: message }),
-      }, timeoutMs, fetchImpl)
-      assertOk(res)
-      success++
+      }, { timeoutMs, fetchImpl, json: false })
+    }
+    try {
+      const token = await getQqbotAccessToken(channel, timeoutMs, fetchImpl, auth)
+      try { await send(token) } catch (error) {
+        if (error.status !== 401) throw error
+        if (auth.token === token) auth.token = null
+        if (delivery.refreshed) throw error
+        delivery.refreshed = true
+        const refreshed = await getQqbotAccessToken(channel, timeoutMs, fetchImpl, auth)
+        try { await send(refreshed) } catch (nextError) {
+          if (nextError.status === 401 && auth.token === refreshed) auth.token = null
+          throw nextError
+        }
+      }
+      delivery.ok = true
+      delete delivery.error
     } catch (error) {
-      lastError = error
+      delivery.error = error.message
+      delivery.terminal = error.status === 401 && delivery.refreshed === true
     }
   }
-  if (!success) throw lastError || new Error('QQ 官方 Bot 发送失败')
+  const failed = Object.entries(deliveries).filter(([, result]) => !result.ok)
+  if (failed.length) throw new NoticeHttpError(failed.map(([target, r]) => `${target === 'user' ? '单聊' : '群聊'}：${r.error}`).join('；'))
 }
 
 const BUILTIN_CHANNELS = { telegram: sendTelegram, webhook: sendWebhook, qqbot: sendQqbot }
@@ -244,7 +270,7 @@ export function createQQDisconnectNotifier({
 } = {}) {
   const senders = new Map([...Object.entries(BUILTIN_CHANNELS), ...Object.entries(channels || {})])
   const seen = new Map()
-  const qqbotAuth = { token: '', expiresAt: 0 }
+  const qqbotAuth = new Map()
 
   function isDuplicate(cfg, event) {
     // 按实例 + 账号 + 状态去重（不带原因/detail）：心跳超时触发后紧随的 WS close
@@ -260,37 +286,39 @@ export function createQQDisconnectNotifier({
     return false
   }
 
-  async function sendWithRetry(name, channel, message, event, cfg) {
+  async function sendWithRetry(name, channel, message, event, { draft = false } = {}) {
     const sender = senders.get(name)
     if (!sender) {
       log.warn?.(`[qq-disconnect] 渠道「${name}」没有发送器，已跳过`)
       return { ok: false, attempts: 0, error: 'no-sender' }
     }
-    let lastError = null
+    const deliveries = sender === sendQqbot ? {} : null
+    const auth = deliveries ? qqbotAuthFor(draft ? new Map() : qqbotAuth, channel) : undefined
+    const reported = () => deliveries ? { targets: Object.fromEntries(Object.entries(deliveries).map(([name, { ok, attempts, error }]) => [name, { ok, attempts, ...(error ? { error } : {}) }])) } : {}
     const attempts = channel.retries + 1
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
-        await sender({ channel, message, event, timeoutMs: channel.timeoutMs, fetchImpl, auth: name === 'qqbot' ? qqbotAuth : undefined })
+        await sender({ channel, message, event, timeoutMs: channel.timeoutMs, fetchImpl, auth, deliveries })
         log.info?.(`[qq-disconnect] ${name} 通知已发送（第 ${attempt} 次尝试）`)
-        return { ok: true, attempts: attempt }
+        return { ok: true, attempts: attempt, ...reported() }
       } catch (error) {
-        lastError = error
-        if (attempt < attempts) {
-          const delay = channel.retryDelayMs * attempt
-          log.warn?.(`[qq-disconnect] ${name} 第 ${attempt} 次发送失败，${delay}ms 后重试：${error?.message || error}`)
-          if (delay > 0) await sleep(delay)
+        const message = String(error?.message || error)
+        const targets = deliveries && Object.values(deliveries)
+        if (attempt === attempts || (targets?.length && targets.every(r => r.ok || r.terminal))) {
+          log.error?.(`[qq-disconnect] ${name} 通知最终失败（共 ${attempt} 次）：${message}`)
+          return { ok: false, attempts: attempt, error: message, ...reported() }
         }
+        const delay = channel.retryDelayMs * attempt
+        log.warn?.(`[qq-disconnect] ${name} 第 ${attempt} 次发送失败，${delay}ms 后重试：${message}`)
+        if (delay > 0) await sleep(delay)
       }
     }
-    log.error?.(`[qq-disconnect] ${name} 通知最终失败（共 ${attempts} 次）：${lastError?.message || lastError}`)
-    return { ok: false, attempts, error: String(lastError?.message || lastError) }
   }
 
   async function notify(input = {}) {
     const raw = typeof getConfig === 'function' ? getConfig() : getConfig
     const cfg = normalizeNoticeConfig(raw?.qqDisconnectNotice)
-    const envFlag = process.env.AURABOT_QQ_DISCONNECT_NOTIFY
-    const enabled = envFlag === undefined ? cfg.enabled : asBool(envFlag)
+    const enabled = isDisconnectNoticeEnabled(cfg)
     const at = Number(now())
     const state = asString(input.state, 40)
     const detail = asString(input.detail, 500)
@@ -319,7 +347,7 @@ export function createQQDisconnectNotifier({
     }
     const entries = await Promise.all(active.map(async ([name, channel]) => {
       const text = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, vars)
-      return [name, await sendWithRetry(name, channel, text, event, cfg)]
+      return [name, await sendWithRetry(name, channel, text, event)]
     }))
     return { ok: entries.some(([, result]) => result.ok), eventId: event.id, results: Object.fromEntries(entries) }
   }
@@ -345,7 +373,7 @@ export function createQQDisconnectNotifier({
     }
     const vars = { ...event, reasonCode: event.reason, reason: event.reasonText }
     const message = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, vars)
-    const result = await sendWithRetry(name, channel, message, event, cfg)
+    const result = await sendWithRetry(name, channel, message, event, { draft: true })
     return { ...result, channel: name }
   }
 

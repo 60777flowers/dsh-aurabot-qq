@@ -12,10 +12,11 @@ test('主人会话工具修改可持久化、面板能读、旧草稿不能覆�
   process.env.AURABOT_DATA_DIR = root
   process.env.AURABOT_WORKSPACE = join(root, 'workspace')
   writeFileSync(join(root, 'config.json'), JSON.stringify({ enabled: false, dryRun: false, setupDone: true,
-    ownerQQ: OWNER, botQQ: '20000002', allow: { groups: [G] }, voice: { enabled: false },
+    ownerQQ: OWNER, botQQ: '20000002', platforms: { qq: { enabled: true } }, allow: { groups: [G] }, voice: { enabled: false },
     snowluma: { autoStart: false, autoAttach: false, dir: join(root, 'no-snowluma') } }))
-  const fake = createFakeDsh({ brain: async ({ text, callTool }) => {
+  const fake = createFakeDsh({ brain: async ({ text, callTool, toolNames }) => {
     const result = await callTool('qq_group_settings', { action: 'set', group_id: G, proactive: false, engaged: true })
+    assert.ok(result, `群设置工具未挂载。可用工具：${toolNames.join(', ')}`)
     assert.equal(result.ok, !text.includes('不是主人'), result.message)
     return '' // 不发送 QQ 回复；这里只验证 Agent 工具链。
   } })

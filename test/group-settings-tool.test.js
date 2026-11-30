@@ -4,6 +4,7 @@ import { groupSettingsTool, planGroupSettings } from '../src/modules/contacts/gr
 import { normalize } from '../src/core/config.js'
 import { decideGroupReply, policyFor } from '../src/chat/group-policy.js'
 import { runCommand, parseCommand } from '../src/chat/commands.js'
+import { makeTestIdentity } from './helpers/identity.js'
 
 const OWNER = '10000001', OTHER = '10000002', G = '30000003', H = '40000004'
 const chat = { kind: 'private', userId: OWNER, chatId: `private:${OWNER}` }
@@ -12,7 +13,7 @@ function setup(patch = {}, { allOwner = true, beforeSave, failSave = false } = {
     allow: { groups: [G] }, ...patch })
   let saves = 0
   const warnings = []
-  const api = { config: () => cfg, core: { hub: { turnSendersAllOwner: () => allOwner } }, log: { warn: (...args) => warnings.push(args) },
+  const api = { config: () => cfg, core: { get identity() { return makeTestIdentity(cfg.ownerQQ, 'qq') }, hub: { turnSendersAllOwner: () => allOwner } }, log: { warn: (...args) => warnings.push(args) },
     setConfig(fn) {
       if (failSave) throw new Error('EACCES /home/private/secret-config.json\n at internal.js:12')
       if (beforeSave) cfg = normalize(beforeSave(cfg))

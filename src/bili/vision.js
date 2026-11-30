@@ -7,7 +7,7 @@
 import { spawn } from 'node:child_process'
 import { UA } from './api.js'
 import { askModel, canUnderstandImages } from '../core/llm.js'
-import { findFfmpeg } from '../core/img.js'
+import { findFfmpeg, findFfmpegForConfig } from '../core/img.js'
 import { assertPublicUrl } from '../core/net.js'
 
 // ffmpeg 的查找已经抽到 core/img.js（生图那边也要用），这里保留导出，老的引用不受影响
@@ -79,25 +79,28 @@ export function grabFrame(ffmpeg, url, at, { width = 512, timeoutMs = 15000, max
 
 const SYSTEM = '你在看一个视频的若干张截图。只写画面上确实能看到的东西：场景、人物、物体、动作、画面里的文字 / 字幕条 / 贴纸。不要猜剧情，不要编造没出现的内容，不要发表感想。用 3~6 句中文写。'
 
-/** 把几帧交给视觉模型，换一段画面描述。 */
-export async function describeFrames(dsh, { info, frames, cfg }) {
+/** 把几帧交给视觉模型，换一段画面描述。model/prompt/maxTokens 为可选覆盖（video-understand 模块复用），不传时行为不变。 */
+export async function describeFrames(dsh, { info, frames, cfg, model, prompt, maxTokens }) {
   const images = frames.map((f) => ({ data: f.toString('base64'), mediaType: 'image/jpeg' }))
   const text = await askModel(dsh, {
-        module: 'bili-vision',
     cfg,
+    module: 'bili-vision',
+    ...(model && model.provider && model.model ? { model } : {}),
     system: SYSTEM,
-    text: `这些截图来自视频《${info.title}》（UP主 ${info.author || '?'}，时长 ${Math.round(Number(info.duration) || 0)} 秒），按时间先后排列，大致分布在全片 5%~95% 的位置。\n把它们当成「我看到了什么」如实记下来。`,
+    text: prompt || `这些截图来自视频《${info.title}》（UP主 ${info.author || '?'}，时长 ${Math.round(Number(info.duration) || 0)} 秒），按时间先后排列，大致分布在全片 5%~95% 的位置。\n把它们当成「我看到了什么」如实记下来。`,
     images,
-    maxTokens: 1000,
+    maxTokens: maxTokens || 1000,
     temperature: 0.3,
   })
   return String(text || '').trim()
 }
 
-/** 面板用：开关 + ffmpeg 找到了没。 */
-export function visionState(biliCfg) {
-  const ffmpeg = findFfmpeg(biliCfg && biliCfg.ffmpegPath)
-  return { enabled: Boolean(biliCfg && biliCfg.vision), ffmpeg, ready: Boolean(biliCfg && biliCfg.vision && ffmpeg) }
+/** 面板用：开关 + ffmpeg 找到了没；支持完整配置或单独的 bili 配置。 */
+export function visionState(config) {
+  const full = config && (config.bili || config.tools) ? config : { bili: config || {} }
+  const c = full.bili || {}
+  const ffmpeg = findFfmpegForConfig(full)
+  return { enabled: Boolean(c.vision), ffmpeg, ready: Boolean(c.vision && ffmpeg) }
 }
 
 /**
@@ -135,7 +138,7 @@ export async function lookWithVision({ dsh, api, info, getConfig, log, deps = {}
   const c = (full && full.bili) || {}
   if (!c.vision || !dsh || !api || typeof api.playurl !== 'function') return empty
   if (!info || !info.cid) return empty
-  const ffmpeg = (deps.findFfmpeg || findFfmpeg)(c.ffmpegPath)
+  const ffmpeg = deps.findFfmpeg ? deps.findFfmpeg(c.ffmpegPath) : findFfmpegForConfig(full)
   if (!ffmpeg) {
     log?.debug('看画面跳过：没找到 ffmpeg')
     return empty

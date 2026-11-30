@@ -634,7 +634,7 @@ function toolTextRanges (raw, { ownerPrivate = false } = {}) {
 
   // 4) 通用下划线标签：只认 tool/param/invoke 类名（<x_1>、<snake_case> 这类正常文字不删）
   // 只认协议类名和本插件已知的工具名前缀（qq_/bili_/...），避免 <x_1>、<snake_case> 这类正常文字被误删。
-  for (const match of raw.matchAll(/[<＜]\s*[\/／]?\s*(?:tool|function|invoke|param(?:eter)?|antml|dsml|arguments?|call|outputs?|results?|observations?|qq|bili|qzone|song|pet|memory|mood|sticker|diary|video|voice|contact|profile|purpose|speak|draw|image|send|get|set)[_:\s]+[a-z0-9_]+["＂]?\s*[>＞]/gi)) {
+  for (const match of raw.matchAll(/[<＜]\s*[\/／]?\s*(?:tool|function|invoke|param(?:eter)?|antml|dsml|arguments?|call|outputs?|results?|observations?|qq|bili|qzone|song|pet|memory|mood|sticker|diary|video|voice|contact|profile|purpose|speak|draw|image|send|get|set|list|edit|collect|save|add|generate|close|group|chat|search)[_:\s]+[a-z0-9_]+["＂]?\s*[>＞]/gi)) {
     if (toolTag(match[0])) continue // 已知协议标签已单独处理，这里只补通用下划线形式
     found.push({ start: match.index, end: match.index + match[0].length, kind: 'generic', paired: false })
   }
@@ -755,7 +755,7 @@ export function cleanOutboundText(text, { warn, promptSources, fingerprint, user
   return stripMarkers(clean)
 }
 
-/** 出站正文上限：模型失控时（2026-11-13 08:02 一次吐出 48263 字「在吗」）别把整段原样甩给 OneBot。 */
+/** 出站正文上限：模型失控时（2026-11-13 08:02 一次吐出 48263 字「在吗」）别把整段原样发给聊天平台。 */
 export const MAX_OUTBOUND_CHARS = 1500
 
 /** 超过上限就把文字段按顺序截断，引用/@/媒体段原样保留。 */
@@ -837,8 +837,12 @@ export function parseReply(text, options) {
 
   // 模型偶尔把「戳人」写成方括号动作（[戳了戳你：尾巴往回一收]），插件不认这种写法，
   // 会原样当文字发出去。这里统一转成 <poke>，让戳一戳变成真的系统动作。
-  // 模型偶尔写中文参数标签 <参数 name="sticker">…<参数>，同样在解析前归一成协议标签。
-  const forwarded = normalizeParamTags(repaired).replace(/[[【]\s*戳了戳(?:你|他|她)?[^\]】]*[\]】]/g, '<poke>')
+  // 表情同理：聊天流水里显示成「[表情：名字]」，模型会模仿；先归一成真正的 <sticker:…>，
+  // 避免方括号占位被当成正文发到聊天里。普通 [图片] / [动画表情] 不能误伤。
+  const forwarded = normalizeParamTags(repaired)
+    .replace(/[[【]\s*戳了戳(?:你|他|她)?[^\]】]*[\]】]/g, '<poke>')
+    .replace(/[[【]\s*(?:sticker|表情)[：:]\s*([^\]】\r\n]{1,80})\s*[\]】]/gi, '<sticker:$1>')
+    .replace(/[[【]\s*(?:sticker|表情|表情包)\s*[\]】]/gi, '')
   // 模型偶尔把换行写成 HTML `<br>`：当真正的换行处理；代码示例里的字面量保留。
   const cleaned = stripModelArtifacts(cleanOutboundText(forwarded, options))
   const code = codeRanges(cleaned)

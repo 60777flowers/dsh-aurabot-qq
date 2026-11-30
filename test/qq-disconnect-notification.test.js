@@ -193,6 +193,76 @@ test('qqbot 渠道使用 QQ 开放平台官方 Bot API（AppID/AppSecret -> toke
   assert.equal(tokenCalls, 1)
 })
 
+test('官方渠道改地址或 QQ AppID 后不沿用旧凭证，Webhook 保持旧行为', () => {
+  const current = normalize(noticeConfig({ telegram: { botToken: 'old-tg' }, qqbot: { appId: 'old-app', clientSecret: 'old-qq' }, webhook: { token: 'unchanged' } }))
+  const merged = mergeFromPanel(current, { qqDisconnectNotice: { channels: {
+    telegram: { apiBase: 'https://new.example', botToken: ' ' }, qqbot: { appId: 'new-app', clientSecret: '' }, webhook: { url: 'http://example.test' },
+  } } }).qqDisconnectNotice.channels
+  assert.equal(merged.telegram.botToken, '')
+  assert.equal(merged.qqbot.clientSecret, '')
+  assert.equal(merged.webhook.token, 'unchanged')
+  const explicit = mergeFromPanel(current, { qqDisconnectNotice: { channels: { qqbot: { apiBase: 'https://new.example', clientSecret: 'explicit' } } } })
+  assert.equal(explicit.qqDisconnectNotice.channels.qqbot.clientSecret, 'explicit')
+})
+
+test('QQ 草稿和正式通知隔离，同一正式身份的并发换取只请求一次', async () => {
+  const live = { enabled: true, appId: 'live', clientSecret: 'live-secret', openId: 'one' }
+  const auth = []
+  const issued = []
+  const n = notifier(noticeConfig({ qqbot: live }), async (url, init) => {
+    if (url.includes('getAppAccessToken')) {
+      const { appId } = JSON.parse(init.body)
+      issued.push(appId)
+      return response(200, { access_token: appId, expires_in: 7200 })
+    }
+    auth.push(init.headers.authorization)
+    return response(200, { id: 'message' })
+  })
+  await n.testChannel('qqbot', { channels: { qqbot: { ...live, appId: 'draft', clientSecret: 'draft-secret' } } })
+  await Promise.all([n.notify(event), n.notify({ ...event, account: '10002' })])
+  assert.deepEqual(issued, ['draft', 'live'])
+  assert.deepEqual(auth, ['QQBot draft', 'QQBot live', 'QQBot live'])
+})
+
+test('QQ 部分失败仅重试失败目标；401 更新令牌后只再发一次', async () => {
+  let tokens = 0
+  let groups = 0
+  let users = 0
+  const n = notifier(noticeConfig({ qqbot: { enabled: true, appId: 'app', clientSecret: 'secret', openId: 'user', groupOpenId: 'group' } }), async (url) => {
+    if (url.includes('getAppAccessToken')) return response(200, { access_token: `token-${++tokens}`, expires_in: 7200 })
+    if (url.includes('/users/')) { users++; return response(200, { id: 'sent' }) }
+    return response([500, 401, 200][groups++])
+  })
+  const r = await n.notify(event)
+  assert.equal(r.results.qqbot.ok, true)
+  assert.equal(users, 1)
+  assert.equal(groups, 3)
+  assert.equal(tokens, 2)
+})
+
+test('Telegram 正文超时不能报成功；禁止重定向、HTTP 及原样传出错误', async () => {
+  let redirected
+  let signal
+  let calls = 0
+  const tg = { enabled: true, botToken: 'credential', chatId: 'C', retries: 0, timeoutMs: 500 }
+  const n = notifier(noticeConfig({ telegram: tg }), async (_, init) => {
+    calls++
+    redirected = init.redirect
+    signal = init.signal
+    return { ok: true, json: () => new Promise(() => {}) }
+  })
+  const r = await n.notify(event)
+  assert.equal(r.ok, false)
+  assert.match(r.results.telegram.error, /超时/)
+  assert.equal(redirected, 'error')
+  assert.equal(signal.aborted, true)
+  const nonSecure = await n.testChannel('telegram', { channels: { telegram: { ...tg, apiBase: 'http://example.test' } } })
+  assert.equal(nonSecure.ok, false)
+  assert.equal(calls, 1)
+  const failure = notifier(noticeConfig({ telegram: tg }), async () => response(200, { ok: false, description: 'credential' }))
+  assert.doesNotMatch((await failure.notify(event)).results.telegram.error, /credential/)
+})
+
 test('可注册自定义渠道，内置渠道之外也能扩展', async () => {
   const got = []
   const n = notifier(noticeConfig({ custom: { enabled: true } }), async () => response(), {
@@ -225,7 +295,7 @@ test('面板手工测试：绕过总开关和渠道 enabled，直接用草稿配
 test('宿主接线：onState 的 disconnected/stopped 会调用通知服务', () => {
   const host = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8')
   assert.match(host, /createQQDisconnectNotifier\s*\(/, '宿主应创建断开通知服务')
-  assert.match(host, /if \(s === 'disconnected' \|\| s === 'stopped'\)/, '应监听两类断开状态')
+  assert.match(host, /\(s === 'disconnected' \|\| s === 'stopped'\)/, '应监听两类断开状态')
   assert.match(host, /disconnectNotifier\.notify\s*\(/, '断开状态应触发通知')
   assert.match(host, /heartbeatSec/, '应提供可选心跳探测')
   assert.match(host, /route\('\/panel\/notice-test'/, '应提供面板手工测试接口')

@@ -9,6 +9,7 @@ import { groupResponseMode } from '../src/chat/access.js'
 import { planGroupSettings, readSettings } from '../src/modules/contacts/group-settings.js'
 import { planWhitelist } from '../src/modules/contacts/index.js'
 import { createFakeDsh } from './helpers/fake-dsh.js'
+import { makeTestIdentity } from './helpers/identity.js'
 const root = mkdtempSync(join(tmpdir(), 'aurabot-group-mode-'))
 process.env.AURABOT_WORKSPACE = join(root, 'workspace')
 const { createHub } = await import('../src/chat/hub.js')
@@ -26,7 +27,7 @@ function setup(t, { patch = {}, brain = async () => '收到', hooks = {} } = {})
     group: { moduleOnlyGroups: [G] }, merge: { enabled: false }, voice: { enabled: false },
     chat: { bubbleMinMs: 0, bubbleMaxMs: 0 }, stickers: { collect: false, autoChance: 0 }, ...patch })
   const fake = createFakeDsh({ brain }), calls = [], logs = []
-  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, hooks,
+  const hub = createHub({ dsh: fake.ctx, getConfig: () => cfg, hooks, identity: makeTestIdentity(OWNER, 'qq'),
     log: Object.fromEntries(['info', 'warn', 'error', 'debug'].map(k => [k, (...args) => logs.push(args.join(' '))])),
     onebot: { connected: true, async call(action, params) { calls.push({ action, params });
       if (action === 'get_msg') return { sender: { user_id: +BOT }, message: [] }

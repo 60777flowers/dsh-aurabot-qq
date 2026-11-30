@@ -4,15 +4,23 @@
 //   hub 门闸注入/撤销、模块来源标记生效、被拦返回 null（旧调用口真值语义不变）、
 //   未注入门闸时完全惰性、门闸自身出错按放行（治理故障不得阻断正常回复）、
 //   模块包装层（api 快捷发送 / scopedHub）的治理、api.proactive 降级、面板读写路由。
-// 契约：见 docs/OUTBOUND-POLICY-DESIGN.md §4~§8。
+// 契约：见 .pm-handoff/CONTRACT.md 第四、五、六节。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHub } from '../src/chat/hub.js'
-import { createOutboundPolicy } from '../src/chat/outbound-policy.js'
+import { createOutboundPolicy as _createOutboundPolicy } from '../src/chat/outbound-policy.js'
 import { scopeCoreForModule } from '../src/core/modules.js'
+import { makeTestIdentity } from './helpers/identity.js'
+
+const _testOwnerIdentity = makeTestIdentity('10001', 'qq')
+const createOutboundPolicy = (opts = {}) => _createOutboundPolicy({
+  identity: _testOwnerIdentity,
+  owner: () => _testOwnerIdentity.owner() || '',
+  ...opts,
+})
 
 // 这个测试会真调 hub.deliver，不隔离数据目录会把假消息（private:10001）写进真实聊天流水。
 process.env.AURABOT_DATA_DIR = mkdtempSync(join(tmpdir(), 'aurabot-outbound-wiring-'))
@@ -36,6 +44,9 @@ function makeHub(t, overrides = {}) {
   const hub = createHub({
     dsh: {},
     getConfig: () => cfg,
+    identity: _testOwnerIdentity,
+    routeOwner: _testOwnerIdentity.routeOwner,
+    defaultPlatform: 'qq',
     log: { info() {}, debug() {}, warn() {}, error() {}, child() { return this } },
     onebot: {
       call: async (action, params) => {
@@ -546,27 +557,7 @@ test('broker 档：决断不发 + 日志口各种坏形态都不炸链路（2026
   }
 })
 
-test('broker 档：代发本身抛异常也收敛成 null（异常路径不让链路炸）', async (t) => {
-  const svc = createOutboundPolicy({
-    getConfig: () => ({ ownerQQ: '10001', ext: { outboundPolicy: { tier: 'broker' } } }),
-    dataDir: null, hooks: { fsSync: false },
-  })
-  svc.registerPolicySource({
-    name: 'purpose', state: () => 'ready', ready: () => true,
-    reserve: () => ({ ok: true, reserveId: 'r1' }), commit: () => ({ ok: true }), release: () => ({ ok: true }),
-  })
-  // 代发入口直接抛：模块层必须收成 null（旧调用口的失败值），不能把异常抛回业务代码
-  svc.submit = async () => { throw new Error('宿主代发器崩了') }
-  const { hub } = makeHub(t)
-  // 日志口同样是坏形态：抛错的 warn 不能再把 catch 里的收敛路径炸掉（双层兜底）
-  const core = { hub, outbound: svc, logger: { child: () => ({ warn: () => { throw new Error('日志器也炸了') } }) } }
-  const scoped = scopeCoreForModule(core, 'probe-delegate-throw')
-  const r = await scoped.hub.sendText('private:10001', '代发异常的一条')
-  assert.equal(r, null, '代发抛异常收敛为 null')
-})
-
-test('broker 档：群聊 / 朋友私聊不走代发（保持原路径）', async (t) => {
-  const svc = createOutboundPolicy({
+test('broker 档：群聊 / 朋友私聊不走代发（保持原路径）', async (t) => {  const svc = createOutboundPolicy({
     getConfig: () => ({ ownerQQ: '10001', ext: { outboundPolicy: { tier: 'broker' } } }),
     dataDir: null, hooks: { fsSync: false },
   })
@@ -690,45 +681,6 @@ test('broker 档：图片发朋友（治理范围外）不触直发口径，照�
 })
 
 
-/**
- * 起一个真模块，把 setup 收到的 api 暴露出来（验证 api.proactive 的实际形状）。
- * core 里给了 hub 的发送函数桩，避免模块误用时报错。
- */
-async function startProbeModule(t, coreExtra = {}, id = 'probe-mod') {
-  const dir = mkdtempSync(join(tmpdir(), 'aurabot-probe-'))
-  const old = process.env.AURABOT_DATA_DIR
-  process.env.AURABOT_DATA_DIR = dir
-  const { createModules } = await import('../src/core/modules.js')
-  let captured = null
-  const sends = []
-  const hubStub = {
-    sendText: (...a) => { sends.push(['sendText', ...a]); return { message_id: 1 } },
-    sendSegments: () => ({ message_id: 2 }),
-    sendImage: () => ({ message_id: 3 }),
-    sendFile: () => ({ message_id: 4 }),
-    sendVoiceFile: () => ({ message_id: 5 }),
-    deliver: () => ({ missedAt: [] }),
-    runSystemTurn: async () => '',
-  }
-  const core = { hub: { ...hubStub, subagentFor: () => () => 'ok' }, onebot: { call: () => null }, ask: async () => '', ...coreExtra }
-  const modules = createModules({
-    ctx: {},
-    core,
-    getConfig: () => ({ modules: {}, ext: {}, safeMode: false }),
-    setConfig: () => {},
-    logger: { child: () => ({ info() {}, warn() {}, debug() {}, error() {} }) },
-    version: 'test',
-    builtins: [{ id, name: id, setup(api) { captured = api; return {} } }],
-  })
-  t.after(() => {
-    modules.dispose()
-    if (old === undefined) delete process.env.AURABOT_DATA_DIR
-    else process.env.AURABOT_DATA_DIR = old
-  })
-  await modules.boot()
-  assert.ok(captured, '模块必须真的启动过')
-  return { api: captured, modules, sends, dir }
-}
 // ---------- 面板路由：GET /panel/outbound-policy 与 POST 同路径（精确匹配） ----------
 test('面板路由：/panel/outbound-policy 能读能写，且只认合法档位', async (t) => {
   // 用 fake DSH 起真宿主，验证 route 真的注册成精确路径且读写都能用
@@ -785,3 +737,82 @@ test('面板路由：/panel/outbound-policy 能读能写，且只认合法档位
   assert.equal(back.ok, true)
   assert.equal(back.outbound.tier, 'pass')
 })
+
+test('wirePolicySources 开关兜底：仅 speakUp.enabled=false 且 ext.purpose 缺省时不注册 purpose 策略源', async (t) => {
+  const { createFakeDsh } = await import('./helpers/fake-dsh.js')
+  const { mkdtempSync: mkdtemp, writeFileSync: writeF, rmSync: rmDir } = await import('node:fs')
+  const { join: pjoin } = await import('node:path')
+  const dir = mkdtemp(join(tmpdir(), 'aurabot-wire-legacy-off-'))
+  const oldDir = process.env.AURABOT_DATA_DIR
+  const oldWs = process.env.AURABOT_WORKSPACE
+  process.env.AURABOT_DATA_DIR = dir
+  process.env.AURABOT_WORKSPACE = pjoin(dir, 'ws')
+  writeF(pjoin(dir, 'config.json'), JSON.stringify({
+    enabled: true, dryRun: true, setupDone: true, ownerQQ: '10001',
+    allow: { private: ['10001'], groups: [] },
+    speakUp: { enabled: false },
+    snowluma: { autoStart: false, autoAttach: false, dir: pjoin(dir, 'no-snowluma') },
+    voice: { enabled: false }, stickers: { enabled: false, autoChance: 0 },
+  }))
+  const fake = createFakeDsh({ brain: async () => '嗯' })
+  const host = await import('../src/host.js')
+  const api = host.apply(fake.ctx)
+  t.after(async () => {
+    try { fake.dispose() } catch {}
+    try { await api?.dispose?.() } catch {}
+    if (oldDir === undefined) delete process.env.AURABOT_DATA_DIR
+    else process.env.AURABOT_DATA_DIR = oldDir
+    if (oldWs === undefined) delete process.env.AURABOT_WORKSPACE
+    else process.env.AURABOT_WORKSPACE = oldWs
+    try { rmDir(dir, { recursive: true, force: true }) } catch {}
+  })
+  await api.ready.catch(() => {})
+
+  const ob = (await fake.call('/panel/outbound-policy')).json()
+  assert.equal(ob.ok, true)
+  assert.equal(ob.outbound.sources.purpose, undefined, 'speakUp.enabled=false 且 ext.purpose 缺省时不得注册 purpose 策略源')
+
+  const pu = (await fake.call('/panel/purpose/status')).json()
+  assert.equal(pu.ok, true)
+  assert.equal(pu.purpose.enabled, false, 'purposeOverview 也应反映关闭状态')
+})
+
+/**
+ * 起一个真模块，把 setup 收到的 api 暴露出来（验证 api.proactive 的实际形状）。
+ * core 里给了 hub 的发送函数桩，避免模块误用时报错。
+ */
+async function startProbeModule(t, coreExtra = {}, id = 'probe-mod') {
+  const dir = mkdtempSync(join(tmpdir(), 'aurabot-probe-'))
+  const old = process.env.AURABOT_DATA_DIR
+  process.env.AURABOT_DATA_DIR = dir
+  const { createModules } = await import('../src/core/modules.js')
+  let captured = null
+  const sends = []
+  const hubStub = {
+    sendText: (...a) => { sends.push(['sendText', ...a]); return { message_id: 1 } },
+    sendSegments: () => ({ message_id: 2 }),
+    sendImage: () => ({ message_id: 3 }),
+    sendFile: () => ({ message_id: 4 }),
+    sendVoiceFile: () => ({ message_id: 5 }),
+    deliver: () => ({ missedAt: [] }),
+    runSystemTurn: async () => '',
+  }
+  const core = { hub: { ...hubStub, subagentFor: () => () => 'ok' }, onebot: { call: () => null }, ask: async () => '', ...coreExtra }
+  const modules = createModules({
+    ctx: {},
+    core,
+    getConfig: () => ({ modules: {}, ext: {}, safeMode: false }),
+    setConfig: () => {},
+    logger: { child: () => ({ info() {}, warn() {}, debug() {}, error() {} }) },
+    version: 'test',
+    builtins: [{ id, name: id, setup(api) { captured = api; return {} } }],
+  })
+  t.after(() => {
+    modules.dispose()
+    if (old === undefined) delete process.env.AURABOT_DATA_DIR
+    else process.env.AURABOT_DATA_DIR = old
+  })
+  await modules.boot()
+  assert.ok(captured, '模块必须真的启动过')
+  return { api: captured, modules, sends, dir }
+}

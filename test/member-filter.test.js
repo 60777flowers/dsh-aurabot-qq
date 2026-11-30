@@ -4,7 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalize } from '../src/core/config.js'
-import { ignoredGroupMember, validMemberFilter } from '../src/chat/member-filter.js'
+import { ignoredGroupMember as isIgnored, validMemberFilter } from '../src/chat/member-filter.js'
+import { makeTestIdentity } from './helpers/identity.js'
+
+const ignoredGroupMember = (cfg, msg) => isIgnored(cfg, msg, makeTestIdentity(cfg.ownerQQ, 'qq'))
 import { createHub } from '../src/chat/hub.js'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 const U = '50000005', G = '30000003', H = '40000004', OWNER = '10000001', BOT = '20000002'
@@ -40,7 +43,7 @@ function setup(t, listed = true) {
     memory: { enabled: true, passiveGroups: [G] }, titleFilter: { enabled: false },
     stickers: { collect: false }, voice: { asr: true }, merge: { enabled: false } })
   const calls = [], hooks = [], fake = createFakeDsh({ brain: async () => { throw Error('此测试不应调用模型') } })
-  const hub = createHub({ getConfig: () => cfg, dsh: fake.ctx, log: { debug() {}, info() {}, warn() {}, error() {} },
+  const hub = createHub({ getConfig: () => cfg, identity: makeTestIdentity(OWNER, 'qq'), dsh: fake.ctx, log: { debug() {}, info() {}, warn() {}, error() {} },
     onebot: { connected: true, call: async action => { calls.push(action); return {} } },
     hooks: { message: m => { hooks.push(m); return true }, poke: e => { hooks.push(e); return true } } })
   t.after(() => { hub.dispose(); fake.dispose(); rmSync(dir, { recursive: true, force: true }) })

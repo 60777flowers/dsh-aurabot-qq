@@ -12,15 +12,77 @@ import { existsSync, readdirSync, statSync, lstatSync, mkdirSync, copyFileSync, 
 import { randomUUID } from 'node:crypto'
 import { join, dirname, relative, resolve, sep, isAbsolute } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { dataDir } from './store.js'
 import { registerSecretField } from './config.js'
 import { defineTool } from '../tools/tools.js'
 import { selfName, personaScope, personaNow } from '../persona/personas.js'
 import { PERSONA_MEMORY_MODULE } from './persona-memory-bridge.js'
+import { normalizeChatId, parseChatId } from '../gateway/address.js'
+import { ALL_FEATURES, emptyFeatures, mergeCapsWithFeatures } from '../gateway/features.js'
+import { partsToSegmentsFallback, segmentsToPartsFallback } from '../chat/part-fallback.js'
+import { isOwner as checkOwnerIdentity } from '../chat/access.js'
 
-/** 扩展接口版本：只加不改。哪天不得不改已有的东西才升到 2，并在更新说明里写清楚怎么迁移。 */
-export const API_VERSION = 1
+const platformContext = new AsyncLocalStorage()
+const runWithPlatform = (platform, fn) => (platform ? platformContext.run(platform, fn) : fn())
+
+/** 扩展接口版本：v3 起在 v2 基础上提供 L2 Feature（api.features / api.can / api.require / FeatureUnavailableError）与会话能力注入，向后兼容 v1/v2。 */
+export const API_VERSION = 3
 export const MIN_API_VERSION = 1
+
+const ALL_FEATURE_SET = new Set(ALL_FEATURES)
+
+const L1_KEY_FOR_FEATURE = Object.freeze({
+  'message.quote.send': 'quoteReply',
+  'message.history.read': 'history',
+  'message.forward.expand': 'forwardExpand',
+  'message.recall': 'recall',
+  'chat.member.list': 'memberList',
+  'chat.typing': 'typing',
+  'sticker.send.native': 'sticker',
+  'card.send': 'card',
+})
+
+/** 当模块主动调用 api.require(feature, chatId) 而能力不可用时抛出。 */
+export class FeatureUnavailableError extends Error {
+  constructor({ feature = '', chatId = '', instance = '', reason = 'unsupported', message } = {}) {
+    const why = reason === 'offline'
+      ? '对应平台实例未连接或未就绪'
+      : reason === 'disabled-by-config'
+        ? '该能力已在配置中被手动禁用'
+        : '当前平台实例不支持该能力'
+    super(message || `能力「${feature}」不可用（${why}${instance ? `，实例：${instance}` : ''}）`)
+    this.name = 'FeatureUnavailableError'
+    this.code = 'FEATURE_UNAVAILABLE'
+    this.reason = reason
+    this.feature = String(feature || '')
+    this.chatId = String(chatId || '')
+    this.instance = String(instance || '')
+  }
+}
+
+const QQ_FALLBACK_CAPS = {
+  image: true,
+  sticker: true,
+  voice: 'native',
+  video: true,
+  file: true,
+  maxFileBytes: 100 * 1024 * 1024,
+  quoteReply: true,
+  mention: true,
+  mentionAll: true,
+  poke: true,
+  typing: false,
+  recall: true,
+  card: false,
+  listenAllInGroup: true,
+  proactive: 'free',
+  replyWindowMs: 0,
+  repliesPerMessage: 0,
+  history: true,
+  memberList: true,
+  forwardExpand: true,
+}
 
 const SRC = fileURLToPath(new URL('../', import.meta.url)) // 插件的 src/
 const BUILTIN_DIR = join(SRC, 'modules')
@@ -101,6 +163,47 @@ export function scanUser() {
   return out
 }
 
+/** 模块声明支持的平台列表：没写（v1 旧模块）默认 ['qq']。 */
+export function modulePlatforms(def) {
+  if (!def || def.platforms == null) return ['qq']
+  if (!Array.isArray(def.platforms)) return ['qq']
+  const out = []
+  for (const p of def.platforms) {
+    if (typeof p !== 'string') continue
+    const s = p.trim()
+    if (s && !out.includes(s)) out.push(s)
+  }
+  return out.length ? out : ['qq']
+}
+
+function normalizeFeaturesDecl(decl) {
+  if (!decl || typeof decl !== 'object' || Array.isArray(decl)) return null
+  const filterKnown = (arr) => (Array.isArray(arr)
+    ? arr.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim()).filter((f) => ALL_FEATURE_SET.has(f))
+    : [])
+  const required = filterKnown(decl.required)
+  const optional = filterKnown(decl.optional)
+  if (!required.length && !optional.length) return null
+  return { required, optional }
+}
+
+function matchesFilter(spec, { platform, features } = {}) {
+  if (!spec || typeof spec !== 'object') return true
+  if (Array.isArray(spec.platforms) && spec.platforms.length) {
+    if (platform && !spec.platforms.includes('*') && !spec.platforms.includes(platform)) return false
+  }
+  const reqFeatures = Array.isArray(spec.features)
+    ? spec.features
+    : (spec.features && Array.isArray(spec.features.required) ? spec.features.required : null)
+  if (reqFeatures && reqFeatures.length) {
+    if (!features || typeof features !== 'object') return false
+    for (const f of reqFeatures) {
+      if (!features[f]) return false
+    }
+  }
+  return true
+}
+
 /** 检查模块定义，返回出错原因（没问题返回空串）。 */
 export function checkDef(def, id) {
   if (!def || typeof def !== 'object') return '入口文件要 export default 一个对象（看 API.md）'
@@ -110,6 +213,27 @@ export function checkDef(def, id) {
   const want = Number(def.api ?? 1)
   if (want > API_VERSION) return `这个模块要扩展接口 v${want}，现在的插件只有 v${API_VERSION}，先更新插件`
   if (want < MIN_API_VERSION) return `这个模块是按扩展接口 v${want} 写的，现在最低支持 v${MIN_API_VERSION}，按更新说明改一下`
+  if (def.platforms !== undefined) {
+    if (!Array.isArray(def.platforms) || !def.platforms.length || def.platforms.some((p) => typeof p !== 'string' || !p.trim())) {
+      return '模块 platforms 要是非空字符串数组（例如 [\'qq\'] 或 [\'*\']）'
+    }
+  }
+  if (def.features !== undefined) {
+    if (!def.features || typeof def.features !== 'object' || Array.isArray(def.features)) {
+      return '模块 features 要是对象（例如 { required: [], optional: [] }）'
+    }
+    for (const key of ['required', 'optional']) {
+      if (def.features[key] !== undefined) {
+        if (!Array.isArray(def.features[key]) || def.features[key].some((f) => typeof f !== 'string' || !f.trim())) {
+          return `模块 features.${key} 要是字符串数组`
+        }
+        const unknown = def.features[key].map((f) => f.trim()).filter((f) => !ALL_FEATURE_SET.has(f))
+        if (unknown.length) {
+          return `模块 features.${key} 包含未知能力键：${unknown.join('、')}`
+        }
+      }
+    }
+  }
   return ''
 }
 
@@ -374,7 +498,7 @@ function brokerDelegable(core, verdict, ask) {
   if (!text.trim()) return null
   const to = String((ask && ask.chatId) || '')
   // 只代发「主动私聊主人」；群聊、朋友私聊均按原路径。
-  // 治理范围由服务自己判（它的 getConfig 里有 ownerQQ），模块层不必依赖 core.getConfig。
+  // 治理范围由出站服务判别（基于 identity.owner()），模块层不必依赖 core.getConfig。
   const governed = typeof svc.isGoverned === 'function' ? svc.isGoverned(to) : false
   if (!governed) return null
   return svc
@@ -394,8 +518,10 @@ async function delegateToHost(core, id, ask, verdict, svc, log) {
     try { svc.release(verdict.reserveId, { reason: 'delegated-to-host' }) } catch {}
   }
   try {
+    const to = String(ask.chatId)
+    const plat = parseChatId(normalizeChatId(to) || to)?.platform || ''
     const r = await svc.submit(
-      { moduleId: id, itemId: ask.itemId || '', to: String(ask.chatId), channel: 'qq', text: String(ask.text ?? ''), at: Date.now() },
+      { moduleId: id, itemId: ask.itemId || '', to, channel: plat, text: String(ask.text ?? ''), at: Date.now() },
       { hostDelegate: true },
     )
     const state = r && typeof r === 'object' ? String(r.state || '') : ''
@@ -414,7 +540,7 @@ async function delegateToHost(core, id, ask, verdict, svc, log) {
  * scopedHub 上这 6 个函数要过治理（CONTRACT §5）。
  * 其余名字照旧直接转发：hub 的内部入口（stats / sessions / chatOfSession……）与发送无关。
  */
-const GOVERNED_HUB_METHODS = new Set(['sendText', 'sendSegments', 'sendImage', 'sendFile', 'sendVoiceFile', 'deliver'])
+const GOVERNED_HUB_METHODS = new Set(['sendText', 'sendSegments', 'sendParts', 'sendImage', 'sendFile', 'sendVoiceFile', 'deliver'])
 
 /**
  * 允许声明「回合内提示」的模块（宿主侧白名单，模块自己声明不到）。
@@ -432,7 +558,7 @@ const TURN_NOTICE_MODULES = new Set(['imagegen'])
  * 说明：每个分支的 ask 只取发送目标与文本，**身份一律由宿主绑定的 id 决定**，
  * 模块即使在自己参数里塞 moduleId / sourceModule 也覆盖不了（防止冒充别的模块）。
  */
-function governScopedCall(core, id, name, args, log) {
+function governScopedCall(core, id, name, args, log, compat = null) {
   const [chatId, a, b, c] = args
   // 回合内提示的声明：模块只能在 opts 里写 `turnNotice: true`（第 6 个参数对 sendText、第 4 个对
   // sendSegments、第 5 个对 sendImage……统一从「最后一个对象参数」里取）。是否真的放行由
@@ -449,10 +575,17 @@ function governScopedCall(core, id, name, args, log) {
       }, log)
     case 'sendSegments':
       // sendSegments(chatId, segments, note, opts)
+      compat?.requireQqSend?.(chatId)
       return governedSend(core, id, { chatId, text: '', turnNotice: turnNotice(optsOf(3)) }, (extra) => {
         const last = args[3]
         const opts = last && typeof last === 'object' ? { ...last, ...extra } : extra
         return core.hub.sendSegments(chatId, a, b, opts)
+      }, log)
+    case 'sendParts':
+      // sendParts(chatId, parts, opts)
+      return governedSend(core, id, { chatId, text: '' }, (extra) => {
+        const opts = b && typeof b === 'object' ? { ...b, ...extra } : extra
+        return core.hub.sendParts(chatId, a, opts)
       }, log)
     case 'sendImage':
       // sendImage(chatId, src, replyId, userId, opts)
@@ -482,50 +615,120 @@ function governScopedCall(core, id, name, args, log) {
  * 给单个模块的 core：hub 下发「白名单副本」，原始委派入口不下发、也不可经原型链摸回（三审 #177）。
  * - scopedHub：平面对象，只转发 hub 的函数/取值器（跳过原始 runSubagentTurn / subagentFor），
  *   再补一个固定模块 id 的 runSubagentTurn；原型就是 Object.prototype，没有可逃逸的入口。
- * - 6 个发送函数额外过一层出站治理（moduleId 由宿主绑定，模块伪造不了；未注入服务时完全惰性）。
+ * - 发送函数额外过一层出站治理（moduleId 由宿主绑定，模块伪造不了；未注入服务时完全惰性）。
  * - scopedCore：Proxy 转发 core 的其余属性（bridge / modules 后挂的也可见），
  *   但 getPrototypeOf 掐成 null —— Object.getPrototypeOf(api.core).hub 也绕不回去。
  */
-export function scopeCoreForModule(core, id, setCoreConfig, compat = null) {
-  if (!core || !core.hub || typeof core.hub.subagentFor !== 'function') {
-    return setCoreConfig ? { ...core, setConfig: setCoreConfig } : core || {}
-  }
+export function scopeCoreForModule(core, id, compat = null) {
+  if (!core) return {}
+  if (!compat && (!core.hub || typeof core.hub.subagentFor !== 'function')) return core
   const obLog = outboundLogOf(core)
-  const scopedHub = {}
-  for (const name of Object.getOwnPropertyNames(core.hub)) {
-    if (name === 'runSubagentTurn' || name === 'subagentFor') continue
-    const d = Object.getOwnPropertyDescriptor(core.hub, name)
-    if (!d) continue
-    if (typeof d.get === 'function') {
-      Object.defineProperty(scopedHub, name, { enumerable: true, configurable: true, get: () => core.hub[name] })
-    } else if (typeof d.value === 'function') {
-      const fn = d.value
-      // 发送类入口走治理：拦下返回 null，放行才真的调 hub（旧真值语义不变）
-      if (GOVERNED_HUB_METHODS.has(name)) {
-        Object.defineProperty(scopedHub, name, {
-          enumerable: true, configurable: true,
-          value: (...args) => governScopedCall(core, id, name, args, obLog),
-        })
+  let scopedHub = core.hub
+  if (core.hub && typeof core.hub === 'object') {
+    const hasSubagent = typeof core.hub.subagentFor === 'function'
+    scopedHub = {}
+    for (const name of Object.getOwnPropertyNames(core.hub)) {
+      if ((name === 'pushProactiveToSession' || name === 'runTurnInChat') && id !== 'purpose') continue
+      if ((name === 'canSendToSharedPlatform' || name === 'sendToSharedPlatform') && id !== 'chat-tools') continue
+      if (name === 'recoverSharedFromCheckpoint' || name === 'preflightSharedRecovery') continue
+      if (hasSubagent && (name === 'runSubagentTurn' || name === 'subagentFor')) continue
+      if (name === 'setLegacyQqTransport' || name === 'setDefaultQqTransportPaused' || name === 'isDefaultQqTransportIdle') continue
+      const d = Object.getOwnPropertyDescriptor(core.hub, name)
+      if (!d) continue
+      if (typeof d.get === 'function') {
+        Object.defineProperty(scopedHub, name, { enumerable: true, configurable: true, get: () => core.hub[name] })
+      } else if (typeof d.value === 'function') {
+        const fn = d.value
+        // 发送类入口走治理：拦下返回 null，放行才真的调 hub（旧真值语义不变）
+        if (GOVERNED_HUB_METHODS.has(name)) {
+          Object.defineProperty(scopedHub, name, {
+            enumerable: true, configurable: true,
+            value: (...args) => governScopedCall(core, id, name, args, obLog, compat),
+          })
+        } else {
+          Object.defineProperty(scopedHub, name, { enumerable: true, configurable: true, value: (...args) => fn.apply(core.hub, args) })
+        }
       } else {
-        Object.defineProperty(scopedHub, name, { enumerable: true, configurable: true, value: (...args) => fn.apply(core.hub, args) })
+        Object.defineProperty(scopedHub, name, { enumerable: true, configurable: true, get: () => core.hub[name], set: (v) => { core.hub[name] = v } })
       }
-    } else {
-      Object.defineProperty(scopedHub, name, { enumerable: true, configurable: true, get: () => core.hub[name], set: (v) => { core.hub[name] = v } })
+    }
+    if (hasSubagent) {
+      Object.defineProperty(scopedHub, 'runSubagentTurn', {
+        enumerable: true, configurable: true,
+        value: (name, title, prompt, opts = {}) => core.hub.subagentFor(id)(name, title, prompt, opts),
+      })
     }
   }
-  Object.defineProperty(scopedHub, 'runSubagentTurn', {
-    enumerable: true, configurable: true,
-    value: (name, title, prompt, opts = {}) => core.hub.subagentFor(id)(name, title, prompt, opts),
-  })
+  const scopedOnebot = compat?.qqState
+    ? new Proxy({}, {
+      get(_target, key) {
+        if (key === 'state') return compat.qqState()
+        if (key === 'call') return (action, params, opts) => {
+          compat.assertDefaultQqAvailable?.()
+          compat.requireQqNative('api.core.onebot.call')
+          return compat.callQq(action, params, opts)
+        }
+        const value = core.onebot?.[key]
+        if (typeof value === 'function') {
+          return (...args) => {
+            compat.assertDefaultQqAvailable?.()
+            compat.requireQqNative(`api.core.onebot.${String(key)}`)
+            const current = core.onebot
+            const method = current?.[key]
+            if (typeof method !== 'function') throw new Error('默认 QQ 当前由多平台网关托管，旧版直连接口不可用')
+            return method.apply(current, args)
+          }
+        }
+        return value
+      },
+    })
+    : null
+  const scopedSnowluma = compat?.requireQqNative
+    ? new Proxy(core.snowluma || {}, {
+      get(t, key, r) {
+        const v = Reflect.get(t, key, r)
+        if (typeof v === 'function') {
+          return (...args) => {
+            compat.requireQqNative(`api.core.snowluma.${String(key)}`)
+            return v.apply(t, args)
+          }
+        }
+        if (typeof key === 'string' && v === undefined) {
+          return (..._args) => {
+            compat.requireQqNative(`api.core.snowluma.${key}`)
+            return undefined
+          }
+        }
+        compat.requireQqNative(`api.core.snowluma.${String(key)}`)
+        return v
+      },
+    })
+    : null
   return new Proxy(core, {
     get(target, key, recv) {
       if (key === 'hub') return scopedHub
-      if (key === 'setConfig' && setCoreConfig) return setCoreConfig
+      if (key === 'onebot' && scopedOnebot) return scopedOnebot
+      if (key === 'snowluma' && scopedSnowluma) return scopedSnowluma
+      if (key === 'setConfig' && compat?.setCoreConfig) return compat.setCoreConfig
       if (key === 'personaMemoryBridge') return id === PERSONA_MEMORY_MODULE ? compat?.personaMemoryBridge : undefined
       // 出站治理服务不下发给模块：模块能拿到原始 svc 就能自己填 moduleId 冒充别人，
       // 也会绕过 api.proactive 的身份绑定。模块只能走 api.proactive（见 makeApi）。
       if (key === 'outbound') return undefined
       return Reflect.get(target, key, recv)
+    },
+    getOwnPropertyDescriptor(target, key) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(target, key)
+      if (descriptor?.configurable) {
+        const safe = key === 'hub' ? scopedHub
+          : key === 'onebot' ? scopedOnebot
+            : key === 'snowluma' ? scopedSnowluma
+              : key === 'setConfig' ? compat?.setCoreConfig
+                : undefined
+        if (safe !== undefined || key === 'outbound') {
+          return { configurable: true, enumerable: descriptor.enumerable, writable: false, value: safe }
+        }
+      }
+      return descriptor
     },
     getPrototypeOf() { return null }, // 摸原型拿回原始 hub 的路也堵死（三审 #177）
   })
@@ -534,7 +737,12 @@ export function scopeCoreForModule(core, id, setCoreConfig, compat = null) {
 export function createModules({ ctx, core, getConfig, setConfig, logger, version, builtins, personaMemoryRuntime }) {
   const log = logger.child('modules')
   const builtinDefs = new Map(builtins.map((d) => [d.id, d]))
+  const registerSecrets = (def) => {
+    for (const f of def?.settings || []) if (f && f.type === 'password' && f.key) registerSecretField(['ext', def.id, f.key])
+  }
+  for (const d of builtins) registerSecrets(d)
   const live = new Map() // id → 运行中的模块（见 start）
+  const everStarted = new Set() // 曾成功启动过：重启时补一条“已恢复”，首次启动不刷屏
   const errors = new Map() // id → { message, at }  启动失败 / 加载失败
   const routes = new Map() // 完整路径 → { id, handler }
   const listeners = new Map() // 事件名 → [{ id, fn }]
@@ -546,12 +754,271 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   let navigationRevisionCounter = 0
   const bumpNavigation = () => { navigationRevisionCounter++ }
   let userSeen = new Map() // id → { dir, file, stamp }
+  const userMeta = new Map() // id → { name, description, version, platforms }
+  const skipped = new Map() // id → 跳过原因（例如 '未启用对应平台'）
   let watching = null
+  let wiredGateway = null
+  let offGatewayState = null
   let disposed = false
 
   const modCfg = (id) => getConfig().modules?.[id] || {}
   const isEnabled = (id) => modCfg(id).enabled !== false
   const isUserOn = () => !getConfig().safeMode
+  const platformOf = (chatId) => {
+    if (!chatId) return ''
+    const raw = String(chatId)
+    const norm = normalizeChatId(raw) || raw
+    const p = parseChatId(norm)?.platform
+    if (p) return p
+    const st = core.gateway?.instances?.()?.find?.((s) => s?.instance === raw)
+    return st?.platform || ''
+  }
+  const activePlatforms = () => {
+    const cfg = getConfig()
+    const set = new Set()
+    const plats = cfg?.platforms
+    const hasPlatMap = Boolean(plats && typeof plats === 'object')
+    if (hasPlatMap) {
+      for (const [k, v] of Object.entries(plats)) {
+        if (!v || v.enabled === false) continue
+        const p = String(v.platform || k.split(':')[0].split('#')[0] || '').trim()
+        if (p) set.add(p)
+      }
+    }
+    const insts = core.gateway?.instances?.()
+    if (Array.isArray(insts)) {
+      for (const st of insts) {
+        if (!st?.enabled || !st.platform) continue
+        if (hasPlatMap && st.instance in plats && plats[st.instance]?.enabled === false) continue
+        set.add(String(st.platform))
+      }
+    }
+    // 回滚到旧版直连后 platforms.qq 可能保持 enabled=false，
+    // 但默认 QQ 实际仍由 legacy onebot 持有；模块仍应视为 QQ 已启用。
+    if (core.legacyQqEnabled === true) set.add('qq')
+    // 仅核心单测（既没配 platforms 也没注入网关）沿用 QQ 默认
+    if (!hasPlatMap && !core.gateway) set.add('qq')
+    return set
+  }
+  const qqEnabled = () => activePlatforms().has('qq')
+  const allowsQq = (rec) => Boolean(rec?.platforms?.includes('qq'))
+  const platformAllowed = (plats, active = activePlatforms()) => plats.includes('*') || plats.some((p) => active.has(p))
+  const recMatchesPlatform = (rec, platform) => !rec ? false : (!platform || rec.platforms.includes('*') || rec.platforms.includes(platform))
+  const getQqState = () => {
+    if (!qqEnabled()) return 'stopped'
+    const insts = core.gateway?.instances?.()
+    if (Array.isArray(insts)) {
+      const target = insts.find((st) => st?.platform === 'qq' && st.enabled && st.caps !== null)
+      if (target) return target.state || 'stopped'
+    }
+    return core.onebot?.state || 'stopped'
+  }
+  const capsFor = (chatId) => {
+    if (!chatId) return null
+    const raw = String(chatId)
+    const norm = normalizeChatId(raw) || raw
+    const gw = core.gateway
+    if (gw && typeof gw.caps === 'function') {
+      const c = gw.caps(norm)
+      if (c) return c
+    }
+    const addr = parseChatId(norm)
+    if (addr?.platform === 'qq' && qqEnabled() && core.onebot && (!gw || core.onebot.state === 'connected')) {
+      return { ...QQ_FALLBACK_CAPS }
+    }
+    return null
+  }
+  const deriveQqFallbackFeatures = (chatIdOrInstance = 'qq') => {
+    const instance = parseChatId(chatIdOrInstance)?.instance || String(chatIdOrInstance || 'qq')
+    const userCaps = getConfig()?.platforms?.[instance]?.caps
+    const merged = mergeCapsWithFeatures({ ...QQ_FALLBACK_CAPS }, userCaps, instance, log)
+    return { ...emptyFeatures(), ...(merged.features || {}) }
+  }
+  const resolveChatTarget = (chatId, modPlatforms = null) => {
+    const raw = chatId !== undefined && chatId !== null ? String(chatId).trim() : ''
+    if (raw) return normalizeChatId(raw) || raw
+    const activePlat = platformContext.getStore() || ''
+    const insts = core.gateway?.instances?.() || []
+    if (activePlat) {
+      const inst = insts.find((st) => st?.platform === activePlat && st.enabled && st.state === 'connected')
+        || insts.find((st) => st?.platform === activePlat && st.enabled)
+      if (inst?.instance) return inst.instance
+      if (activePlat === 'qq' && qqEnabled()) return 'qq:private:0'
+    }
+    if (Array.isArray(modPlatforms) && modPlatforms.length === 1 && modPlatforms[0] !== '*') {
+      const targetPlat = modPlatforms[0]
+      const inst = insts.find((st) => st?.platform === targetPlat && st.enabled && st.state === 'connected')
+        || insts.find((st) => st?.platform === targetPlat && st.enabled)
+      if (inst?.instance) return inst.instance
+      if (targetPlat === 'qq' && qqEnabled()) return 'qq:private:0'
+    }
+    const enabled = insts.filter((st) => st?.enabled)
+    if (enabled.length === 1) return enabled[0].instance
+    if (!insts.length && qqEnabled() && core.onebot?.state === 'connected') return 'qq:private:0'
+    return ''
+  }
+  const featuresFor = (chatId) => {
+    const norm = resolveChatTarget(chatId)
+    if (!norm) return emptyFeatures()
+    const gw = core.gateway
+    const addr = parseChatId(norm)
+    if (gw && typeof gw.features === 'function') {
+      const hasGwCaps = typeof gw.caps === 'function' ? gw.caps(norm) !== null : true
+      if (hasGwCaps) return { ...emptyFeatures(), ...(gw.features(norm) || {}) }
+      if (addr?.platform === 'qq' && qqEnabled() && core.onebot?.state === 'connected') {
+        return deriveQqFallbackFeatures(norm)
+      }
+      return { ...emptyFeatures(), ...(gw.features(norm) || {}) }
+    }
+    if (addr?.platform === 'qq' && qqEnabled() && core.onebot?.state === 'connected') {
+      return deriveQqFallbackFeatures(norm)
+    }
+    return emptyFeatures()
+  }
+  const featureUnavailableReason = (feature, norm) => {
+    if (!ALL_FEATURE_SET.has(feature)) return { instance: '', reason: 'unsupported' }
+    const addr = norm ? parseChatId(norm) : null
+    const cfg = getConfig()
+    const platsCfg = cfg?.platforms && typeof cfg.platforms === 'object' ? cfg.platforms : null
+    const instance = addr?.instance || (platsCfg && norm in platsCfg ? norm : '') || addr?.platform || ''
+    const gw = core.gateway
+    const instList = gw && typeof gw.instances === 'function' ? gw.instances() : null
+    const st = Array.isArray(instList) ? instList.find((x) => x.instance === instance) : null
+    const legacyOnline = addr?.platform === 'qq' && qqEnabled() && core.onebot?.state === 'connected' && (!st || !st.caps)
+    const connected = Boolean((st && st.state === 'connected' && st.caps !== null) || (!gw && legacyOnline) || legacyOnline)
+    if (!connected) return { instance, reason: 'offline' }
+    const userCaps = instance && platsCfg?.[instance]?.caps && typeof platsCfg[instance].caps === 'object'
+      ? platsCfg[instance].caps
+      : null
+    if (userCaps) {
+      if (userCaps.features?.[feature] === false) return { instance, reason: 'disabled-by-config' }
+      const l1Key = L1_KEY_FOR_FEATURE[feature]
+      if (l1Key && userCaps[l1Key] === false) return { instance, reason: 'disabled-by-config' }
+    }
+    return { instance, reason: 'unsupported' }
+  }
+  const requireFeature = (feature, chatId) => {
+    const norm = resolveChatTarget(chatId)
+    const feats = featuresFor(norm)
+    if (Boolean(feats[feature])) return true
+    const { instance, reason } = featureUnavailableReason(feature, norm)
+    throw new FeatureUnavailableError({ feature, chatId: norm || String(chatId || ''), instance, reason })
+  }
+  const requireQqCompatFor = (rec, id, label, chatId) => {
+    if (!qqEnabled()) throw new Error(`QQ 平台未启用，${label} 不可用`)
+    if (!allowsQq(rec)) throw new Error(`模块「${id}」未在 platforms 中声明 'qq'，不能使用 ${label}`)
+    if (chatId !== undefined) {
+      const p = platformOf(chatId)
+      if (p !== 'qq') throw new Error(`非 QQ 会话「${chatId}」不支持 ${label}，请改用 api.sendParts`)
+    }
+  }
+  const assertDefaultQqAvailable = () => {
+    if (core.defaultQqTransportPaused) {
+      throw Object.assign(new Error('默认 QQ 正在切换连接托管，暂时不可用'), { status: 503, code: 'qq-ownership-paused' })
+    }
+  }
+  const nativeCall = (rec, id, platform, action, params, opts) => {
+    const p = String(platform || '').trim()
+    if (!p) throw new Error('api.native 需要指定 platform')
+    if (!rec?.platforms?.includes(p)) {
+      throw new Error(`模块「${id}」没有在 platforms 里声明「${p}」，不能调 api.native('${p}', ...)`)
+    }
+    const plats = getConfig()?.platforms
+    const hasPlatMap = Boolean(plats && typeof plats === 'object')
+    const gw = core.gateway
+    if (gw && typeof gw.instances === 'function') {
+      const matches = gw.instances().filter((st) => st?.platform === p && st.enabled && !(hasPlatMap && st.instance in plats && plats[st.instance]?.enabled === false))
+      if (!matches.length) throw new Error(`平台「${p}」未启用`)
+      const target = matches.find((st) => st.caps !== null) || matches[0]
+      if (p === 'qq' && target.instance === 'qq') assertDefaultQqAvailable()
+      if (target.caps !== null) return gw.native(target.instance, action, params, opts)
+      // G3 共存回退：宿主直接连着 core.onebot，而 gw 尚未同步启动 qq adapter
+      if (p === 'qq' && core.onebot?.call && qqEnabled()) {
+        assertDefaultQqAvailable()
+        return core.onebot.call(action, params, opts)
+      }
+      throw new Error(`平台「${p}」尚未就绪，native 不可用`)
+    }
+    if (p === 'qq' && core.onebot?.call) {
+      assertDefaultQqAvailable()
+      if (!qqEnabled()) throw new Error('平台「qq」未启用')
+      return core.onebot.call(action, params, opts)
+    }
+    throw new Error(`平台「${p}」未启用或网关未就绪`)
+  }
+  const wireGateway = () => {
+    const gw = core.gateway
+    if (!gw || gw === wiredGateway) return
+    try { offGatewayState?.() } catch {}
+    offGatewayState = typeof gw.onState === 'function'
+      ? gw.onState((status) => {
+        emit('platform/state', status)
+        if (!core.onebot && status?.platform === 'qq' && status?.state) emit('onebot/state', status.state)
+      })
+      : null
+    wiredGateway = gw
+  }
+  const enrichMsg = (rawMsg) => {
+    if (!rawMsg || typeof rawMsg !== 'object') return rawMsg
+    const gwMeta = rawMsg.raw?.__gateway
+    const chatId = rawMsg.chatId ? String(rawMsg.chatId) : ''
+    const norm = chatId ? (normalizeChatId(chatId) || chatId) : ''
+    const addr = norm ? parseChatId(norm) : null
+    const platform = String(rawMsg.platform || gwMeta?.platform || addr?.platform || 'qq')
+    const instance = String(rawMsg.instance || gwMeta?.instance || addr?.instance || platform)
+    const person = rawMsg.person !== undefined ? rawMsg.person : (gwMeta?.person ?? null)
+    let parts = Array.isArray(rawMsg.parts) ? rawMsg.parts : (Array.isArray(gwMeta?.parts) ? gwMeta.parts : null)
+    if (!parts) {
+      if (Array.isArray(rawMsg.raw?.message)) {
+        try {
+          parts = typeof core.gateway?.toParts === 'function'
+            ? core.gateway.toParts(norm || chatId, rawMsg.raw.message)
+            : segmentsToPartsFallback(rawMsg.raw.message)
+        } catch {
+          parts = segmentsToPartsFallback(rawMsg.raw.message)
+        }
+      } else {
+        parts = []
+        if (rawMsg.text) parts.push({ type: 'text', text: String(rawMsg.text) })
+        for (const u of rawMsg.images || []) parts.push({ type: 'image', ...(typeof u === 'string' && /^https?:\/\//i.test(u) ? { url: u } : { file: String(u || '') }) })
+        for (const u of rawMsg.records || []) parts.push({ type: 'voice', ...(typeof u === 'string' && /^https?:\/\//i.test(u) ? { url: u } : { file: String(u || '') }) })
+      }
+    }
+    return { ...rawMsg, platform, instance, parts, person }
+  }
+  const eventPlatform = (event, args) => {
+    if (event === 'onebot' || event === 'onebot/state') return 'qq'
+    if (event === 'platform/state') return args[0]?.platform || ''
+    if (event === 'activity' || event === 'chat/log') {
+      const first = args[0]
+      const cid = typeof first === 'string' ? first : (first?.chatId || '')
+      return first?.platform || (cid ? platformOf(cid) : '')
+    }
+    if (event === 'message') {
+      const m = args[0]
+      return m?.platform || m?.raw?.__gateway?.platform || (m?.chatId ? platformOf(m.chatId) : '')
+    }
+    if (event === 'poke') {
+      const ev = args[0]
+      return ev?.platform || (ev?.chatId ? platformOf(ev.chatId) : 'qq')
+    }
+    if (event === 'reply' || event === 'reply/items' || event === 'send') {
+      return args[0]?.platform || (args[0]?.chatId ? platformOf(args[0].chatId) : '')
+    }
+    if (event === 'group/decide') {
+      const m = args[0]?.msg
+      return m?.platform || m?.raw?.__gateway?.platform || (m?.chatId ? platformOf(m.chatId) : '')
+    }
+    if (event === 'prompt') {
+      const c = args[0]?.chat
+      return c?.platform || (c?.chatId ? platformOf(c.chatId) : '')
+    }
+    if (event === 'model') {
+      const c = args[0]
+      return c?.platform || (c?.chatId ? platformOf(c.chatId) : '')
+    }
+    return ''
+  }
   // 接口挂在哪：内置模块（以及从内置搬到社区库的那几个）沿用原来的根路径，别的模块挂在自己的 /ext/<id>/ 下。
   // 面板里的 call('/x') 要用同一份判断决定基址（见 status().routesAtRoot），两边不能各算各的。
   const routesAtRoot = (id) => builtinDefs.has(id) || STABLE_ROUTES.has(id)
@@ -560,6 +1027,20 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   function makeApi(id, source, rec) {
     const mlog = logger.child(id)
     const active = () => !disposed && !rec.stopped && live.get(id) === rec
+    const readOwnerRoute = ({ purpose = 'proactive' } = {}) => {
+      if (typeof core.resolveOwnerRoute === 'function') {
+        const route = core.resolveOwnerRoute({ purpose })
+        return {
+          chatId: route && !route.blocked ? String(route.chatId || '') : '',
+          blocked: Boolean(route?.blocked),
+          reason: String(route?.reason || (route?.blocked ? 'blocked' : 'no-route')),
+          target: route?.target ?? null,
+          fallbackUsed: Boolean(route?.fallbackUsed),
+        }
+      }
+      const chatId = typeof core.routeOwner === 'function' ? String(core.routeOwner() || '') : ''
+      return { chatId, blocked: false, reason: chatId ? 'legacy' : 'no-route', target: null, fallbackUsed: false }
+    }
     const writable = (label, fn, allowed = active) => (...args) => {
       if (!allowed()) {
         const error = new Error(`模块「${id}」已停止，不能调用 ${label}`)
@@ -602,10 +1083,16 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     const personaMemoryBridge = id === PERSONA_MEMORY_MODULE && bridgeActive()
       ? personaMemoryRuntime?.forModule(bridgeActive, track)
       : undefined
-    const scopedCore = scopeCoreForModule(core, id, setCoreConfig, {
+    const scopedCore = scopeCoreForModule(core, id, {
+      setCoreConfig,
       get personaMemoryBridge() {
         return bridgeActive() ? personaMemoryBridge : undefined
       },
+      qqState: () => core.defaultQqTransportPaused ? 'stopped' : getQqState(),
+      assertDefaultQqAvailable,
+      requireQqNative: (label) => requireQqCompatFor(rec, id, label),
+      requireQqSend: (chatId) => requireQqCompatFor(rec, id, 'api.core.hub.sendSegments', chatId),
+      callQq: (action, params, opts) => nativeCall(rec, id, 'qq', action, params, opts),
     })
     // 出站治理的日志口（模块快捷发送层的判定/结算都往这里记；未注入服务时不会用到）
     const obLog = outboundLogOf(core)
@@ -637,11 +1124,34 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       // ---- 往插件里加东西 ----
       tool: (builder) => { rec.tools.push(builder); return () => remove(rec.tools, builder) },
       defineTool,
-      context: (fn) => { rec.contexts.push(fn); return () => remove(rec.contexts, fn) },
-      rule: (fn) => { rec.rules.push(fn); return () => remove(rec.rules, fn) },
+      context: (fnOrSpec) => {
+        const entry = typeof fnOrSpec === 'function'
+          ? { fn: fnOrSpec, platforms: fnOrSpec.platforms, features: fnOrSpec.features }
+          : (fnOrSpec && typeof (fnOrSpec.fn || fnOrSpec.render) === 'function')
+            ? { fn: fnOrSpec.fn || fnOrSpec.render, platforms: fnOrSpec.platforms, features: fnOrSpec.features }
+            : null
+        if (!entry) throw new Error('context 需要函数或带 fn/render 的描述对象')
+        rec.contexts.push(entry)
+        return () => remove(rec.contexts, entry)
+      },
+      rule: (fnOrSpec) => {
+        const entry = typeof fnOrSpec === 'object' && fnOrSpec !== null && !Array.isArray(fnOrSpec)
+          ? {
+            fn: fnOrSpec.fn ?? fnOrSpec.rule ?? '',
+            platforms: fnOrSpec.platforms,
+            features: fnOrSpec.features,
+          }
+          : { fn: fnOrSpec }
+        rec.rules.push(entry)
+        return () => remove(rec.rules, entry)
+      },
       command: (c) => {
         if (!c || !c.name || typeof c.run !== 'function') throw new Error('command 要有 name 和 run')
-        const item = { ...c, module: id }
+        const item = {
+          ...c,
+          run: (arg, msg, ...rest) => runWithPlatform(msg?.platform || platformOf(msg?.chatId), () => c.run(arg, msg, ...rest)),
+          module: id,
+        }
         rec.commands.push(item)
         return () => remove(rec.commands, item)
       },
@@ -693,18 +1203,75 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       sendText: writable('sendText', (chatId, text, opts) => governedSend(core, id, { chatId: String(chatId), text: String(text ?? '') }, (extra) => core.hub.sendText(String(chatId), String(text ?? ''), undefined, undefined, undefined, logAsModuleSpeech(extra, opts, id)), obLog)),
       // 回某一条消息：群里以「引用回复」发出，私聊直接发
       reply: writable('reply', (msg, text) => core.hub.sendText(String(msg.chatId), String(text ?? ''), msg.kind === 'group' ? msg.messageId : undefined)),
-      isOwner: (userId) => String(userId) === String(getConfig().ownerQQ),
+      isOwner: (userId, platform) => {
+        const id = core.identity
+        if (platform !== undefined) return checkOwnerIdentity(id, userId, platform)
+        if (userId && typeof userId === 'object') return checkOwnerIdentity(id, userId)
+        const activePlat = platformContext.getStore() || ''
+        if (activePlat) {
+          const s = String(userId ?? '').trim()
+          if (!s) return false
+          if (checkOwnerIdentity(id, s, activePlat)) return true
+          if (/^p-/.test(s) && id?.lookup?.(activePlat, s) == null && id?.isValid?.(s)) return Boolean(id.isOwner?.(s))
+          return false
+        }
+        return checkOwnerIdentity(id, userId)
+      },
       sendImage: writable('sendImage', (chatId, src) => governedSend(core, id, { chatId: String(chatId) }, (extra) => core.hub.sendImage(String(chatId), src, undefined, undefined, extra), obLog)),
-      // sendSegments(chatId, segs, note, opts)：opts 同上，供带 @ / 引用 / 图片段的发送声明留痕。
-      sendSegments: writable('sendSegments', (chatId, segs, note, opts) => governedSend(core, id, { chatId: String(chatId) }, (extra) => core.hub.sendSegments(String(chatId), segs, note || `[${id}]`, logAsModuleSpeech(extra, opts, id)), obLog)),
+      sendParts: writable('sendParts', (chatId, parts, opts = {}) => {
+        const cid = String(chatId || '')
+        const norm = normalizeChatId(cid) || cid
+        const arr = Array.isArray(parts) ? parts : []
+        const allText = arr.length > 0 && arr.every((p) => p && (p.type === 'text' || p.type === 'mention' || p.type === 'face'))
+        const textPreview = arr.filter((p) => p?.type === 'text').map((p) => p.text || '').join('')
+        const reviewable = allText && textPreview && !opts?.replyTo && !opts?.replyId && !opts?.inResponseTo && !opts?.force && !opts?.throwOnError
+        return governedSend(core, id, { chatId: norm, ...(reviewable ? { text: textPreview } : {}) }, (extra) => {
+          if (typeof core.hub?.sendParts === 'function') {
+            return core.hub.sendParts(norm, arr, { note: `[${id}]`, ...opts, ...extra })
+          }
+          if (platformOf(norm) === 'qq' && typeof core.hub?.sendSegments === 'function') {
+            return core.hub.sendSegments(norm, partsToSegmentsFallback(arr), opts?.note || `[${id}]`, { ...opts, ...extra })
+          }
+          throw new Error('中枢不支持 sendParts（未注入 hub.sendParts 或非默认平台缺少网关）')
+        }, obLog)
+      }),
+      sendSegments: writable('sendSegments', (chatId, segs, note, opts) => {
+        requireQqCompatFor(rec, id, 'api.sendSegments', chatId)
+        return governedSend(core, id, { chatId: String(chatId) }, (extra) => {
+          if (typeof core.hub?.sendParts === 'function') {
+            const norm = normalizeChatId(String(chatId)) || String(chatId)
+            let parts
+            try {
+              parts = typeof core.gateway?.toParts === 'function' ? core.gateway.toParts(norm, segs) : segmentsToPartsFallback(segs)
+            } catch (err) {
+              if (!/没有实现 toParts/.test(err?.message || '')) throw err
+              parts = segmentsToPartsFallback(segs)
+            }
+            return core.hub.sendParts(norm, parts, { note: note || `[${id}]`, ...logAsModuleSpeech(extra, opts, id) })
+          }
+          return core.hub.sendSegments(String(chatId), segs, note || `[${id}]`, logAsModuleSpeech(extra, opts, id))
+        }, obLog)
+      }),
       // 发任意文件（文档 / 压缩包 / 音频 / 视频……）：本机绝对路径，或网关能取到的网址 / base64://
       sendFile: writable('sendFile', (chatId, file, name) => governedSend(core, id, { chatId: String(chatId) }, () => core.hub.sendFile(String(chatId), file, name), obLog)),
       // 把一个音频文件当语音条发出去（不走念文字）
       sendVoiceFile: writable('sendVoiceFile', (chatId, file, note) => governedSend(core, id, { chatId: String(chatId) }, () => core.hub.sendVoiceFile(String(chatId), file, note || `[${id}] 语音`), obLog)),
+      platformOf: (chatId) => platformOf(chatId),
+      caps: (chatId) => capsFor(chatId),
+      features: (chatId) => featuresFor(resolveChatTarget(chatId, rec.platforms)),
+      can: (feature, chatId) => Boolean(featuresFor(resolveChatTarget(chatId, rec.platforms))[feature]),
+      require: (feature, chatId) => requireFeature(feature, resolveChatTarget(chatId, rec.platforms)),
+      ownerRoute: (opts) => readOwnerRoute(opts),
+      ownerChat: () => readOwnerRoute({ purpose: 'proactive' }).chatId,
+      native: writable('native', (platform, action, params, opts) => nativeCall(rec, id, platform, action, params, opts)),
       // module: id —— 这次模型调用的用量记到哪个模块名下（面板「概览」的 token 明细）
       ask: writable('ask', (opts) => core.ask(typeof opts === 'string' ? { text: opts, module: id } : { ...opts, module: id })),
       think: writable('think', (prompt, opts = {}) => core.hub.runSystemTurn(`ext-${id}`, opts.title || def.name || id, String(prompt), opts)),
-      onebot: writable('onebot', (action, params, opts) => core.onebot.call(action, params, opts)),
+      onebot: writable('onebot', (action, params, opts) => {
+        assertDefaultQqAvailable()
+        requireQqCompatFor(rec, id, 'api.onebot')
+        return nativeCall(rec, id, 'qq', action, params, opts)
+      }),
       // 出站治理面（主动发言策略，见 docs/OUTBOUND-POLICY-DESIGN.md）。
       // 宿主注入 core.outbound 才有；旧环境/纯测试下 available=false，模块据此降级，
       // 绝不因此抛错。moduleId 由宿主闭包绑定，模块无法伪造他人身份。
@@ -715,7 +1282,26 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
         submit: writable('proactive.submit', (input = {}) => {
           const svc = core.outbound
           if (!svc || typeof svc.submit !== 'function') return { deliveryId: null, state: 'unsupported' }
-          return svc.submit({ ...(input || {}), moduleId: id })
+          const payload = { ...(input || {}), moduleId: id }
+          // proactive.submit 契约仅覆盖 broker 档；pass / gate 档不触发主账号解析，直接交由 outbound.submit 返回 unsupported
+          const tier = typeof svc.status === 'function' ? svc.status()?.tier : null
+          if (tier && tier !== 'broker') return svc.submit(payload)
+          if (!String(payload.to || '').trim()) {
+            if (typeof core.resolveOwnerRoute === 'function') {
+              const route = core.resolveOwnerRoute({ purpose: 'proactive' })
+              if (!route || route.blocked || !route.chatId) {
+                return { deliveryId: null, state: 'dropped', reason: route?.reason || 'no-route' }
+              }
+              payload.to = route.chatId
+            } else if (typeof core.routeOwner === 'function') {
+              const cid = String(core.routeOwner() || '').trim()
+              if (!cid) return { deliveryId: null, state: 'dropped', reason: 'no-route' }
+              payload.to = cid
+            } else {
+              return { deliveryId: null, state: 'dropped', reason: 'no-route' }
+            }
+          }
+          return svc.submit(payload)
         }),
         statusOf: writable('proactive.statusOf', (deliveryId) => {
           const svc = core.outbound
@@ -758,9 +1344,9 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   async function start(def, source, extra = {}) {
     if (disposed) return null
     const id = def.id
-    const rec = { id, def, source, exports: null, offs: [], tools: [], contexts: [], rules: [], commands: [], dshTools: [], errors: [], startedAt: Date.now(), ...extra }
+    const rec = { id, def, source, platforms: modulePlatforms(def), exports: null, offs: [], tools: [], contexts: [], rules: [], commands: [], dshTools: [], errors: [], startedAt: Date.now(), ...extra }
     // 设置里的密码字段不回传给面板
-    for (const f of def.settings || []) if (f && f.type === 'password' && f.key) registerSecretField(['ext', id, f.key])
+    registerSecrets(def)
     // 设置的默认值补进配置（面板表单直接有值可改；已经填过的不动）
     if (def.defaults && typeof def.defaults === 'object') {
       const cur = getConfig().ext?.[id] || {}
@@ -769,6 +1355,7 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     }
     live.set(id, rec)
     errors.delete(id)
+    skipped.delete(id)
     generation++ // 新实例：会话里的工具要在下一轮重挂（issue #73）
     try {
       const api = makeApi(id, source, rec)
@@ -778,6 +1365,7 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
         cleanup(() => exports?.dispose?.())
         return null
       }
+      registerToolAliases(rec)
       rec.exports = exports
       log.info(`模块「${def.name || id}」${source !== 'user' ? '' : existsSync(join(rec.dir, '.aurabot-source.json')) ? '（模块市场）' : '（自己写的）'}已启动`)
       bumpNavigation() // 新实例进了注册表：导航摘要可能变（新增/替换）
@@ -796,8 +1384,11 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   function startSync(def) {
     if (disposed) return
     const id = def.id
-    const rec = { id, def, source: 'builtin', exports: null, offs: [], tools: [], contexts: [], rules: [], commands: [], dshTools: [], errors: [], startedAt: Date.now() }
+    const rec = { id, def, source: 'builtin', platforms: modulePlatforms(def), exports: null, offs: [], tools: [], contexts: [], rules: [], commands: [], dshTools: [], errors: [], startedAt: Date.now() }
+    registerSecrets(def)
+    const restored = everStarted.has(id)
     live.set(id, rec)
+    skipped.delete(id)
     generation++ // 内置模块（重）启动也换代际：会话里的工具要在下一轮重挂
     if (errors.get(id)?.source !== 'user') errors.delete(id) // 替换版的报错留着给面板看
     try {
@@ -806,7 +1397,10 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
         ? def.setup(api, { registerNativePreview: read => api.onDispose(personaMemoryRuntime.registerNativePreview(read)) })
         : def.setup(api)
       if (r && typeof r.then === 'function') throw new Error('内置模块的 setup 要同步返回')
+      registerToolAliases(rec)
       rec.exports = r ?? {}
+      everStarted.add(id)
+      if (restored) log.info(`模块「${def.name || id}」已恢复`)
       bumpNavigation() // 内置模块（重）启动：导航摘要可能变
     } catch (error) {
       stop(id, { quiet: true })
@@ -857,7 +1451,11 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     // 旧快照删掉（加载过的代码已经在内存里，删文件不影响）
     try { for (const n of readdirSync(root)) if (join(root, n) !== snap) rmSync(join(root, n), { recursive: true, force: true }) } catch (error) {}
     const mod = await import(pathToFileURL(join(snap, relative(u.dir, u.file))).href)
-    return { def: mod.default, stamp }
+    const rawDef = mod.default
+    const def = rawDef && typeof rawDef === 'object' && mod.toolAliases && !rawDef.toolAliases
+      ? { ...rawDef, toolAliases: mod.toolAliases }
+      : rawDef
+    return { def, stamp }
   }
 
   async function startUser(u) {
@@ -869,15 +1467,19 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     }
     let def
     let stamp = 0
+    let plats = ['qq']
     try {
       ({ def, stamp } = await importUser(u))
       if (disposed || (revisions.get(u.id) || 0) !== revision) return null
       if (!stillWanted()) { resyncRequested = true; return null }
       const why = checkDef(def, u.id)
       if (why) throw new Error(why)
+      plats = modulePlatforms(def)
+      userMeta.set(u.id, { name: def.name || u.id, description: def.description || '', version: def.version || '', platforms: plats, features: normalizeFeaturesDecl(def.features) })
     } catch (error) {
       if (disposed || (revisions.get(u.id) || 0) !== revision) return null
       if (!stillWanted()) { resyncRequested = true; return null }
+      skipped.delete(u.id)
       errors.set(u.id, { message: String(error.message || error).slice(0, 800), at: Date.now(), source: 'user', fallback: builtinDefs.has(u.id) })
       bumpNavigation() // 加载失败也进导航（availability=error）
       log.warn(`模块「${u.id}」加载失败：`, error.message)
@@ -885,6 +1487,12 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       return null
     }
     userSeen.set(u.id, { ...u, stamp })
+    if (!platformAllowed(plats, activePlatforms())) {
+      errors.delete(u.id)
+      skipped.set(u.id, '未启用对应平台')
+      return null
+    }
+    skipped.delete(u.id)
     // 替换内置模块：记下替换时内置模块的版本，以后内置的更新了提醒一声
     const b = builtinDefs.get(u.id)
     const extra = { dir: u.dir }
@@ -907,11 +1515,21 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     return builtinDefs.has(id) ? 'builtin' : null
   }
 
-  /** 插件加载时：内置模块同步启动（被替换 / 关掉的跳过），自己写的随后异步加载。 */
+  /** 插件加载时：内置模块同步启动（被替换 / 关掉 / 未启用对应平台的跳过），自己写的随后异步加载。 */
   function boot() {
     if (disposed) return Promise.resolve()
+    wireGateway()
     const users = isUserOn() ? scanUser() : []
-    for (const def of builtins) if (wanted(def.id, users) === 'builtin') startSync(def)
+    const active = activePlatforms()
+    for (const def of builtins) {
+      if (wanted(def.id, users) !== 'builtin') continue
+      if (!platformAllowed(modulePlatforms(def), active)) {
+        skipped.set(def.id, '未启用对应平台')
+        continue
+      }
+      skipped.delete(def.id)
+      startSync(def)
+    }
     return (async () => {
       await loadLib()
       if (disposed) return
@@ -928,26 +1546,46 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   let syncing = null
   let resyncRequested = false
   async function syncPass() {
+    wireGateway()
     const users = isUserOn() ? scanUser() : []
+    const active = activePlatforms()
     const ids = new Set([...builtinDefs.keys(), ...users.map((u) => u.id), ...live.keys()])
     for (const id of ids) {
       if (disposed || resyncRequested) return
       const want = wanted(id, users)
       const rec = live.get(id)
       const u = users.find((x) => x.id === id)
-      if (!want) { if (rec) stop(id); continue }
+      if (!want) { if (rec) stop(id); skipped.delete(id); continue }
       if (want === 'builtin') {
+        const bdef = builtinDefs.get(id)
+        if (!platformAllowed(modulePlatforms(bdef), active)) {
+          if (rec) stop(id)
+          skipped.set(id, '未启用对应平台')
+          continue
+        }
+        skipped.delete(id)
         if (rec && rec.source === 'builtin') continue
         if (rec) stop(id)
         if (errors.get(id)?.source === 'builtin' && !rec) continue // 内置的启动失败过，别每 3 秒重试
-        startSync(builtinDefs.get(id))
+        startSync(bdef)
         continue
       }
-      // 自己写的：没跑、换了文件、改过 → (重新)加载
+      // 自己写的：没跑、换了文件、改过、或平台开关变了 → (重新)加载或停掉
       const seen = userSeen.get(id)
       const changed = !seen || seen.file !== u.file || seen.stamp !== stampOf(u.dir)
-      if (rec && rec.source === 'user' && !changed) continue
-      if (!changed && (!rec || rec.fallback)) continue // 上次加载失败、文件也没改：等改了再试
+      if (!changed && rec && rec.source === 'user') {
+        if (!platformAllowed(rec.platforms, active)) {
+          stop(id)
+          skipped.set(id, '未启用对应平台')
+        }
+        continue
+      }
+      if (!changed && skipped.get(id) === '未启用对应平台') {
+        const knownPlats = userMeta.get(id)?.platforms || ['qq']
+        if (!platformAllowed(knownPlats, active)) continue
+      } else if (!changed && (!rec || rec.fallback)) {
+        continue // 上次加载失败、文件也没改：等改了再试
+      }
       if (rec) stop(id, { quiet: true })
       if (seen && changed) log.info(`模块「${id}」文件改了，重新加载`)
       const revision = revisions.get(id) || 0
@@ -956,13 +1594,13 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       // import 期间被停止或改了配置时，由下一次检查决定是否启动。
       if ((revisions.get(id) || 0) !== revision || resyncRequested) continue
       // 替换版加载失败：先用回内置的，免得这项功能直接没了
-      if (!ok && builtinDefs.has(id)) {
+      if (!ok && skipped.get(id) !== '未启用对应平台' && builtinDefs.has(id) && platformAllowed(modulePlatforms(builtinDefs.get(id)), activePlatforms())) {
         startSync(builtinDefs.get(id))
         const back = live.get(id)
         if (back) { back.fallback = true; log.warn(`模块「${id}」：你的版本没加载成功，先用内置的`) }
       }
     }
-    for (const id of [...userSeen.keys()]) if (!users.some((u) => u.id === id)) { userSeen.delete(id); if (errors.get(id)?.source === 'user') errors.delete(id); bumpNavigation() /* 安装的模块被删了：导航摘要要变 */ }
+    for (const id of [...userSeen.keys()]) if (!users.some((u) => u.id === id)) { userSeen.delete(id); userMeta.delete(id); skipped.delete(id); if (errors.get(id)?.source === 'user') errors.delete(id); bumpNavigation() }
   }
 
   function sync() {
@@ -981,6 +1619,7 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   async function reload(id) {
     stop(id, { quiet: true })
     errors.delete(id)
+    skipped.delete(id)
     userSeen.delete(id)
     await sync()
     return status().find((m) => m.id === id) || null
@@ -990,89 +1629,293 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     if (disposed) return
     disposed = true
     clearInterval(watching)
+    try { offGatewayState?.() } catch {}
+    offGatewayState = null
+    wiredGateway = null
     for (const id of [...live.keys()].reverse()) stop(id, { quiet: true })
     routes.clear()
     listeners.clear()
+    skipped.clear()
+    userMeta.clear()
     if (globalThis.aurabot?.modules === publicHandle) delete globalThis.aurabot
   }
 
   // ---------- 事件 ----------
+  const listenerAllows = (id, event, platform) => {
+    if (id === '@core') return true
+    const rec = live.get(id)
+    if (!rec) return false
+    if (event === 'onebot' || event === 'onebot/state') return allowsQq(rec)
+    return !platform || recMatchesPlatform(rec, platform)
+  }
   function emit(event, ...args) {
     if (disposed || event === 'chat/delivery') return
-    for (const { fn } of listeners.get(event) || []) {
-      try { const r = fn(...args); if (r && typeof r.catch === 'function') r.catch(() => {}) } catch (error) {}
-    }
+    if ((event === 'onebot' || event === 'onebot/state') && !qqEnabled()) return
+    const p = eventPlatform(event, args)
+    runWithPlatform(p, () => {
+      for (const { id, fn } of listeners.get(event) || []) {
+        if (!listenerAllows(id, event, p)) continue
+        try { const r = fn(...args); if (r && typeof r.catch === 'function') r.catch(() => {}) } catch (error) {}
+      }
+    })
   }
   /** 依次问每个模块，第一个返回真值的接管（收到消息时用）。 */
   async function claim(event, ...args) {
-    for (const { fn } of listeners.get(event) || []) {
-      try { if (await fn(...args)) return true } catch (error) {}
-    }
-    return false
+    const callArgs = event === 'message' && args[0] ? [enrichMsg(args[0]), ...args.slice(1)] : args
+    const p = eventPlatform(event, callArgs)
+    return runWithPlatform(p, async () => {
+      for (const { id, fn } of listeners.get(event) || []) {
+        if (!listenerAllows(id, event, p)) continue
+        try { if (await fn(...callArgs)) return true } catch (error) {}
+      }
+      return false
+    })
   }
   /** 依次让每个模块改写一个值（发回复前用）：返回 undefined 不改，null 拦下。 */
   async function filter(event, value, ...args) {
     let v = value
-    for (const { fn } of listeners.get(event) || []) {
-      try {
-        const r = await fn(v, ...args)
-        if (r === null) return null
-        if (r !== undefined) v = r
-      } catch (error) {}
-    }
-    return v
+    const callArgs = event === 'group/decide' && args[0]?.msg
+      ? [{ ...args[0], msg: enrichMsg(args[0].msg) }, ...args.slice(1)]
+      : args
+    const p = eventPlatform(event, callArgs)
+    return runWithPlatform(p, async () => {
+      for (const { id, fn } of listeners.get(event) || []) {
+        if (!listenerAllows(id, event, p)) continue
+        try {
+          const r = await fn(v, ...callArgs)
+          if (r === null) return null
+          if (r !== undefined) v = r
+        } catch (error) {}
+      }
+      return v
+    })
   }
   /** 同步版（人格、规则、模型选择这些地方不能等）：监听函数返回 Promise 的不算。 */
   function filterSync(event, value, ...args) {
     let v = value
-    for (const { fn } of listeners.get(event) || []) {
-      try {
-        const r = fn(v, ...args)
-        if (r && typeof r.then === 'function') continue
-        if (r === null) return null
-        if (r !== undefined) v = r
-      } catch (error) {}
+    const p = eventPlatform(event, args)
+    return runWithPlatform(p, () => {
+      for (const { id, fn } of listeners.get(event) || []) {
+        if (!listenerAllows(id, event, p)) continue
+        try {
+          const r = fn(v, ...args)
+          if (r && typeof r.then === 'function') continue
+          if (r === null) return null
+          if (r !== undefined) v = r
+        } catch (error) {}
+      }
+      return v
+    })
+  }
+
+  const TOOL_NAME_RE = /^[a-z][a-z0-9_]*$/
+  /** 模块声明的旧工具名 → 权威工具名映射表（alias -> { target, moduleId, rec }）。 */
+  const toolAliasMap = new Map()
+
+  function collectStaticTools(rec) {
+    const names = new Set()
+    let hasDynamic = false
+    for (const b of rec.tools) {
+      if (typeof b === 'function') { hasDynamic = true; continue }
+      for (const t of [].concat(b || [])) {
+        if (t && t.name) names.add(String(t.name))
+      }
     }
-    return v
+    return { names, hasDynamic }
+  }
+
+  /** 启动收尾时校验静态工具重名与模块声明的 toolAliases，不合法则抛错阻断启动。 */
+  function registerToolAliases(rec) {
+    const { names: staticNames, hasDynamic } = collectStaticTools(rec)
+    for (const name of staticNames) {
+      for (const other of live.values()) {
+        if (other === rec || other.id === rec.id) continue
+        if (other.staticToolNames?.has(name)) {
+          throw new Error(`工具「${name}」与模块「${other.id}」冲突`)
+        }
+      }
+      for (const [alias, entry] of toolAliasMap.entries()) {
+        if (entry.rec === rec || entry.moduleId === rec.id) continue
+        if (live.get(entry.moduleId) !== entry.rec) continue
+        if (alias === name) throw new Error(`工具「${name}」与模块「${entry.moduleId}」的别名冲突`)
+        if (entry.target === name) throw new Error(`工具「${name}」与模块「${entry.moduleId}」的别名「${alias}」目标冲突`)
+      }
+    }
+    rec.staticToolNames = staticNames
+
+    const rawAliases = rec.def?.toolAliases
+    if (rawAliases === undefined || rawAliases === null) return
+    if (!isObj(rawAliases)) throw new Error('toolAliases 必须是键值对对象')
+
+    const parsed = []
+    for (const [rawAlias, rawTarget] of Object.entries(rawAliases)) {
+      const alias = String(rawAlias || '').trim()
+      const target = String(rawTarget || '').trim()
+      if (!TOOL_NAME_RE.test(alias)) throw new Error(`工具别名「${rawAlias}」格式不合法`)
+      if (!TOOL_NAME_RE.test(target)) throw new Error(`工具别名「${alias}」的目标「${rawTarget}」格式不合法`)
+      if (alias === target) throw new Error(`工具别名「${alias}」不能指向自身`)
+      const existing = toolAliasMap.get(alias)
+      if (existing && existing.rec !== rec && existing.moduleId !== rec.id && live.get(existing.moduleId) === existing.rec) {
+        throw new Error(`工具别名「${alias}」已被模块「${existing.moduleId}」占用`)
+      }
+      if (staticNames.has(alias)) throw new Error(`工具别名「${alias}」不能与本模块权威工具名重复`)
+      for (const other of live.values()) {
+        if (other === rec || other.id === rec.id) continue
+        if (other.staticToolNames?.has(alias)) throw new Error(`工具别名「${alias}」与模块「${other.id}」的工具冲突`)
+        if (other.staticToolNames?.has(target)) throw new Error(`工具别名「${alias}」不能指向模块「${other.id}」的工具「${target}」`)
+      }
+      if (!hasDynamic && !staticNames.has(target)) {
+        throw new Error(`工具别名「${alias}」指向的「${target}」在本模块不存在`)
+      }
+      parsed.push([alias, target])
+    }
+
+    const added = []
+    for (const [alias, target] of parsed) {
+      const entry = { target, moduleId: rec.id, rec }
+      toolAliasMap.set(alias, entry)
+      added.push([alias, entry])
+    }
+    if (added.length) {
+      rec.offs.push(() => {
+        for (const [alias, entry] of added) {
+          if (toolAliasMap.get(alias) === entry) toolAliasMap.delete(alias)
+        }
+      })
+    }
+  }
+
+  function toolAliases() {
+    const out = {}
+    for (const [alias, entry] of toolAliasMap.entries()) {
+      if (live.get(entry.moduleId) === entry.rec) out[alias] = entry.target
+    }
+    return out
   }
 
   // ---------- 汇总给插件其他部分用 ----------
-  function buildTools(where) {
+  function buildToolsWithOwners(where) {
     const out = []
-    const names = new Set()
-    for (const rec of live.values()) {
-      for (const b of rec.tools) {
-        let r
-        try { r = typeof b === 'function' ? b(where) : b } catch (error) { note(rec.id, '生成工具', error); continue }
-        for (const t of [].concat(r || [])) {
-          if (!t || !t.name) continue
-          if (names.has(t.name)) { log.debug(`工具 ${t.name} 重名，模块「${rec.id}」的没挂`); continue }
-          names.add(t.name)
-          out.push(t)
+    const owners = new Map()
+    const chatId = where?.chat?.chatId || where?.chatId || ''
+    const p = where?.chat?.platform || platformOf(chatId)
+    const features = where?.features || featuresFor(chatId)
+    const toolWhere = where && typeof where === 'object' ? { ...where, features } : { features }
+    runWithPlatform(p, () => {
+      for (const rec of live.values()) {
+        if (p && !recMatchesPlatform(rec, p)) continue
+        for (const b of rec.tools) {
+          if (!matchesFilter(b, { platform: p, features })) continue
+          let r
+          try { r = typeof b === 'function' ? b(toolWhere) : b } catch (error) { note(rec.id, '生成工具', error); continue }
+          for (const t of [].concat(r || [])) {
+            if (!t || !t.name) continue
+            if (!matchesFilter(t, { platform: p, features })) continue
+            if (owners.has(t.name)) { log.debug(`工具 ${t.name} 重名，模块「${rec.id}」的没挂`); continue }
+            owners.set(t.name, rec.id)
+            out.push(p && typeof t.execute === 'function' ? { ...t, execute: (...a) => platformContext.run(p, () => t.execute(...a)) } : t)
+          }
         }
       }
-    }
-    return out
+    })
+    return { tools: out, owners }
+  }
+  function buildTools(where) {
+    return buildToolsWithOwners(where).tools
+  }
+  /** 解析会话可用工具：先精确匹配权威工具名，未命中时再按同模块登记的旧工具别名回落兼容执行路由。 */
+  function resolveTool(where, name) {
+    const wanted = String(name || '').trim()
+    if (!wanted) return undefined
+    const { tools, owners } = buildToolsWithOwners(where)
+    const exact = tools.find((t) => t.name === wanted)
+    if (exact) return exact
+    const entry = toolAliasMap.get(wanted)
+    if (!entry || live.get(entry.moduleId) !== entry.rec) return undefined
+    if (owners.get(entry.target) !== entry.moduleId) return undefined
+    return tools.find((t) => t.name === entry.target)
   }
   function contextFor(args) {
     const parts = []
-    for (const rec of live.values()) {
-      for (const fn of rec.contexts) {
-        try { const t = fn(args); if (t) parts.push(String(t)) } catch (error) {}
+    const chatId = args?.chat?.chatId || args?.chatId || ''
+    const p = args?.chat?.platform || platformOf(chatId)
+    const features = args?.features || featuresFor(chatId)
+    const ctxArgs = args && typeof args === 'object' ? { ...args, features } : { features }
+    runWithPlatform(p, () => {
+      for (const rec of live.values()) {
+        if (p && !recMatchesPlatform(rec, p)) continue
+        for (const entry of rec.contexts) {
+          if (!matchesFilter(entry, { platform: p, features })) continue
+          try {
+            const fn = typeof entry === 'function' ? entry : entry.fn
+            const t = typeof fn === 'function' ? fn(ctxArgs) : ''
+            if (t) parts.push(String(t))
+          } catch (error) {}
+        }
       }
-    }
+    })
     return parts.join('\n\n')
   }
-  function rules(kind) {
+  const warnedRuleLeaks = new Set()
+  function rules(kind, opts = {}) {
     const out = []
+    const active = activePlatforms()
+    const targetPlatform = opts?.platform ? String(opts.platform) : ''
+    const coversAllActive = (plats) => {
+      if (!Array.isArray(plats) || !plats.length) return true
+      if (plats.includes('*')) return true
+      if (targetPlatform) return plats.includes(targetPlatform)
+      return active.size > 0 && [...active].every((p) => plats.includes(p))
+    }
     for (const rec of live.values()) {
-      for (const fn of rec.rules) {
-        try { const t = typeof fn === 'function' ? fn(kind, getConfig()) : fn; for (const line of [].concat(t || [])) if (line) out.push(String(line)) } catch (error) {}
+      const modGlobalOk = targetPlatform
+        ? recMatchesPlatform(rec, targetPlatform)
+        : coversAllActive(rec.platforms)
+      if (!modGlobalOk) {
+        if (rec.rules.length && !warnedRuleLeaks.has(rec.id)) {
+          warnedRuleLeaks.add(rec.id)
+          log.warn(`模块「${rec.id}」仅声明平台 ${JSON.stringify(rec.platforms)}，多平台共存下其 api.rule 不会写入全局 preset；请改用 api.context(({ chat, features }) => ...)`)
+        }
+        continue
+      }
+      for (const entry of rec.rules) {
+        const spec = entry && typeof entry === 'object' && ('fn' in entry || 'platforms' in entry || 'features' in entry)
+          ? entry
+          : { fn: entry }
+        if (!coversAllActive(spec.platforms) || (!opts?.features && spec.features) || (opts?.features && !matchesFilter(spec, { platform: targetPlatform, features: opts.features }))) {
+          const warnKey = `${rec.id}:spec`
+          if (!opts?.features && !warnedRuleLeaks.has(warnKey)) {
+            warnedRuleLeaks.add(warnKey)
+            log.warn(`模块「${rec.id}」的全局 api.rule 不得绑定局部平台或 features（无法按会话隔离），已跳过；请迁入 api.context`)
+          }
+          continue
+        }
+        try {
+          const fn = spec.fn
+          const t = typeof fn === 'function' ? fn(kind, getConfig()) : fn
+          for (const line of [].concat(t || [])) if (line) out.push(String(line))
+        } catch (error) {}
       }
     }
     return out
   }
-  const commands = () => [...live.values()].flatMap((r) => r.commands)
+  const commands = (where) => {
+    if (!where || (!where.platform && !where.chatId && !where.features)) {
+      return [...live.values()].flatMap((r) => r.commands)
+    }
+    const chatId = where.chatId ? String(where.chatId) : ''
+    const p = where.platform || (chatId ? platformOf(chatId) : '')
+    const features = where.features || (chatId ? featuresFor(chatId) : null)
+    const out = []
+    for (const rec of live.values()) {
+      if (p && !recMatchesPlatform(rec, p)) continue
+      for (const cmd of rec.commands) {
+        if (!matchesFilter(cmd, { platform: p, features })) continue
+        out.push(cmd)
+      }
+    }
+    return out
+  }
   const dshTools = () => [...live.values()].flatMap((r) => r.dshTools.map((t) => ({ ...t, module: r.id })))
   /** 内置模块里没在跑的（关掉的、被替换的）。 */
   const builtinOff = () => new Set([...builtinDefs.keys()].filter((id) => live.get(id)?.source !== 'builtin'))
@@ -1112,7 +1955,8 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       const b = builtinDefs.get(id)
       const u = users.find((x) => x.id === id)
       const rec = live.get(id)
-      const def = rec?.def || b || {}
+      const um = userMeta.get(id)
+      const def = rec?.def || b || um || {}
       const m = modCfg(id)
       const err = errors.get(id)
       return {
@@ -1120,6 +1964,9 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
         name: def.name || id,
         description: def.description || '',
         version: def.version || '',
+        platforms: rec?.platforms || um?.platforms || modulePlatforms(b || def),
+        features: normalizeFeaturesDecl(def.features || b?.features || um?.features),
+        skipReason: skipped.get(id) || '',
         builtin: Boolean(b),
         builtinVersion: b?.version || '',
         hasUser: Boolean(u),
@@ -1155,10 +2002,26 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
   }
   function toolNames(rec) {
     const names = []
+    const active = activePlatforms()
+    const modPlats = Array.isArray(rec.platforms) ? rec.platforms : []
+    const firstActive = core.gateway?.instances?.()?.find?.((st) => st?.enabled && (modPlats.includes('*') || modPlats.includes(st.platform)))
+    const probePlat = firstActive?.platform
+      || modPlats.find((p) => p !== '*' && (!active.size || active.has(p)))
+      || (active.size === 1 ? [...active][0] : '')
+    const probeCid = firstActive?.instance || (probePlat ? `${probePlat}:private:0` : '')
+    const probeFeatures = featuresFor(probeCid)
+    const filter = { platform: probePlat, features: probeFeatures }
     for (const b of rec.tools) {
+      if (!matchesFilter(b, filter)) continue
       try {
-        const r = typeof b === 'function' ? b({ chat: { chatId: 'private:0', kind: 'private', userId: '0' }, level: 'full', sessionId: '' }) : b
-        for (const t of [].concat(r || [])) if (t?.name) names.push(t.name)
+        const r = typeof b === 'function'
+          ? b({ chat: { chatId: probeCid || 'private:0', kind: 'private', ...(probePlat ? { platform: probePlat } : {}), userId: '0' }, level: 'full', sessionId: '', features: probeFeatures })
+          : b
+        for (const t of [].concat(r || [])) {
+          if (!t?.name) continue
+          if (!matchesFilter(t, filter)) continue
+          names.push(t.name)
+        }
       } catch (error) {}
     }
     return names
@@ -1201,6 +2064,15 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
       }
     })
     return { navigationRevision: navigationRevisionCounter, modules }
+  }
+
+  // 市场只需要本地模块的标识和标题，直接读热重载维护的内存状态。
+  function marketStatus() {
+    const ids = new Set([...builtinDefs.keys(), ...userSeen.keys(), ...live.keys()])
+    return [...ids].map(id => {
+      const def = live.get(id)?.def || builtinDefs.get(id) || userMeta.get(id)
+      return { id, name: def?.name || id, description: def?.description || '' }
+    })
   }
 
   /** file 是不是在 root 目录里面（root 自己不算；越过 root 的 ../ 一律不算）。 */
@@ -1327,10 +2199,10 @@ export function createModules({ ctx, core, getConfig, setConfig, logger, version
     use: exportsOf, has: (id) => live.has(id), running: (id) => live.get(id)?.source || null, generation: () => generation,
     capabilitiesOf,
     // 面板首屏提速：导航摘要（纯内存）与导航版本号（安装/启停/失败/重载时递增）
-    summarizeModules, navigationRevision: () => navigationRevisionCounter,
-    emit, claim, filter, filterSync, buildTools,
+    summarizeModules, marketStatus, navigationRevision: () => navigationRevisionCounter,
+    emit, claim, filter, filterSync, buildTools, resolveTool, toolAliases,
     // 插件核心自己听事件（不属于任何模块，不会被撤掉）
-    listen: (event, fn) => { const item = { id: '@core', fn }; listeners.set(event, [...(listeners.get(event) || []), item]); return () => listeners.set(event, (listeners.get(event) || []).filter((x) => x !== item)) }, contextFor, rules, commands, dshTools, builtinOff, handle,
+    listen: (event, fn) => { const item = { id: '@core', fn }; listeners.set(event, [...(listeners.get(event) || []), item]); return () => listeners.set(event, (listeners.get(event) || []).filter((x) => x !== item)) }, contextFor, rules, commands, dshTools, builtinOff, activePlatforms: () => [...activePlatforms()], handle,
     hasRoute: (path) => routes.has(path),
     routeAccess: (path) => routes.get(path)?.access || null,
     dir: userDir,

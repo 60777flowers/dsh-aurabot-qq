@@ -59,7 +59,7 @@ test('QQ 消息入口执行已授权重开，拒绝未授权的全局开关和�
   const { apply } = await import('../src/host.js')
   const api = apply(fake.ctx)
   await api.ready
-  t.after(() => { delete globalThis.__delegatedProbe; fake.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  t.after(() => { delete globalThis.__delegatedProbe; fake.dispose(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) } catch {} })
   const message = (text, group = false) => ({ post_type: 'message', message_type: group ? 'group' : 'private',
     self_id: 20000002, user_id: Number(guest), ...(group ? { group_id: 30000003 } : {}), message_id: 123,
     sender: { user_id: Number(guest), nickname: '访客' }, message: [{ type: 'text', data: { text } }] })
@@ -100,4 +100,35 @@ test('QQ 消息入口执行已授权重开，拒绝未授权的全局开关和�
   await api.hub.onMessage(message('/hello', true))
   assert.equal(globalThis.__delegatedProbe, 1)
   assert.equal(JSON.parse(readFileSync(join(dir, 'sessions.json'), 'utf8')).chats['group:30000003'].sessionId, 'group-session')
+})
+
+test('P1-2: 规范 ChatId（feishu / qq）与 PersonId 授权可命中使用，且 Feishu /model 持久保存并可重置', async () => {
+  let cfg = normalize({
+    ownerQQ: owner,
+    model: { provider: 'fake', model: 'base', reasoningEffort: '' },
+    allow: { private: ['feishu:private:ou_x', 'qq:private:12345', 'p-guest1'] },
+    commandAllow: {
+      model: ['feishu:private:ou_x', 'qq:private:12345', 'p-guest1'],
+      reset: ['feishu:private:ou_x'],
+    },
+  })
+  const fsMsg = { kind: 'private', platform: 'feishu', chatId: 'feishu:private:ou_x', userId: 'ou_x' }
+  const qqCanonMsg = { kind: 'private', platform: 'qq', chatId: 'qq:private:12345', userId: '12345' }
+  const personMsg = { kind: 'private', platform: 'feishu', chatId: 'feishu:private:ou_other', userId: 'ou_other', sender: { person: 'p-guest1' } }
+  const crossPlatMsg = { kind: 'private', platform: 'qqbot', chatId: 'qqbot:private:ou_x', userId: 'ou_x' }
+
+  assert.equal(canUseDelegatedCommand(cfg, fsMsg, 'model'), true)
+  assert.equal(canUseDelegatedCommand(cfg, fsMsg, 'reset'), true)
+  assert.equal(canUseDelegatedCommand(cfg, fsMsg, 'status'), false)
+  assert.equal(canUseDelegatedCommand(cfg, qqCanonMsg, 'model'), true)
+  assert.equal(canUseDelegatedCommand(cfg, personMsg, 'model'), true)
+  assert.equal(canUseDelegatedCommand(cfg, crossPlatMsg, 'model'), false, '不同平台同 id 不串放行')
+
+  const list = [{ provider: 'fake', model: 'base', name: 'Base' }, { provider: 'fake', model: 'new', name: 'New' }]
+  const deps = { getConfig: () => cfg, setConfig: (next) => { cfg = normalize(next) }, listModels: async () => list, defaultModel: () => cfg.model }
+  assert.match(await runPersonalModelCommand({ name: 'model', arg: '2' }, fsMsg, deps), /New/)
+  assert.deepEqual(cfg.chatModels.privates['feishu:private:ou_x'], { provider: 'fake', model: 'new', reasoningEffort: '' })
+  assert.match(await runPersonalModelCommand({ name: 'model', arg: '' }, fsMsg, deps), /new/)
+  await runPersonalModelCommand({ name: 'model', arg: '默认' }, fsMsg, deps)
+  assert.equal(cfg.chatModels.privates['feishu:private:ou_x'], undefined)
 })

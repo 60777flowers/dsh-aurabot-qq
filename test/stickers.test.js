@@ -64,3 +64,18 @@ test('#31 面板改名字 / 标签：去掉 #、去重、最多 5 个，名字�
   assert.deepEqual(r.item.tags, ['开心', '卖萌', '一二三四五六七八', 'a', 'b'])
   assert.equal(store.rename('nope', 'x').ok, false)
 })
+
+for (const supported of [false, true, undefined]) test(`native collection capability ${supported}: local collection remains available`, async () => {
+  const calls = []
+  const cfg = normalize({ dryRun: false, stickers: { caption: false } })
+  const onebot = { call: async (action) => { calls.push(action); return {} } }
+  if (supported !== undefined) onebot.supports = () => supported
+  const store = createStickerStore({ dsh: {}, getConfig: () => cfg, onebot, log })
+  const seed = supported === false ? 20 : supported === true ? 30 : 40
+  const collected = await store.collect({ type: 'image', data: { url: 'base64://' + gif(seed).toString('base64'), sub_type: 1 } }, 'group:1')
+  const manual = await store.addFromBuffer(gif(seed + 1), { name: '测试' })
+  assert.equal(collected.ok, true)
+  assert.equal(manual.ok, true)
+  assert.ok(store.library().items.some(i => i.md5 === manual.item.md5))
+  assert.equal(calls.filter(a => a === 'add_custom_face').length, supported === false ? 0 : 2)
+})
