@@ -104,6 +104,19 @@ const jsonOf = async (path) => (await fake.call(path)).json()
 
 const hostSource = () => readFileSync(new URL('../src/host.js', import.meta.url), 'utf8')
 
+test('断联通知写接口拒绝 GET 和 HEAD，绑定状态只读 GET', async () => {
+  for (const path of ['/panel/notice-test', '/panel/qq-bind/start', '/panel/qq-bind/confirm', '/panel/qq-bind/cancel']) {
+    for (const method of ['GET', 'HEAD']) {
+      const r = await callRaw(path, { method })
+      assert.equal(r.status, 405, `${method} ${path}`)
+      assert.equal(r.headers.allow, 'POST')
+    }
+  }
+  const state = await callRaw('/panel/qq-bind/status', { method: 'POST' })
+  assert.equal(state.status, 405)
+  assert.equal(state.headers.allow, 'GET')
+})
+
 // ================= 1. 三接口契约 =================
 
 test('bootstrap：字段齐全，bootId 是 UUID，三条 GET 同一 bootId', async () => {

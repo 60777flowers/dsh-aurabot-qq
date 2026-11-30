@@ -225,13 +225,24 @@ async function sendQqbot({ channel, message, timeoutMs, fetchImpl, auth, deliver
   for (const [target, id, path] of targets) {
     const delivery = deliveries[target] ||= { ok: false, attempts: 0 }
     if (delivery.ok || delivery.terminal) continue
-    const send = (token) => {
+    const send = async (token) => {
       delivery.attempts++
-      return noticeRequest(`${base}/v2/${path}/${encodeURIComponent(id)}/messages`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `QQBot ${token.value}` },
-        body: JSON.stringify({ msg_type: 0, content: message }),
-      }, { timeoutMs, fetchImpl, json: false })
+      try {
+        const data = await noticeRequest(`${base}/v2/${path}/${encodeURIComponent(id)}/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `QQBot ${token.value}` },
+          body: JSON.stringify({ msg_type: 0, content: message }),
+        }, { timeoutMs, fetchImpl })
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          throw new NoticeHttpError('QQ 官方 Bot 返回无效回执', undefined, { unknown: true })
+        }
+        if ([data.code, data.errcode].some(code => code != null && code !== '' && String(code) !== '0')) {
+          throw new NoticeHttpError('QQ 官方 Bot 拒绝发送')
+        }
+      } catch (error) {
+        if (error.unknown) delivery.unknown = true
+        throw error
+      }
     }
     try {
       const token = await getQqbotAccessToken(channel, timeoutMs, fetchImpl, auth)
@@ -249,8 +260,8 @@ async function sendQqbot({ channel, message, timeoutMs, fetchImpl, auth, deliver
       delivery.ok = true
       delete delivery.error
     } catch (error) {
-      delivery.error = error.message
-      delivery.terminal = error.status === 401 && delivery.refreshed === true
+      delivery.error = delivery.unknown ? `送达状态未知，不自动重发（${error.message}）` : error.message
+      delivery.terminal = delivery.unknown || (error.status === 401 && delivery.refreshed === true)
     }
   }
   const failed = Object.entries(deliveries).filter(([, result]) => !result.ok)
@@ -258,6 +269,12 @@ async function sendQqbot({ channel, message, timeoutMs, fetchImpl, auth, deliver
 }
 
 const BUILTIN_CHANNELS = { telegram: sendTelegram, webhook: sendWebhook, qqbot: sendQqbot }
+
+function externalInstance(event) {
+  if (!/^(?:https?|wss?):/i.test(event.instance)) return event.instance
+  try { return new URL(event.instance).origin }
+  catch { return event.gateway || 'QQ 网关' }
+}
 
 export function createQQDisconnectNotifier({
   getConfig,
@@ -294,7 +311,7 @@ export function createQQDisconnectNotifier({
     }
     const deliveries = sender === sendQqbot ? {} : null
     const auth = deliveries ? qqbotAuthFor(draft ? new Map() : qqbotAuth, channel) : undefined
-    const reported = () => deliveries ? { targets: Object.fromEntries(Object.entries(deliveries).map(([name, { ok, attempts, error }]) => [name, { ok, attempts, ...(error ? { error } : {}) }])) } : {}
+    const reported = () => deliveries ? { targets: Object.fromEntries(Object.entries(deliveries).map(([name, { ok, attempts, error, unknown }]) => [name, { ok, attempts, ...(error ? { error } : {}), ...(unknown ? { unknown } : {}) }])) } : {}
     const attempts = channel.retries + 1
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
@@ -339,14 +356,14 @@ export function createQQDisconnectNotifier({
     if (isDuplicate(cfg, event)) return { ok: true, skipped: 'deduped', eventId: event.id }
 
     const vars = { ...event, reasonCode: event.reason, reason: event.reasonText }
-    const message = renderTemplate(cfg.template || DEFAULT_TEMPLATE, vars)
     const active = Object.entries(cfg.channels).filter(([, channel]) => channel.enabled)
     if (!active.length) {
       log.warn?.('[qq-disconnect] 通知已启用，但没有启用的渠道')
       return { ok: false, skipped: 'no-channel', eventId: event.id }
     }
     const entries = await Promise.all(active.map(async ([name, channel]) => {
-      const text = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, vars)
+      const channelVars = name === 'telegram' || name === 'qqbot' ? { ...vars, instance: externalInstance(event) } : vars
+      const text = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, channelVars)
       return [name, await sendWithRetry(name, channel, text, event)]
     }))
     return { ok: entries.some(([, result]) => result.ok), eventId: event.id, results: Object.fromEntries(entries) }
@@ -372,7 +389,8 @@ export function createQQDisconnectNotifier({
       gateway: asString(input.gateway, 40),
     }
     const vars = { ...event, reasonCode: event.reason, reason: event.reasonText }
-    const message = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, vars)
+    const channelVars = name === 'telegram' || name === 'qqbot' ? { ...vars, instance: externalInstance(event) } : vars
+    const message = renderTemplate(channel.template || cfg.template || DEFAULT_TEMPLATE, channelVars)
     const result = await sendWithRetry(name, channel, message, event, { draft: true })
     return { ...result, channel: name }
   }

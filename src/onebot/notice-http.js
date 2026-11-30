@@ -1,10 +1,12 @@
 const MAX_JSON_BYTES = 256 * 1024
+const PRE_CONNECT_ERRORS = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'])
 
 // Do not propagate errors containing request URLs, query strings or provider payloads.
 export class NoticeHttpError extends Error {
-  constructor(message, status) {
+  constructor(message, status, { unknown = false } = {}) {
     super(message)
     this.status = status
+    this.unknown = unknown
   }
 }
 
@@ -38,7 +40,7 @@ async function readJson(res) {
 }
 
 /** Bound the whole exchange (including JSON); Webhook intentionally uses its existing transport. */
-export async function noticeRequest(url, options, { timeoutMs, fetchImpl, signal, json = true }) {
+export async function noticeRequest(url, options, { timeoutMs, fetchImpl, signal }) {
   const target = trustedNoticeUrl(url).href
   const controller = new AbortController()
   const onAbort = () => controller.abort()
@@ -48,13 +50,22 @@ export async function noticeRequest(url, options, { timeoutMs, fetchImpl, signal
   try {
     controller.signal.throwIfAborted()
     let rejectAborted
-    const aborted = new Promise((_, reject) => { rejectAborted = () => reject(new NoticeHttpError('通知服务请求超时或已取消')) })
+    const aborted = new Promise((_, reject) => { rejectAborted = () => reject(new NoticeHttpError('通知服务请求超时或已取消', undefined, { unknown: true })) })
     controller.signal.addEventListener('abort', rejectAborted, { once: true })
     try {
       const exchange = async () => {
         const res = await fetchImpl(target, { ...options, signal: controller.signal, redirect: 'error' })
-        if (!res?.ok) throw new NoticeHttpError(`HTTP ${res?.status ?? '?'}`, res?.status)
-        return json ? await readJson(res) : undefined
+        if (!res?.ok) {
+          const status = res?.status
+          const unknown = !(status >= 400 && status < 500 && status !== 408)
+          throw new NoticeHttpError(`HTTP ${status ?? '?'}`, status, { unknown })
+        }
+        if (res.status === 204) return {}
+        try { return await readJson(res) }
+        catch (error) {
+          if (controller.signal.aborted) throw error
+          throw new NoticeHttpError(error instanceof NoticeHttpError ? error.message : '通知服务返回无效 JSON', res.status, { unknown: true })
+        }
       }
       return await Promise.race([exchange(), aborted])
     } finally {
@@ -62,9 +73,9 @@ export async function noticeRequest(url, options, { timeoutMs, fetchImpl, signal
     }
   } catch (error) {
     if (error instanceof NoticeHttpError) throw error
-    if (controller.signal.aborted) throw new NoticeHttpError('通知服务请求超时或已取消')
-    if (error instanceof SyntaxError) throw new NoticeHttpError('通知服务返回无效 JSON')
-    throw new NoticeHttpError('通知服务请求失败（连接或协议异常）')
+    if (controller.signal.aborted) throw new NoticeHttpError('通知服务请求超时或已取消', undefined, { unknown: true })
+    const unknown = !PRE_CONNECT_ERRORS.has(error?.cause?.code || error?.code)
+    throw new NoticeHttpError('通知服务请求失败（连接或协议异常）', undefined, { unknown })
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onAbort)

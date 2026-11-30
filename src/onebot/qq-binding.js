@@ -12,6 +12,7 @@ const DEFAULT_TIMEOUT_MS = 60_000
 const RESULT_TTL_MS = 120_000
 const MAX_ACTIVE = 8
 const MAX_RECORDS = 64
+const CLIENT_ID = /^[a-f0-9]{32}$/
 const DEFAULT_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken'
 const DEFAULT_API_BASE = 'https://api.sgroup.qq.com'
 
@@ -45,11 +46,13 @@ export function createQqBindingManager({
   log = console,
 } = {}) {
   const bindings = new Map()
+  const cancelledStarts = new Map()
   let disposed = false
 
   function prune() {
     const at = Number(now())
     for (const [id, b] of bindings) if (b.finished && b.retainUntil <= at) bindings.delete(id)
+    for (const [id, until] of cancelledStarts) if (until <= at) cancelledStarts.delete(id)
   }
 
   function stopNetwork(b) {
@@ -196,19 +199,21 @@ export function createQqBindingManager({
     }
   }
 
-  function start({ type = 'user', appId, clientSecret, tokenUrl, apiBase, timeoutMs } = {}) {
+  function start({ id: clientId, type = 'user', appId, clientSecret, tokenUrl, apiBase, timeoutMs } = {}) {
     const kind = type === 'group' ? 'group' : 'user'
     prune()
     if (disposed) return { ok: false, message: 'QQ 绑定服务已关闭' }
+    if (clientId !== undefined && (typeof clientId !== 'string' || !CLIENT_ID.test(clientId))) return { ok: false, message: '绑定请求 ID 无效' }
+    if (cancelledStarts.has(clientId) || bindings.has(clientId)) return { ok: false, message: '绑定请求已取消或已发起' }
+    if (!appId || !clientSecret) return { ok: false, message: '请先填写 QQ AppID 和 AppSecret' }
     if ([...bindings.values()].filter(b => !b.finished || b.status === 'candidate').length >= MAX_ACTIVE) {
       return { ok: false, message: '正在处理的 QQ 绑定过多，请先取消或稍后重试' }
     }
     if (bindings.size >= MAX_RECORDS) {
       for (const [id, b] of bindings) if (b.finished && b.status !== 'candidate') { bindings.delete(id); break }
     }
-    if (!appId || !clientSecret) return { ok: false, message: '请先填写 QQ AppID 和 AppSecret' }
     const duration = Math.min(DEFAULT_TIMEOUT_MS, Math.max(1, Number(timeoutMs) || DEFAULT_TIMEOUT_MS))
-    const id = randomUUID()
+    const id = clientId || randomUUID()
     const binding = {
       id,
       type: kind,
@@ -244,10 +249,18 @@ export function createQqBindingManager({
 
   function cancel(id) {
     prune()
-    const binding = bindings.get(String(id || ''))
-    if (!binding) return { ok: false, message: '绑定流程不存在或已过期' }
-    if (binding.status === 'candidate') Object.assign(binding, { status: 'cancelled', candidateOpenId: '', message: '已取消绑定' })
-    else finish(binding, 'cancelled', { message: '已取消绑定' })
+    if (disposed) return { ok: false, message: 'QQ 绑定服务已关闭' }
+    const key = typeof id === 'string' ? id : ''
+    const binding = bindings.get(key)
+    if (!binding) {
+      if (!CLIENT_ID.test(key)) return { ok: false, message: '绑定流程不存在或已过期' }
+      cancelledStarts.set(key, Number(now()) + RESULT_TTL_MS)
+      while (cancelledStarts.size > MAX_RECORDS) cancelledStarts.delete(cancelledStarts.keys().next().value)
+      return { ok: true }
+    }
+    if (binding.status === 'candidate' || binding.status === 'success') {
+      Object.assign(binding, { status: 'cancelled', candidateOpenId: '', openId: '', message: '已取消绑定' })
+    } else finish(binding, 'cancelled', { message: '已取消绑定' })
     return { ok: true, binding: snapshot(binding) }
   }
 
@@ -267,10 +280,16 @@ export function createQqBindingManager({
     return b?.status === 'success' && b.type === type && b.openId === openId && b.identity === identityKey(config || {})
   }
 
+  function consume(id) {
+    const b = bindings.get(id)
+    if (b?.status === 'success') Object.assign(b, { status: 'saved', openId: '', message: '绑定已保存' })
+  }
+
   function dispose() {
     disposed = true
     for (const b of bindings.values()) finish(b, 'cancelled')
     bindings.clear()
+    cancelledStarts.clear()
   }
-  return { start, status, cancel, confirm, matches, dispose }
+  return { start, status, cancel, confirm, matches, consume, dispose }
 }

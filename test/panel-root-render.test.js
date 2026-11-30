@@ -15,6 +15,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { Script } from 'node:vm'
+import { webcrypto } from 'node:crypto'
 
 const CLIENT = () => readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
 
@@ -99,6 +100,7 @@ function loadPanel() {
       createElement: () => ({ style: {}, setAttribute() {}, appendChild() {} }), body: { appendChild() {} },
     },
     AbortController,
+    crypto: webcrypto,
     Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : [startedAt + elapsed])) }
       static now() { return startedAt + elapsed }
@@ -698,29 +700,62 @@ test('QQ 绑定迟到结果只交给最新保存回调；取消在途轮询不�
     const response = Promise.withResolvers()
     const saves = []
     let reads = 0
-    p.env.fetch = (url) => {
-      if (url.endsWith('/start')) return Promise.resolve(reply({ ok: true, id: 'bind-1', binding: { status: 'waiting' } }))
+    let id
+    p.env.fetch = (url, opts) => {
+      if (url.endsWith('/start')) {
+        id = JSON.parse(opts.body).id
+        return Promise.resolve(reply({ ok: true, id, binding: { status: 'waiting' } }))
+      }
       if (url.includes('/status?')) { reads++; return response.promise }
       return Promise.resolve(reply({ ok: true }))
     }
     const draft = { qqDisconnectNotice: { channels: { qqbot: { enabled: true, appId: 'app', openId: '', template: '' } } } }
     const render = (props) => p.render('DisconnectNotice', props).tree
     const props = { draft, setDraft: () => saves.push('whole-draft'), saveChannel: async () => saves.push('stale') }
-    await findButton(render(props), '绑定用户 OpenID').props.onClick()
+    findButton(render(props), '绑定用户 OpenID').props.onClick()
+    await p.advance(0)
     await p.advance(1000)
     assert.equal(reads, 1)
     await p.advance(2000)
     assert.equal(reads, 1, '同一个状态请求未结束时不再轮询')
     const latest = { ...props, draft: { qqDisconnectNotice: { channels: { qqbot: { ...draft.qqDisconnectNotice.channels.qqbot, template: 'still drafting' } } } },
-      saveChannel: async (...args) => { saves.push(args); return true },
+      saveChannel: async (...args) => { saves.push(args.slice(0, 3)); return true },
     }
     const tree = render(latest)
     if (cancel) await findButton(tree, '取消绑定').props.onClick()
     response.resolve(reply({ ok: true, binding: { status: 'success', openId: 'confirmed' } }))
     await flush()
-    assert.deepEqual(JSON.parse(JSON.stringify(saves)), cancel ? [] : [['qqbot', { openId: 'confirmed' }, { id: 'bind-1', type: 'user' }]])
+    assert.deepEqual(JSON.parse(JSON.stringify(saves)), cancel ? [] : [['qqbot', { openId: 'confirmed' }, { id, type: 'user' }]])
     p.React.unmount()
   })
+})
+
+test('QQ 绑定 start 回执未到也能用预分配 ID 取消', async t => {
+  const p = loadPanel()
+  t.after(() => p.React.unmount())
+  const start = Promise.withResolvers()
+  const requests = []
+  p.env.fetch = (url, opts) => {
+    requests.push({ url, body: JSON.parse(opts.body) })
+    if (url.endsWith('/start')) return start.promise
+    return Promise.resolve(reply({ ok: true }))
+  }
+  const props = { draft: { qqDisconnectNotice: { channels: { qqbot: { enabled: true, appId: 'app' } } } } }
+  const render = () => p.render('DisconnectNotice', props).tree
+  const pending = findButton(render(), '绑定用户 OpenID').props.onClick()
+  const id = requests[0].body.id
+  assert.match(id || '', /^[a-f0-9]{32}$/)
+  await p.advance(0)
+  const tree = render()
+  const cancel = findButton(tree, '取消绑定')
+  assert.ok(cancel, text(tree))
+  cancel.props.onClick()
+  assert.ok(requests[1].url.endsWith('/cancel'))
+  assert.equal(requests[1].body.id, id)
+  start.resolve(reply({ ok: true, id }))
+  await pending
+  await p.advance(1000)
+  assert.equal(requests.length, 2)
 })
 
 test('诊断开关启用后按请求记录发起、响应头和正文完成的耗时', async () => {

@@ -93,7 +93,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 |---|---|
 | `{time}` / `${time}` | 通知时间，北京时间，例如 `2026-11-29 15:17:44 +08:00` |
 | `{account}` / `${account}` | 机器人 QQ 号 |
-| `{instance}` / `${instance}` | 当前连接入口，通常是 WebSocket/HTTP 地址；未配置时是网关名。手动测试固定为「面板手动测试」 |
+| `{instance}` / `${instance}` | 当前连接入口，通常是 WebSocket/HTTP 地址；未配置时是网关名。手动测试固定为「面板手动测试」；Telegram / QQ 官方 Bot 默认只发送 URL 的 `origin`（不含账号密码、路径与查询参数），Webhook 保留完整地址 |
 | `{reason}` / `${reason}` | 中文断开原因，例如「异常掉线」「心跳超时」 |
 | `{detail}` / `${detail}` | 底层断开细节，例如 `code 1006`、`heartbeat timeout`；主动停止时可能为空 |
 | `${message}` | 仅 Webhook body：按消息模板渲染后的完整通知文本 |
@@ -141,7 +141,7 @@ AURABOT_QQ_DISCONNECT_NOTIFY=1  # 1/true/yes/on 打开；0/其他值关闭
 - 绑定只保存已核验的目标及本次填写的机器人身份配置，不保存其他草稿。绑定期间若修改机器人身份或对应目标，请重新绑定。
 - `openId`：C2C 私聊目标的用户 OpenID；
 - `groupOpenId`：群聊目标的群 OpenID；
-- 两者至少填一个；都填时分别向私聊和群发送。一个目标失败时只重试失败目标，并在测试结果中区分单聊和群聊；
+- 两者至少填一个；都填时分别向私聊和群发送。明确被平台拒绝（如 4xx、业务错误码）时只重试对应目标；响应丢失、超时或 5xx 等送达状态未知时不自动重发，避免重复通知。测试结果区分单聊和群聊；
 - 发送接口为 `POST /v2/users/{openid}/messages` / `POST /v2/groups/{group_openid}/messages`，请求头 `Authorization: QQBot <access_token>`，正文 `{"msg_type":0,"content":"..."}`。
 
 ## 致谢

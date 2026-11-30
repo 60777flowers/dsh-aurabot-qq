@@ -57,9 +57,9 @@ window.__ModuleLoader__.load({
         return data
       })
     }
-    const post = (p, body, headers) =>
+    const post = (p, body, headers, signal) =>
       fetch(API + p, {
-        method: 'POST',
+        method: 'POST', signal,
         headers: { 'content-type': 'application/json', ...(p === '/save' ? { 'x-aurabot-save-view': 'compact' } : {}), ...headers },
         body: JSON.stringify(body || {}),
       })
@@ -2135,6 +2135,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         qqBindSession.current = null
         if (!session) return
         clearTimeout(session.timer)
+        clearTimeout(session.startTimer)
         session.controller.abort()
         if (session.id) void post('/panel/qq-bind/cancel', { id: session.id })
       }
@@ -2175,7 +2176,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         }
         showBinding(session, { status: 'saving', message: '正在保存绑定结果…' })
         let saved = false
-        try { saved = await saveBoundChannel?.('qqbot', { [field]: binding.openId }, { id, type }) === true }
+        try { saved = await saveBoundChannel?.('qqbot', { [field]: binding.openId }, { id, type }, () => qqBindSession.current === session) === true }
         catch { /* show failure below */ }
         if (qqBindSession.current !== session) return
         qqBindSession.current = null
@@ -2201,20 +2202,26 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         }
         const field = type === 'group' ? 'groupOpenId' : 'openId'
         const initial = clone(qqBindLatest.current.channel)
-        const session = { type, field, initial, controller: new AbortController(), id: '', timer: null }
+        let id
+        try { id = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('') }
+        catch { showBinding({ type }, { status: 'error', message: '浏览器无法生成安全的绑定请求 ID' }); return }
+        const session = { type, field, initial, id, controller: new AbortController(), timer: null, startTimer: null }
         qqBindSession.current = session
         showBinding(session, { status: 'starting', message: '正在连接 QQ 网关…' })
-        const r = await post('/panel/qq-bind/start', { type, config: initial })
-        if (qqBindSession.current !== session) {
-          if (r?.id) void post('/panel/qq-bind/cancel', { id: r.id })
-          return
-        }
-        if (!r?.ok || !r.id) {
-          qqBindSession.current = null
+        session.startTimer = setTimeout(() => {
+          if (qqBindSession.current !== session) return
+          cancelSession()
+          showBinding(session, { status: 'error', message: '启动绑定等待超时，请重试' })
+        }, 10000)
+        const r = await post('/panel/qq-bind/start', { id, type, config: initial }, undefined, session.controller.signal)
+        clearTimeout(session.startTimer)
+        if (r?.id && r.id !== id) void post('/panel/qq-bind/cancel', { id: r.id })
+        if (qqBindSession.current !== session) return
+        if (!r?.ok || r.id !== id) {
+          cancelSession()
           showBinding(session, { status: 'error', message: r?.message || '绑定失败' })
           return
         }
-        session.id = r.id
         const poll = async () => {
           const s = await get('/panel/qq-bind/status?id=' + encodeURIComponent(session.id), { signal: session.controller.signal, timeout: 5000 })
           if (qqBindSession.current !== session) return
@@ -2235,7 +2242,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const bindingButton = (type, label) => {
         const active = qqBind.type === type && ['starting', 'waiting', 'candidate'].includes(qqBind.status)
         return h(Btn, { small: true, kind: 'ghost', disabled: qqBind.status === 'saving',
-          onClick: active ? cancelQqBind : () => startQqBind(type) }, active ? '取消绑定' : label)
+          onClick: active ? cancelQqBind : () => { void startQqBind(type) } }, active ? '取消绑定' : label)
       }
       const qqBindStatus = (type) => qqBind.type === type && qqBind.message
         ? h('div', { className: cx('ab-note', qqBind.status === 'error' ? 'err' : ''), style: { marginTop: 6 } }, qqBind.message,
@@ -14208,6 +14215,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         bustPanelGet('/panel/config', jobsRef.current)
         const r = await post('/save', body)
         if (bootEpoch !== readEpoch.current) return false
+        if (options.allowReceipt && !options.allowReceipt()) {
+          void loadConfigDraft() // it may already be persisted; do not replay the stale binding into the draft
+          return false
+        }
         if (r.ok === false) {
           if (typeof r.message === 'string' && r.message.indexOf('连不上插件') === 0) {
             // 回执未知（网络中断/超时）：先重读权威快照显示最新已知状态，保留草稿，由用户决定是否重试
@@ -14300,7 +14311,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         finally { savingRef.current = false }
       }
       saveRef.current = save
-      const saveChannel = async (channelName, patch = null, binding = null) => {
+      const saveChannel = async (channelName, patch = null, binding = null, allowReceipt = null) => {
         if (!ready || !writablePanel.current || displayedEpoch !== readEpoch.current || savingRef.current) return false
         if (channelName !== 'settings' && !NOTICE_CHANNELS.some(c => c.id === channelName)) return false
         const prefix = channelName === 'settings' ? 'qqDisconnectNotice' : `qqDisconnectNotice.channels.${channelName}`
@@ -14318,7 +14329,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         savingRef.current = true
         const body = setPath({}, prefix, clone(values))
         if (binding) body._qqNoticeBinding = binding
-        try { return await saveImpl(undefined, { body, paths, secretFlag }) }
+        try { return await saveImpl(undefined, { body, paths, secretFlag, allowReceipt }) }
         catch (error) { toast('保存失败：' + (error && error.message ? error.message : error), 'err'); return false }
         finally { savingRef.current = false }
       }

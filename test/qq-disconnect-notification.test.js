@@ -231,7 +231,7 @@ test('QQ 部分失败仅重试失败目标；401 更新令牌后只再发一次'
   const n = notifier(noticeConfig({ qqbot: { enabled: true, appId: 'app', clientSecret: 'secret', openId: 'user', groupOpenId: 'group' } }), async (url) => {
     if (url.includes('getAppAccessToken')) return response(200, { access_token: `token-${++tokens}`, expires_in: 7200 })
     if (url.includes('/users/')) { users++; return response(200, { id: 'sent' }) }
-    return response([500, 401, 200][groups++])
+    return response([429, 401, 200][groups++])
   })
   const r = await n.notify(event)
   assert.equal(r.results.qqbot.ok, true)
@@ -261,6 +261,55 @@ test('Telegram 正文超时不能报成功；禁止重定向、HTTP 及原样传
   assert.equal(calls, 1)
   const failure = notifier(noticeConfig({ telegram: tg }), async () => response(200, { ok: false, description: 'credential' }))
   assert.doesNotMatch((await failure.notify(event)).results.telegram.error, /credential/)
+})
+
+test('QQ 投递没有收到回执时不重复发送；其他目标照常投递', async () => {
+  const received = []
+  const n = notifier(noticeConfig({ qqbot: { enabled: true, appId: 'app', clientSecret: 'secret', openId: 'user', groupOpenId: 'group' } }), async (url) => {
+    if (url.includes('getAppAccessToken')) return response(200, { access_token: 'token', expires_in: 7200 })
+    if (url.includes('/users/')) { received.push('user'); throw new Error('lost reply') }
+    received.push('group'); return response(200, { id: 'sent' })
+  })
+  const r = await n.notify(event)
+  assert.deepEqual(received, ['user', 'group'])
+  assert.equal(r.results.qqbot.ok, false)
+  assert.equal(r.results.qqbot.targets.user.unknown, true)
+  assert.equal(r.results.qqbot.targets.group.ok, true)
+})
+
+test('QQ 区分明确业务拒绝和 5xx 送达未知', async () => {
+  for (const [first, expectedCalls, unknown] of [[response(200, { errcode: 22009 }), 2, false], [response(503), 1, true]]) {
+    let sends = 0
+    const n = notifier(noticeConfig({ qqbot: { enabled: true, appId: 'app', clientSecret: 'secret', openId: 'user' } }), async (url) => {
+      if (url.includes('getAppAccessToken')) return response(200, { access_token: 'token', expires_in: 7200 })
+      return ++sends === 1 ? first : response(200, { id: 'sent' })
+    })
+    const r = await n.notify(event)
+    assert.equal(sends, expectedCalls)
+    assert.equal(r.results.qqbot.ok, !unknown)
+    assert.equal(Boolean(r.results.qqbot.targets.user.unknown), unknown)
+  }
+})
+
+test('官方渠道实例占位符不泄露网关 URL 路径或凭证，Webhook 事件保持不变', async () => {
+  const sent = {}
+  const n = notifier(noticeConfig({
+    telegram: { enabled: true, botToken: 'T', chatId: 'C' },
+    webhook: { enabled: true, url: 'https://hooks.example' },
+    qqbot: { enabled: true, appId: 'app', clientSecret: 'secret', openId: 'user' },
+  }), async (url, init) => {
+    if (url.includes('getAppAccessToken')) return response(200, { access_token: 'token', expires_in: 7200 })
+    const data = JSON.parse(init.body)
+    if (url.includes('telegram')) sent.telegram = data.text
+    else if (url.includes('/users/')) sent.qq = data.content
+    else sent.webhook = data
+    return response(200, { ok: true })
+  })
+  const instance = 'wss://user:secret@gateway.example:3001/private/path?key=secret#private-fragment'
+  await n.notify({ ...event, instance })
+  assert.equal(sent.telegram, '断开 10001 / 异常掉线 / wss://gateway.example:3001')
+  assert.equal(sent.qq, sent.telegram)
+  assert.equal(sent.webhook.event.instance, instance)
 })
 
 test('可注册自定义渠道，内置渠道之外也能扩展', async () => {

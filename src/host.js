@@ -3418,6 +3418,10 @@ export function apply(ctx, opts = {}) {
         if (panelBlocked(req, res)) return undefined
         if (!opts.skipHostCheck && adminHostBlocked(req, res)) return undefined // DNS rebinding 防护（含 GET）
         if (csrfBlocked(req, res)) return undefined
+        if (opts.method && req.method !== opts.method) {
+          res.setHeader('Allow', opts.method)
+          return send(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: `仅支持 ${opts.method}` })
+        }
         if (trace) recordPanelTiming(path, res, trace)
         return handler(req, res)
       }, opts.serverTiming)
@@ -4652,6 +4656,7 @@ export function apply(ctx, opts = {}) {
     }
     mergedNext.ownerPrimary = { ...mergedNext.ownerPrimary, fallbackOrder: order.list }
     setConfig(mergedNext, '/save')
+    if (binding != null) qqBindingManager.consume(binding.id)
     // committed/unchanged 分类必须在提交之后：commitConfig 返回新的归一化对象（变化时），
     // 逐字段对比 before（提交前）与 cfg（提交后）——真写了的进 committedPaths，
     // 显式提交但值相同（含 mergeFromPanel 归一化后等值）的进 unchangedPaths（草稿别一直标脏）。
@@ -4723,7 +4728,7 @@ export function apply(ctx, opts = {}) {
     } catch (error) {
       return { ok: false, message: '测试通知发送失败：' + (error && error.message ? error.message : error), result: null }
     }
-  })
+  }, { method: 'POST' })
 
   // QQ 官方 Bot OpenID 绑定：C2C / 群 OpenID 只能从 QQ 网关事件中被动获取。
   route('/panel/qq-bind/start', async (req) => {
@@ -4736,6 +4741,7 @@ export function apply(ctx, opts = {}) {
         : cfg
       const qq = draftCfg.qqDisconnectNotice?.channels?.qqbot || {}
       const result = qqBindingManager.start({
+        id: body.id,
         type,
         appId: qq.appId,
         clientSecret: qq.clientSecret,
@@ -4746,23 +4752,23 @@ export function apply(ctx, opts = {}) {
     } catch (error) {
       return { ok: false, message: '启动绑定失败：' + (error && error.message ? error.message : error) }
     }
-  })
+  }, { method: 'POST' })
 
   route('/panel/qq-bind/status', async (req) => {
     let id = ''
     try { id = new URL(req.url, 'http://x').searchParams.get('id') || '' } catch (error) {}
     return qqBindingManager.status(id)
-  })
+  }, { method: 'GET' })
 
   route('/panel/qq-bind/confirm', async (req) => {
     const body = await readBody(req)
     return qqBindingManager.confirm(body.id, body.candidateOpenId)
-  })
+  }, { method: 'POST' })
 
   route('/panel/qq-bind/cancel', async (req) => {
     const body = await readBody(req)
     return qqBindingManager.cancel(body.id)
-  })
+  }, { method: 'POST' })
 
   route('/debug/session', async () => {
     try {

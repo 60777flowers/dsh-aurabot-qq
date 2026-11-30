@@ -116,6 +116,24 @@ test('取消发生在 token 或 gateway REST 等待中时，中止请求且不�
   }
 })
 
+test('已知请求 ID 可以在 start 抵达前撤销；成功待保存的结果也可撤销', async t => {
+  let calls = 0
+  const manager = createQqBindingManager({ fetchImpl: async () => { calls++; return response({}) } })
+  t.after(() => manager.dispose())
+  const id = 'a'.repeat(32)
+  assert.equal(manager.cancel(id).ok, true)
+  assert.equal(manager.start({ id, appId: 'app', clientSecret: 'secret' }).ok, false)
+  assert.equal(calls, 0)
+
+  const bound = await makeManager('user')
+  t.after(() => bound.manager.dispose())
+  bound.socket.message({ op: 0, t: 'C2C_MESSAGE_CREATE', d: { author: { user_openid: 'one' }, content: bound.waiting.code } })
+  const config = { appId: 'app-1', clientSecret: 'secret-1' }
+  assert.equal(bound.manager.matches(bound.started.id, 'user', 'one', config), true)
+  assert.equal(bound.manager.cancel(bound.started.id).binding.openId, '')
+  assert.equal(bound.manager.matches(bound.started.id, 'user', 'one', config), false)
+})
+
 test('活跃任务数有限，终态到期回收，卸载中止所有任务', () => {
   let now = 0
   const manager = createQqBindingManager({ log: {}, now: () => now, fetchImpl: () => new Promise(() => {}) })
