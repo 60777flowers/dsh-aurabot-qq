@@ -6,8 +6,8 @@ import { normalize } from '../src/core/config.js'
 
 const source = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
 const G = '30000003', H = '40000004', P = '50000005'
-function panel() {
-  let loader, cursor = 0, slots = [], draft = normalize({ allow: { groups: [G, H] }, group: { overrides: { [G]: { proactiveEnabled: false } } }, memory: { passiveGroups: [P] } })
+function panel(memory = {}) {
+  let loader, cursor = 0, slots = [], draft = normalize({ allow: { groups: [G, H] }, group: { overrides: { [G]: { proactiveEnabled: false } } }, memory: { passiveGroups: [P], ...memory } })
   // React 的状态属于组件实例；两个分区不能共用一个线性 hooks 数组。
   const frames = new Map(); let frame = 'root', child = 0
   function inFrame(key, fn) {
@@ -46,6 +46,25 @@ function nodes(root) {
 }
 const find = (tree, predicate) => { const n = nodes(tree).find(predicate); assert.ok(n, 'control exists'); return n }
 const text = node => typeof node === 'string' ? node : (node?.children || []).flat(Infinity).map(text).join('')
+
+test('群整理可跟随关闭的默认、单独开启，再恢复默认；选择群不产生设置变更', () => {
+  const p = panel({ groupExtractionDefault: 'off' }), before = structuredClone(p.draft)
+  const control = n => n.props['aria-label'] === `群 ${G} 长期记忆整理`
+  assert.match(text(find(p.render(), control)), /跟随默认：不整理/)
+  assert.deepEqual(p.draft, before)
+  const choose = label => {
+    find(p.render(), control).props.onClick()
+    find(p.render(), n => n.props.role === 'option' && text(n) === label).props.onClick()
+  }
+  choose('整理全部对话')
+  assert.equal(p.draft.memory.groupExtraction[G], 'all')
+  choose('只整理相关对话')
+  assert.equal(p.draft.memory.groupExtraction[G], 'related')
+  choose('不整理')
+  assert.equal(p.draft.memory.groupExtraction[G], 'off')
+  choose('跟随默认：不整理')
+  assert.deepEqual(p.draft, before)
+})
 
 test('按群设置包含仅旁听的群，添加和切换选中项不会开放聊天', () => {
   const p = panel(), before = structuredClone(p.draft)
