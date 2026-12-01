@@ -391,6 +391,29 @@ test('参考图提示追加在本条消息后，不改原消息、不改历史�
   assert.deepEqual(owner.prompt(original, { kind: 'system' }), original)
 })
 
+test('普通聊天不再每轮固定塞绘图说明，只有图片时只补编号', t => {
+  sandbox(t)
+  const { prompt } = drawTool(config())
+  const plain = [{ type: 'text', text: '今天中午吃什么' }]
+  assert.deepEqual(prompt(plain, privateChat), plain)
+  const animation = [{ type: 'text', text: '晚上看动画片' }]
+  assert.deepEqual(prompt(animation, privateChat), animation)
+  const imageOnly = [{ type: 'text', text: '这张图挺好看' }, { type: 'image', attachment: 'test-image' }]
+  const imageOut = prompt(imageOnly, privateChat)
+  assert.equal(imageOut.some((block) => block.text?.includes('新画以请求者')), false, '普通看图不追加绘图指令')
+  assert.deepEqual(imageOut, imageOnly)
+})
+
+test('无图但有绘图意图时仍追加参考图约束', t => {
+  sandbox(t)
+  const { prompt } = drawTool(config())
+  const draw = [{ type: 'text', text: '帮我画一张蓝色鲸鱼' }]
+  const out = prompt(draw, privateChat)
+  assert.match(out.at(-1).text, /新画以请求者指定的人物或作品为准/)
+  const change = [{ type: 'text', text: '把这张改成水彩风' }]
+  assert.match(prompt(change, privateChat).at(-1).text, /新画以请求者指定的人物或作品为准/)
+})
+
 const sendReference = (hub, mid, buffers, user = OWNER, group = '123') => hub.onMessage({
   message_type: group ? 'group' : 'private', self_id: BOT, user_id: user, sender: { nickname: '测试' },
   ...(group ? { group_id: group } : {}), message_id: mid,

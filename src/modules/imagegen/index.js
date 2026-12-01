@@ -146,16 +146,26 @@ export default {
       try { if (external && external.ready && external.ready()) return true } catch (error) {}
       return false
     }
+    // 只在本轮确实有图或像在要求画图时追加说明；普通聊天不要每轮塞固定大段。
+    const wantsDrawing = (content) => {
+      const text = content.filter((block) => block.type === 'text').map((block) => block.text || '').join('\n')
+      return /(?:绘图|画图|画画|画一|画个|画张|画幅|画成|画出|画风|画师|画作|改图|重画|再画|照着|参考图|修图|p图|头像|立绘|插画|自画|生成.{0,6}图|图片.{0,6}(?:改|修|参考)|(?:改|修|重做|重新|换成|把).{0,12}(?:这张|那张|图|画|照片|头像)|(?<![动漫画])画)/i.test(text)
+    }
+    const drawHint = '新画以请求者指定的人物或作品为准，旁人的图片只是聊天背景，不把其中的人物或外形写进新画。对方要照某张图画或修改它时，优先用目标图旁的 msg 编号；没有编号才用明确指向目标的 quote/last。要改的原图不明确或缺失时，请对方引用它，不能省略参考图生成一张新图来代替。'
     // 编号只指向已收到的短期缓存，不另建图库、不抓取模型提供的消息 ID。
     api.on?.('prompt', (content, { chat }) => {
       if (chat.kind === 'system' || !canDraw()) return content
       const recent = hub.recentMedia?.(chat.chatId) || []
+      const hasImage = content.some((block) => block.type === 'image')
+      const drawIntent = wantsDrawing(content)
+      if (!hasImage && !drawIntent) return content
       const labeled = content.flatMap((block) => {
         if (block.type !== 'image') return [block]
         const item = recent.find((x) => /^-?[1-9]\d*$/.test(x.messageId || '') && block.name === `qqref-${x.messageId}-${x.imageIndex}`)
         return item ? [{ type: 'text', text: `【聊天图片 msg:${item.messageId}:${item.imageIndex}，发送者 QQ ${item.userId}】` }, block] : [block]
       })
-      return [...labeled, { type: 'text', text: '新画以请求者指定的人物或作品为准，旁人的图片只是聊天背景，不把其中的人物或外形写进新画。对方要照某张图画或修改它时，优先用目标图旁的 msg 编号；没有编号才用明确指向目标的 quote/last。要改的原图不明确或缺失时，请对方引用它，不能省略参考图生成一张新图来代替。' }]
+      // 图片只是聊天背景时只补编号，不追加绘图指令；真正要画/改时再给完整约束。
+      return drawIntent ? [...labeled, { type: 'text', text: drawHint }] : labeled
     })
     api.tool(({ chat, sessionId }) => ((chat.kind !== 'system' && canDraw()) ? defineTool({
       name: 'draw_image',
