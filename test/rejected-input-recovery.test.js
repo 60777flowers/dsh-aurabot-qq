@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import module, { isInputRejection, rejectedInputPlan, withdrawRejectedInput } from '../src/modules/image-recovery/index.js'
 const user=(seq,kind='aurabot')=>({seq,type:'user/message',data:{id:'u'+seq,role:'user',source:{kind},content:[{type:'text',text:'INPUT_'+seq}]}})
 const start=(seq,turn=1)=>({seq,type:'turn/start',data:{turn}})
-const failure=(seq,turn=1)=>({seq,type:'turn/end',data:{turn,reason:{kind:'error',error:{code:'INVALID_REQUEST',message:'(HTTP 400, SensitiveContentDetected)'}}}})
+const failure=(seq,turn=1,message='(HTTP 400, SensitiveContentDetected)')=>({seq,type:'turn/end',data:{turn,reason:{kind:'error',error:{code:'INVALID_REQUEST',message}}}})
 const base=()=>[user(0),{seq:1,type:'assistant/message',data:{turn:0,message:{role:'assistant',content:[{type:'text',text:'OLD_OK'}]}}},start(2),user(3),user(4,'time-context'),failure(5)]
 function fixture(events=base(),{owned=true,observeWait}={}) {
  const listeners=new Map(),disposers=[],batches=[],discarded=[],logs=[]
@@ -57,6 +57,31 @@ test('cold resume withdraws trailing repeated rejections and preserves the new t
  await f.dispatch('agent/pre-step',{agent:{session:f.session}},async()=>({kind:'enter'}))
  assert.deepEqual(f.discarded.map(e=>e.seq),[3,4,7]);assert.ok(f.nodes.includes(10));assert.ok(f.nodes.includes(0));assert.equal(f.batches.length,2)
  const count=f.counts().released;await f.dispatch('agent/pre-step',{agent:{session:f.session}});assert.equal(f.counts().released,count);f.stop()
+})
+test('mixed moderation codes recover an earlier missed turn after the latest was already withdrawn',async()=>{
+ const events=base();events[5]=failure(5,1,'(HTTP 400, sensitive)')
+ events.push(start(6,2),user(7),failure(8,2))
+ const f=fixture(events),snapshot=structuredClone(events)
+ await withdrawRejectedInput(f.api,f.session,f.events,events[8])
+ f.events.push(start(10,3),user(11));f.nodes.push(11)
+ await f.dispatch('agent/pre-step',{agent:{session:f.session}})
+ assert.deepEqual(f.discarded.map(e=>e.seq),[7,3,4])
+ assert.ok(f.nodes.includes(0)&&f.nodes.includes(1)&&f.nodes.includes(11))
+ assert.deepEqual(f.events.slice(0,snapshot.length),snapshot)
+ assert.equal(f.batches.length,2)
+ f.stop()
+})
+test('sensitive rejection with partial reasoning or tool output is never withdrawn',()=>{
+ for(const e of [
+  {seq:5,type:'assistant/message',data:{turn:1}},
+  {seq:5,type:'tool/result',data:{turn:1}},
+  {seq:5,type:'assistant/attempt',data:{stream:[{chunk:{type:'reasoning-delta',text:'partial'}}]}},
+ ]) {
+  const end=failure(6,1,'(HTTP 400, sensitive)')
+  const f=fixture([...base().slice(0,-1),e,end])
+  assert.equal(rejectedInputPlan(f.session,f.events,end),null)
+  f.stop()
+ }
 })
 test('no automatic rollback after assistant output, tool execution or partial streaming',()=>{
  for(const e of [

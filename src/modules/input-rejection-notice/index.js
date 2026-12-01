@@ -5,11 +5,11 @@ export function isInputRejection(event) {
   if (event?.type !== 'turn/end' || reason?.kind !== 'error') return false
   const error = reason.error || reason.failure
   return ['INVALID_REQUEST', 'PI_AI_ERROR'].includes(error?.code) &&
-    /\bSensitiveContentDetected\b/.test(error.message || '')
+    /\bSensitiveContentDetected\b|\(HTTP\s+400\s*,\s*sensitive\s*\)|\(safety filter:\s*sensitive\s*\)/i.test(error.message || '')
 }
 
 export default {
-  id: 'input-rejection-notice', name: '连续输入拒绝提醒', version: '1.0.0', api: 1,
+  id: 'input-rejection-notice', name: '连续输入拒绝提醒', version: '1.0.1', api: 1,
   description: '聊天连续被网关拒绝时提醒主人，不删除历史或自动重试',
   setup(api) {
     const { hub, resolveOwnerRoute } = api.core
@@ -36,7 +36,7 @@ export default {
         const route = resolveOwnerRoute?.({ purpose: 'notice' })
         if (route?.blocked || !route?.chatId) return
         const label = chatId.startsWith('group:') ? '群 ' : '私聊 '
-        const sent = await api.sendText(route.chatId, `${label}${chatId.split(':')[1]} 连续两轮被网关拒绝（SensitiveContentDetected），后续消息也可能受旧历史影响。可在 Aurabot 中重开这个聊天，旧对话仍可查看；如果新对话也被拒，需要检查当前输入或网关规则。没有自动重试或删除消息。`)
+        const sent = await api.sendText(route.chatId, `${label}${chatId.split(':')[1]} 连续两轮被网关内容审核拒绝，后续消息也可能受旧历史影响。可在 Aurabot 中重开这个聊天，旧对话仍可查看；如果新对话也被拒，需要检查当前输入或网关规则。没有自动重试或删除消息。`)
         if (sent === null || sent === false) return
         notified++
       }).catch(() => { if (!stopped) api.log.warn('连续输入拒绝提醒未送达，请在日志中检查故障聊天。') })

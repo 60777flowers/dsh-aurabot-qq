@@ -55,7 +55,7 @@ export function isInputRejection(event) {
   const error = reason?.error || reason?.failure
   return event?.type === 'turn/end' && reason?.kind === 'error' &&
     ['INVALID_REQUEST', 'PI_AI_ERROR'].includes(error?.code) &&
-    /\bSensitiveContentDetected\b/.test(error.message || '')
+    /\bSensitiveContentDetected\b|\(HTTP\s+400\s*,\s*sensitive\s*\)|\(safety filter:\s*sensitive\s*\)/i.test(error.message || '')
 }
 
 export function rejectedInputPlan(session, events, failure) {
@@ -156,7 +156,7 @@ function inputRecovery(api, query) {
 }
 
 export default {
-  id: 'image-recovery', name: '图片上下文恢复', version: '1.1.0', api: 1,
+  id: 'image-recovery', name: '图片上下文恢复', version: '1.1.1', api: 1,
   description: '图片被拒时保留文字；整轮输入被拒时保留原记录，让新消息继续对话',
   setup(api) {
     const query = api.dsh.get('sessionQuery')
