@@ -61,7 +61,7 @@ const HELPER_USER_RE = /^[\w.-]{1,64}$/
 
 /** 导出仅供测试：直接验证助手环境变量的构造与用户名回落。 */
 export function gitEnv(token, username = '') {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_COUNT: '1' }
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_COUNT: '2' }
   // Windows 的 NUL 路径不能交给 git 的 GIT_CONFIG_GLOBAL；非 Windows 才屏蔽系统/全局配置。
   if (process.platform !== 'win32') env.GIT_CONFIG_GLOBAL = devNull
   // 新仓库没有本地身份；不依赖用户全局 git 配置，否则 Windows 上 commit 会报 Author identity unknown。
@@ -72,9 +72,15 @@ export function gitEnv(token, username = '') {
   env.AURABOT_GITEE_TOKEN = token
   // Gitee 的 HTTPS 认证需要「用户名:私人令牌」的 Basic；用户名不合法时用 oauth2 占位。
   const user = HELPER_USER_RE.test(String(username)) ? String(username) : 'oauth2'
+  // 两段式：空值先把继承来的 helper 链清空（Windows 全局常配 manager/store，认证成功后会把
+  // 私人令牌缓存到系统凭据库），再挂内联助手；顺序不能反。
   env.GIT_CONFIG_KEY_0 = 'credential.helper'
+  env.GIT_CONFIG_VALUE_0 = ''
+  env.GIT_CONFIG_KEY_1 = 'credential.helper'
   // 助手脚本只 echo 用户名与从环境变量读的密码，令牌原文不出现在这段脚本里。
-  env.GIT_CONFIG_VALUE_0 = `!echo "username=${user}"; echo "password=$AURABOT_GITEE_TOKEN"`
+  // git 调用 shell 型 helper 时会把 get/erase 追加到命令末尾；一行式末尾直接收在 echo 上会让
+  // 最后一行输出变成 `password=<token> get`，凭据解析失败（Gitee 401）。用函数汇总、忽略参数。
+  env.GIT_CONFIG_VALUE_1 = `!f() { echo "username=${user}"; echo "password=$AURABOT_GITEE_TOKEN"; }; f`
   return env
 }
 
