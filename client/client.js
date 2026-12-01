@@ -1945,7 +1945,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       // 头像墙每天换一个查询参数，避免浏览器/CDN 按 3 天缓存卡住不更新
       const wallSrc = 'https://contrib.rocks/image?repo=aureth-labs/dsh-aurabot-qq&v=' + new Date().toISOString().slice(0, 10)
       const kv = (rows) => h('div', { className: 'ab-kv' }, rows.flatMap(([k, v]) => [h('span', { key: k }, k), h('span', { key: k + '-v' }, v)]))
-      const copyGroup = (e) => { try { navigator.clipboard.writeText('1130575035'); e.target.textContent = '已复制'; setTimeout(() => { e.target.textContent = '复制' }, 1500) } catch (error) {} }
+      const qqGroup = '1129642702'
+      const copyGroup = (e) => { try { navigator.clipboard.writeText(qqGroup); e.target.textContent = '已复制'; setTimeout(() => { e.target.textContent = '复制' }, 1500) } catch (error) {} }
       // 核心开发者：仓库创建者 + 两位主要贡献者（只展示头像与名字，不标具体模块）
       const devs = ['accomplish07zrh-eng', 'baihengaead', 'RookieApe-tao']
       const dev = (n) => h('div', { key: 'dev-' + n, className: 'ab-dev' },
@@ -1957,8 +1958,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h('summary', null, title, h('i', { className: 'chev', 'aria-hidden': true }, '▶')),
         h('div', { className: 'inner' }, children))
       return h('div', { className: 'ab-grid' },
-        h(Card, { className: 'ab-about-lead', title: 'Aurabot · 住在 QQ 里的 AI 伙伴「大肥鱼」🐟', desc: 'v' + st.version + ' · 面板 API v' + (st.apiVersion || '?') },
-          h('p', null, '一个 DeepSeek Harness 插件，由 aureth-labs 组织维护，经 SnowLuma（OneBot v11 网关）接入 QQ。聊天、语音、表情包、日记这些是插件自带的本事；桌宠、抖音、小黑盒、群管这些本事在「模块市场」一键安装，模块本体都在模块仓库里，也可以自己写。'),
+        h(Card, { className: 'ab-about-lead', title: 'Aurabot · 住在聊天软件里的 AI 伙伴「大肥鱼」🐟', desc: 'v' + st.version + ' · 面板 API v' + (st.apiVersion || '?') },
+          h('p', null, '一个 DeepSeek Harness 插件，由 aureth-labs 组织维护，支持 QQ（SnowLuma / OneBot v11）、QQ 官方机器人、飞书、微信 ClawBot、企业微信、钉钉及通用桥多平台接入，共用同一套人格、心情、记忆与工具，并支持主人多平台共享私聊。聊天、语音、表情包、生图、日记、群管等为内置能力；桌宠、抖音、小黑盒等更多扩展可在「模块市场」一键安装，模块本体托管在模块仓库中，也可以自己编写扩展。'),
           h('div', { className: 'ab-flex', style: { marginTop: 14 } },
             h('a', { key: 'repo', className: 'ab-btn sm', href: repo, target: '_blank', rel: 'noreferrer' }, 'GitHub 主仓库'),
             h('a', { key: 'mods', className: 'ab-btn sm', href: mods, target: '_blank', rel: 'noreferrer' }, '模块仓库'),
@@ -1968,7 +1969,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         ),
         h(Card, { className: 'ab-about-lead', title: '加入我们', desc: '交流、报 bug、提代码都在这儿。' },
           h('div', { className: 'ab-flex', style: { flexWrap: 'wrap', gap: 12 } },
-            h('span', { key: 'qq', className: 'ab-about-chip' }, 'QQ 交流群 ', h('b', null, '1130575035'),
+            h('span', { key: 'qq', className: 'ab-about-chip' }, 'QQ 交流群 ', h('b', null, qqGroup),
               h('button', { key: 'cp', type: 'button', className: 'ab-btn sm', onClick: copyGroup }, '复制')),
             h('a', { key: 'issue', className: 'ab-btn sm', href: repo + '/issues', target: '_blank', rel: 'noreferrer' }, '报 bug / 提需求'),
             h('a', { key: 'pr', className: 'ab-btn sm', href: repo + '/pulls', target: '_blank', rel: 'noreferrer' }, '提代码（PR）'),

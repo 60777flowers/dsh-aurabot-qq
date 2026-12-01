@@ -48,3 +48,11 @@ test('面板源码契约：「关于」页是只读的，不走任何写接口',
   assert.ok(!body.includes("post('/"), '「关于」页不该有任何写请求')
   assert.ok(!body.includes('savePet('), '「关于」页不该保存配置')
 })
+
+test('面板源码契约：「关于」页展示多平台插件描述与当前 QQ 交流群号', () => {
+  assert.ok(src.includes("title: 'Aurabot · 住在聊天软件里的 AI 伙伴「大肥鱼」🐟'"), '标题需体现多平台聊天软件定位')
+  assert.ok(src.includes('支持 QQ（SnowLuma / OneBot v11）、QQ 官方机器人、飞书、微信 ClawBot、企业微信、钉钉及通用桥多平台接入'), '插件描述需覆盖当前支持的多平台')
+  assert.ok(src.includes('聊天、语音、表情包、生图、日记、群管等为内置能力'), '群管已内置，应在内置能力中列出')
+  assert.ok(src.includes("const qqGroup = '1129642702'"), '交流群号应更新为 1129642702')
+  assert.ok(!src.includes('1130575035'), '旧交流群号 1130575035 不应残留')
+})
