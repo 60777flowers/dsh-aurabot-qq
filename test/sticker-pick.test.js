@@ -95,6 +95,12 @@ test('全都偷：不用她同意，看到就收（也不给她提示）', async
   assert.doesNotMatch(String(fake.turns.at(-1).userText), /collect_sticker/, 'auto 模式不该再给提示')
 })
 
+test('共享会话入口也携带「她挑」提示，不再被 queueShared 丢掉', async () => {
+  const src = readFileSync(new URL('../src/chat/hub.js', import.meta.url), 'utf8')
+  assert.match(src, /queueShared\(\{[^}]*stickerPick/s, '共享队列必须携带 stickerPick')
+  assert.match(src, /task\.stickerPick\s*\?[\s\S]{0,80}stickerHint\(task\.stickerPick\)/s, '共享内容必须补 stickerHint')
+})
+
 test('拿不到了：没这张编号时给个说法，不报错', async () => {
   const r = await api.hub.stickerOf !== undefined
   assert.ok(typeof api.hub.stickerOf === 'function', 'hub 应该导出 stickerOf')

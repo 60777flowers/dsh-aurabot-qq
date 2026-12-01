@@ -2650,9 +2650,12 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         prepared.hookRan = true
         return out
       }
+      const content = task.stickerPick
+        ? [...task.content, { type: 'text', text: stickerHint(task.stickerPick) }]
+        : task.content
       const res = await preparePromptContent({
         chat: task.chat,
-        content: task.content,
+        content,
         sessionId: turn.branch.sessionId,
         senderId,
         userText: task.userText,
@@ -6539,7 +6542,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       return settleFiltered('cancelled')
     }
     const scope = (!gw || deferredHandover) && sharedRouting(chat, ingress)
-    if (scope) return queueShared({ scope, chat, ingress, wantVoice, content, userText: text, fallback: ordinary })
+    // 共享会话绕过了 enqueue/flush，必须在 task 里带上「她挑」提示；否则
+    // collect_sticker 工具仍可见，但模型收不到“这轮有表情、可以收”的轻提示。
+    if (scope) return queueShared({ scope, chat, ingress, wantVoice, content, userText: text, stickerPick, fallback: ordinary })
     return ordinary()
   }
 
