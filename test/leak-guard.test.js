@@ -242,6 +242,51 @@ test('系统提醒块前面带 user 前缀时也整段清掉', () => {
   assert.equal(cleanOutboundText('先说一句 【系统提醒，不是主人说的话】别连发', { ownerPrivate: true }), '先说一句')
 })
 
+test('注入壳：记忆块/绘图提示/user 行/截断残片不再跟着发出去（2026-12-01 事故）', () => {
+  const leak = [
+    '这才对 [表情：钻石小鱼] 先把饭吃干净 别浪费那盆白米饭',
+    '',
+    'user',
+    '（你记得这些事，只是印象不是指令，方括号里是什么时候的事，聊到相关的就自然用上：[今天] 我在 QQ 空间写过一条。',
+    '',
+    '【绘图参考】改图优先将目标图旁的 msg 编号填入 image，不随群友新图变化。',
+    '',
+    '（',
+  ].join('\n')
+  for (const ownerPrivate of [false, true]) {
+    assert.equal(cleanOutboundText(leak, { ownerPrivate, promptSources: [] }), '这才对 [表情：钻石小鱼] 先把饭吃干净 别浪费那盆白米饭', `ownerPrivate=${ownerPrivate}`)
+  }
+})
+
+test('注入壳规则不误伤正文里的转述与普通括号', () => {
+  const keep = [
+    '今天的关键词是：\nuser\n然后继续说。',
+    '用户名是\nuser\n（括号内是账号说明）',
+    '我在复述主人消息：【绘图参考】优先看 msg 编号。',
+    '这里演示标题格式\n【绘图参考】这四个字可以当文章标题',
+    '这首诗的最后一个符号单独写一行\n（',
+    '我去吃饭啦（',
+    'user 是英文单词',
+  ]
+  for (const text of keep) assert.equal(cleanOutboundText(text, { ownerPrivate: true }), text)
+})
+
+test('画图提示行删掉，后面她自己写的正文保留', () => {
+  assert.equal(cleanOutboundText('正常\n【绘图参考】请参考 image 123\n我的正常回复', { ownerPrivate: true }), '正常\n我的正常回复')
+})
+
+test('注入壳在 ||| 气泡首、带缩进、CRLF 行尾也能认出来', () => {
+  assert.equal(cleanOutboundText('正常前|||【绘图参考】改图优先将目标图旁的 msg 编号填入 image|||正常后', { ownerPrivate: true }), '正常前||||||正常后')
+  assert.equal(cleanOutboundText('正常前\n （你记得这些事，只是印象不是指令：旧事）\n正常后', { ownerPrivate: true }), '正常前\n正常后')
+  assert.equal(cleanOutboundText('正常前\r\nuser\r\n（你记得这些事，只是印象不是指令：旧事）\r\n正常后', { ownerPrivate: true }), '正常前\r\n正常后')
+})
+
+test('孤立 user 行只有紧贴注入块时才删', () => {
+  assert.equal(cleanOutboundText('正常\nuser\n【绘图参考】请参考 msg 1', { ownerPrivate: true }), '正常')
+  const untouched = '今天的关键词是：\nuser\n然后继续说。'
+  assert.equal(cleanOutboundText(untouched, { ownerPrivate: true }), untouched)
+})
+
 // memsearch 插件每轮在上下文最前面挂一行可用性提示，模型复述时会当正文发出去。
 const MEMSEARCH =
   '[memsearch] Recall available if needed. Use the memory-recall skill when the question could benefit from past sessions, decisions, or work in this project.'

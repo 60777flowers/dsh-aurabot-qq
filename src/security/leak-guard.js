@@ -253,6 +253,125 @@ export function memoryPromptRanges(text, { toEndOfText = false } = {}) {
 /** DSH 给模型的图片句柄（#518）：Image "名字" (sha256:...) ; request preview WxHpx.
  * 以及紧随其后的 Normalized copy 路径。模型复读时会把真实附件路径/哈希带出来。
  * 不要求行首（正文中间、前导空格都可能），但遇到 ||| 气泡分隔就停，别吞正常回复。 */
+// ─── 注入壳（2026-12-01 私聊事故）──────────────────────────────────────────
+// 插件/模块每轮拼进消息的提示块不是「提示词复读」，也不在 fingerprint 来源里；
+// 主人私聊的复读豁免只该保护人格/规则正文，不该放过这些外壳。
+// 只收高置信形态，宁可少删也不误删正文：
+//   1. 既有注入壳 memoryPromptRanges（行首/气泡首开始，允许缩进；闭合就整块删，未闭合删到结尾）
+//   2. 画图模块追加的【绘图参考】行（内容像指令才算）
+//   3. 模型抄块前带的孤立 user 行（只有紧挨着已识别注入块才删）
+//   4. 被 500 字上限截断、独占一行只剩开括号的残片（且本消息已识别到注入块）
+
+/** 所在行的行首下标（消息开头或换行之后）。 */
+function lineStartOf(text, index) {
+  const nl = text.lastIndexOf('\n', Math.max(0, index - 1))
+  return nl < 0 ? 0 : nl + 1
+}
+
+/** 从行首到 index 之间是不是只有缩进/空白。 */
+function onlyIndentBefore(text, index) {
+  return /^[ \t]*$/.test(text.slice(lineStartOf(text, index), index))
+}
+
+/** 一条注入块从哪开始：行首（允许缩进）或 ||| 气泡开头。返回删除起点，不像块首返回 -1。 */
+function blockLineStart(text, index) {
+  const lineStart = lineStartOf(text, index)
+  const before = text.slice(lineStart, index)
+  const lastPipe = before.lastIndexOf('|||')
+  if (lastPipe >= 0) return /^[ \t]*$/.test(before.slice(lastPipe + 3)) ? lineStart + lastPipe + 3 : -1
+  return /^[ \t]*$/.test(before) ? lineStart : -1
+}
+
+/** 这个开括号有没有配对的闭括号。 */
+function hasClosingParen(text, open) {
+  let depth = 0
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '（' || text[i] === '(') depth++
+    else if (text[i] === '）' || text[i] === ')') {
+      depth--
+      if (depth === 0) return true
+    }
+  }
+  return false
+}
+
+/** 从命中短语往前找配对的开括号；找不到返回 -1。 */
+function openParenBefore(text, index) {
+  let depth = 0
+  for (let i = index; i >= 0; i--) {
+    const ch = text[i]
+    if (ch === '）' || ch === ')') depth++
+    else if (ch === '（' || ch === '(') {
+      if (depth === 0) return i
+      depth--
+    }
+  }
+  return -1
+}
+
+/** 块删完后的空行一起吃掉，避免在正文中间留下多余空行。 */
+function eatNewlines(text, end) {
+  let i = end
+  while (i < text.length && (text[i] === '\n' || text[i] === '\r')) i++
+  return i
+}
+
+/** 两段区间之间是不是只有空白/气泡分隔（判断 user 行是否紧贴注入块）。 */
+function onlyGap(text, from, to) {
+  return /^[\s|]*$/.test(text.slice(from, to))
+}
+
+/** 【绘图参考】行看起来像画图模块追加的指令，而不是她顺口提到的四个字。 */
+const DRAW_INSTRUCTION = /(?:msg|image|改图|目标图|参考图|编号)/
+
+/**
+ * 结构性注入壳的删除区间。只认高置信形态，宁可少删也不误删正文。
+ */
+export function injectedBlockRanges(text) {
+  const raw = String(text ?? '')
+  const ranges = []
+
+  // 1) 既有注入壳：行首/气泡首、允许缩进；闭合就整块删，未闭合就删到结尾（截断消息后半段只可能是注入内容）。
+  for (const r of memoryPromptRanges(raw)) {
+    const start = blockLineStart(raw, r.start)
+    if (start < 0) continue
+    let end = r.end
+    if (end >= raw.length) {
+      const open = openParenBefore(raw, Math.min(r.start + 1, raw.length - 1))
+      end = open >= 0 && hasClosingParen(raw, open) ? raw.length : raw.length
+    }
+    ranges.push({ start, end: eatNewlines(raw, end) })
+  }
+
+  // 2) 【绘图参考】行：行首/气泡首，内容像指令才删；删到行尾或气泡分隔为止。
+  for (const m of raw.matchAll(/【绘图参考】[^\n]*/g)) {
+    if (!DRAW_INSTRUCTION.test(m[0])) continue
+    const start = blockLineStart(raw, m.index)
+    if (start < 0) continue
+    let end = m.index + m[0].length
+    const bubble = raw.slice(m.index, end).indexOf('|||')
+    if (bubble >= 0) end = m.index + bubble
+    ranges.push({ start, end: eatNewlines(raw, end) })
+  }
+
+  // 3) 孤立 user 行：只有紧贴已识别注入块（中间最多空白/换行/气泡分隔）才删。
+  for (const m of raw.matchAll(/^[ \t]*(?:user|User|USER)[ \t]*[:：]?[ \t]*\r?$/gm)) {
+    const lineStart = m.index
+    const lineEnd = m.index + m[0].length
+    const touchesNext = ranges.some((r) => r.start >= lineEnd && onlyGap(raw, lineEnd, r.start))
+    const touchesPrev = ranges.some((r) => r.end <= lineStart && onlyGap(raw, r.end, lineStart))
+    if (touchesNext || touchesPrev) ranges.push({ start: lineStart, end: eatNewlines(raw, lineEnd) })
+  }
+
+  // 4) 截断残片：本消息已识别到注入块，且结尾独占一行只剩开括号。
+  if (ranges.length) {
+    const dangling = /\n[ \t]*[（(][ \t]*\r?$/.exec(raw)
+    if (dangling) ranges.push({ start: dangling.index, end: raw.length })
+  }
+
+  return ranges
+}
+
 export function imageHandleRanges(text) {
   const ranges = []
   const raw = String(text ?? '')
