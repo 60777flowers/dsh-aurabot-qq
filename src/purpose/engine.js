@@ -66,6 +66,9 @@ export const DEFAULT_PURPOSE_CONFIG = Object.freeze({
   driveHalfLifeHours: 8,
   // 人格「胆量」：风险全表乘数（1 = 原表；人格卡可覆写）。
   riskScale: 1,
+  // 「星期学习」位移上限（小时）：今天不是主人常回话的日子时最多往后挪多久。
+  // 默认 1 天；0 = 关掉星期学习。#665：不设上限时 30~60 分钟一次的排程会被推到三天后。
+  weekdayMaxShiftHours: 24,
 });
 
 const MINUTE = 60 * 1000;
@@ -185,6 +188,7 @@ export function normalizePurposeConfig(input = {}, { owner = '' } = {}) {
     needRepeatPenalty2: Math.min(1, Math.max(0.3, Number(src.needRepeatPenalty2) || DEFAULT_PURPOSE_CONFIG.needRepeatPenalty2)),
     driveHalfLifeHours: clampInt(src.driveHalfLifeHours, DEFAULT_PURPOSE_CONFIG.driveHalfLifeHours, 1, 72),
     riskScale: Math.min(2, Math.max(0.3, Number(src.riskScale) || 1)),
+    weekdayMaxShiftHours: clampInt(src.weekdayMaxShiftHours, DEFAULT_PURPOSE_CONFIG.weekdayMaxShiftHours, 0, 24 * 7),
   };
 }
 
@@ -412,7 +416,7 @@ export function bestReplyHourShift(at, replyHours = [], { maxShiftMs = 3 * HOUR 
  * 分散度门槛：非零桶 <2 不偏置——样本全挤在一个星期几（某一天聊得特别多）不代表
  * 「主人只在那天回话」，照着偏会把下次主动整整推走一周（2026-11-06 实测踩到）。
  */
-export function bestReplyWeekdayShift(at, replyWeekday = [], { minSamples = 7 } = {}) {
+export function bestReplyWeekdayShift(at, replyWeekday = [], { minSamples = 7, maxShiftMs = 7 * DAY } = {}) {
   const hist = normalizeCounts(replyWeekday, 7);
   const total = hist.reduce((s, v) => s + v, 0);
   if (total < minSamples) return 0;
@@ -422,7 +426,8 @@ export function bestReplyWeekdayShift(at, replyWeekday = [], { minSamples = 7 } 
   if (best <= 0) return 0;
   const cur = hist[new Date(at).getDay()];
   if (cur >= best * 0.5) return 0;
-  for (let add = 1; add <= 7; add += 1) {
+  const reach = Math.min(7, Math.floor(maxShiftMs / DAY));
+  for (let add = 1; add <= reach; add += 1) {
     const t = new Date(at);
     t.setDate(t.getDate() + add);
     if (hist[t.getDay()] >= best * 0.8) return t.getTime() - at;
@@ -445,6 +450,8 @@ export function planNextFire({
   countToday = 0,
   replyHours = [],
   replyWeekday = [],
+  // 沉默（silent）之后不叠加星期学习：沉默只说明那一刻没话可说，不代表「今天不值得找」（#665）。
+  learnWeekday = true,
   random = Math.random,
 } = {}) {
   const min = Math.max(5 * MINUTE, Number(config.gapMinMs) || DEFAULT_PURPOSE_CONFIG.gapMinMs);
@@ -463,8 +470,10 @@ export function planNextFire({
   // 时段学习：主人常在几点回，就往那几点轻推一下（停在安静时段判定之前，之后还会被推离安静）。
   const shift = bestReplyHourShift(at, replyHours);
   if (shift > 0) at += shift;
-  // 星期学习：今天不是主人常回话的日子，就挪到下一个高回流日的同一时刻。
-  const dayShift = bestReplyWeekdayShift(at, replyWeekday);
+  // 星期学习：今天不是主人常回话的日子，就挪到下一个高回流日的同一时刻；
+  // 位移上限看 config.weekdayMaxShiftHours（默认 1 天，0 = 关闭），别把人推到三天后。
+  const weekdayCap = learnWeekday ? Math.max(0, Number(config.weekdayMaxShiftHours ?? DEFAULT_PURPOSE_CONFIG.weekdayMaxShiftHours) || 0) * HOUR : 0;
+  const dayShift = weekdayCap > 0 ? bestReplyWeekdayShift(at, replyWeekday, { maxShiftMs: weekdayCap }) : 0;
   if (dayShift > 0) at += dayShift;
   if (inQuietHours(at, config)) at = quietEndAfter(at, config) + Math.round(random() * 20 * MINUTE);
   return at;
@@ -624,7 +633,7 @@ export function applyPurposeOutcome(state, {
     && Number(state.attempts) < Number(config.maxAttempts);
   state.nextFireAt = retry
     ? now + Math.max(MINUTE, Number(config.retryMs) || DEFAULT_PURPOSE_CONFIG.retryMs)
-    : planNextFire({ now, config, lastRunAt: now, countToday: state.countToday, replyHours: state.replyHours, replyWeekday: state.replyWeekday, random });
+    : planNextFire({ now, config, lastRunAt: now, countToday: state.countToday, replyHours: state.replyHours, replyWeekday: state.replyWeekday, learnWeekday: state.lastOutcome !== 'silent', random });
   prunePurposeState(state, { now, config });
   return state;
 }
