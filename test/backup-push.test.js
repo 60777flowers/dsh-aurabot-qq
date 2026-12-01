@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 let push
 const root = mkdtempSync(join(tmpdir(), 'aurabot-backup-push-'))
@@ -52,22 +52,79 @@ const readGitConfig = (wd) => { try { return readFileSync(join(wd, '.git', 'conf
 
 // #556：真实执行一次内联凭据助手（用真 sh / Windows 用 git 自带 sh），确认 helper 能
 // 从环境变量吐出正确的 username/password——不打网络，只验证助手脚本本身可执行。
-test('#556 凭据助手：env 里有 credential.helper，且助手能从环境变量吐出正确 username/password', async () => {
+test('#556 凭据助手：env 里有 credential.helper，且助手能从环境变量吐出正确 username/password', async (t) => {
   fresh()
   backup('aurabot-backup-20261103-0330.zip')
   await push.pushBackup(remote)
   const env = commands[0].env
   assert.equal(env.GIT_CONFIG_KEY_0, 'credential.helper')
-  assert.ok(env.GIT_CONFIG_VALUE_0.startsWith('!'), '助手必须是 `!` 前缀的 shell 一行式')
+  assert.equal(env.GIT_CONFIG_VALUE_0, '', '要先清空继承的 helper 链')
+  assert.equal(env.GIT_CONFIG_KEY_1, 'credential.helper')
+  assert.ok(env.GIT_CONFIG_VALUE_1.startsWith('!'), '助手必须是 `!` 前缀的 shell 一行式')
   // 真·子进程模拟：跑助手脚本本身，比对它吐出来的凭据（不经 git，不经网络）
   const { execFileSync } = await import('node:child_process')
-  const sh = process.platform === 'win32'
-    ? join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Git', 'bin', 'sh.exe')
-    : '/bin/sh'
-  if (!existsSync(sh)) return // 这台机器没有 git 自带 sh 就跳过真实执行部分（env 断言在上面已完成）
-  const script = env.GIT_CONFIG_VALUE_0.slice(1) // 去掉 `!` 前缀
-  const out = execFileSync(sh, ['-c', script], { env, encoding: 'utf8' })
+  // 找 git 自带的 sh：Program Files、自定义安装（从 git.exe 反推）、常见便携路径都试，
+  // 找不到就显式 skip —— 静默 return 会让这条关键回归在 CI 里等于没跑。
+  const shCandidates = []
+  if (process.platform === 'win32') {
+    for (const base of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
+      if (base) shCandidates.push(join(base, 'Git', 'bin', 'sh.exe'), join(base, 'Git', 'usr', 'bin', 'sh.exe'))
+    }
+    try {
+      for (const line of execFileSync('where', ['git'], { encoding: 'utf8' }).split(/\r?\n/)) {
+        const exe = line.trim()
+        if (!exe) continue
+        const gitRoot = dirname(dirname(exe))
+        shCandidates.push(join(gitRoot, 'bin', 'sh.exe'), join(gitRoot, 'usr', 'bin', 'sh.exe'))
+      }
+    } catch {}
+    shCandidates.push('C:\\git\\bin\\sh.exe', 'C:\\git\\usr\\bin\\sh.exe')
+  } else {
+    shCandidates.push('/bin/sh')
+  }
+  const sh = shCandidates.find((p) => existsSync(p))
+  if (!sh) { t.skip('这台机器没找到 git 自带 sh'); return }
+  const script = env.GIT_CONFIG_VALUE_1.slice(1) // 去掉 `!` 前缀
+  // git 会把 get/erase 追加到 shell 型助手的命令末尾；旧的一行式写法会让最后一行变成
+  // `password=<token> get`，凭据解析失败（Gitee 401）。这里按 git 的调用方式带参执行。
+  const out = execFileSync(sh, ['-c', `${script} get`, `${script} get`], { env, encoding: 'utf8' })
   assert.deepEqual(out.trim().split('\n'), ['username=owner-x', 'password=SECRET_TOKEN_A1'])
+})
+
+test('#556 助手配置顺序：先清空继承的 helper 链，再挂内联助手', () => {
+  const env = push.gitEnv('SECRET_TOKEN_A1', 'a-b.c_d')
+  // Windows 全局常配 manager/store：不先清空的话，认证成功后令牌会被写进系统凭据库。
+  assert.equal(env.GIT_CONFIG_COUNT, '2')
+  assert.equal(env.GIT_CONFIG_KEY_0, 'credential.helper')
+  assert.equal(env.GIT_CONFIG_VALUE_0, '')
+  assert.equal(env.GIT_CONFIG_KEY_1, 'credential.helper')
+  assert.ok(env.GIT_CONFIG_VALUE_1.startsWith('!'))
+})
+
+test('#556 真实 git：全局 store helper 被清空，approve 不会缓存令牌', async (t) => {
+  const { spawnSync } = await import('node:child_process')
+  const probe = spawnSync('git', ['--version'], { encoding: 'utf8' })
+  if (probe.status !== 0) { t.skip('这台机器没有 git'); return }
+  fresh()
+  backup('aurabot-backup-20261103-0330.zip')
+  await push.pushBackup(remote)
+  const dir = mkdtempSync(join(tmpdir(), 'aurabot-cred-'))
+  try {
+    const globalCfg = join(dir, 'global.gitconfig')
+    const storeFile = join(dir, 'credentials')
+    // 模拟 Windows 常见的全局 store helper；没被清空的话，approve 会把密码写进 storeFile。
+    writeFileSync(globalCfg, '[credential]\n\thelper = store --file=' + storeFile.replace(/\\/g, '/') + '\n')
+    const env = { ...commands[0].env, GIT_CONFIG_GLOBAL: globalCfg }
+    const input = 'protocol=https\nhost=gitee.com\nusername=owner-x\npassword=SECRET_TOKEN_A1\n\n'
+    const approve = spawnSync('git', ['credential', 'approve'], { env, input, encoding: 'utf8' })
+    assert.equal(approve.status, 0, approve.stderr)
+    assert.equal(existsSync(storeFile), false, '继承的全局 store helper 没有被清空，令牌被写进了凭据文件')
+    const fill = spawnSync('git', ['credential', 'fill'], { env, input: 'protocol=https\nhost=gitee.com\n\n', encoding: 'utf8' })
+    assert.equal(fill.status, 0, fill.stderr)
+    assert.match(fill.stdout, /password=SECRET_TOKEN_A1/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('#556 令牌不出现在 git spawn 参数，也不出现在任何 GIT_CONFIG_VALUE 里', async () => {
@@ -88,15 +145,15 @@ test('#556 令牌不出现在 git spawn 参数，也不出现在任何 GIT_CONFI
 test('#556 用户名白名单：非法字符回落 oauth2，合法用户名原样拼进助手', () => {
   // 合法：字母数字点下划线连字符，1-64 位
   const okEnv = push.gitEnv('SECRET_TOKEN_A1', 'a-b.c_d')
-  assert.equal(okEnv.GIT_CONFIG_VALUE_0, '!echo "username=a-b.c_d"; echo "password=$AURABOT_GITEE_TOKEN"')
+  assert.equal(okEnv.GIT_CONFIG_VALUE_1, '!f() { echo "username=a-b.c_d"; echo "password=$AURABOT_GITEE_TOKEN"; }; f')
   // 非法（能改 sh 语义的字符、超长、空）一律回落 oauth2，且令牌只进环境变量
   for (const bad of ['a;b', 'a b', '$x', 'a`b', 'x'.repeat(65), '', 'a"b']) {
     const e = push.gitEnv('SECRET_TOKEN_A1', bad)
-    assert.ok(e.GIT_CONFIG_VALUE_0.includes('username=oauth2'), `非法用户名 ${JSON.stringify(bad)} 未回落 oauth2`)
+    assert.ok(e.GIT_CONFIG_VALUE_1.includes('username=oauth2'), `非法用户名 ${JSON.stringify(bad)} 未回落 oauth2`)
     assert.equal(e.GIT_CONFIG_VALUE_0.includes('SECRET_TOKEN_A1'), false)
   }
   // 未传用户名同样回落 oauth2
-  assert.ok(push.gitEnv('SECRET_TOKEN_A1').GIT_CONFIG_VALUE_0.includes('username=oauth2'))
+  assert.ok(push.gitEnv('SECRET_TOKEN_A1').GIT_CONFIG_VALUE_1.includes('username=oauth2'))
 })
 
 test('保留 N 份的淘汰计划：文件夹倒序留前 N 个，非备份文件夹不掺和', () => {
@@ -129,7 +186,7 @@ test('完整推送：init → remote → 校验私有 → ls-remote → add → 
   // 令牌经环境变量 AURABOT_GITEE_TOKEN 喂给内联凭据助手（#556，走 401 challenge），不进命令行
   const env = commands[0].env
   assert.equal(env.GIT_CONFIG_KEY_0, 'credential.helper')
-  assert.equal(env.GIT_CONFIG_VALUE_0, '!echo "username=owner-x"; echo "password=$AURABOT_GITEE_TOKEN"')
+  assert.equal(env.GIT_CONFIG_VALUE_1, '!f() { echo "username=owner-x"; echo "password=$AURABOT_GITEE_TOKEN"; }; f')
   assert.equal(env.AURABOT_GITEE_TOKEN, 'SECRET_TOKEN_A1')
   assert.equal(env.GIT_TERMINAL_PROMPT, '0')
   assert.equal(env.GIT_AUTHOR_NAME, 'Aurabot')
