@@ -34,6 +34,30 @@ export function planDiaryTimes({ timesPerDay, windowStart, windowEnd, minGapMinu
     .map((off) => ((a + off) % 1440 + 1440) % 1440).sort((x, y) => x - y)
 }
 
+/**
+ * 模型偶尔会把这次用的提示词连同聊天片段一起复读进正文（#654：说说正文里出现
+ * 「【写空间日记】现在是 …」「今天你在 QQ 上的聊天片段…」「请用你自己的口吻写…」）。
+ * 提示词是我们刚拼的，原样还留着，就按整段 → 逐行两种粒度删掉；
+ * 模型改了措辞时，再按段落兜底：整段带日记提示词标记的段落一律丢掉。
+ */
+export function stripPromptLeak(text, parts = []) {
+  let out = String(text || '')
+  const swallow = (piece) => {
+    if (!piece) return
+    if (out.includes(piece)) out = out.split(piece).join('')
+  }
+  for (const part of parts) {
+    swallow(String(part || ''))
+    for (const line of String(part || '').split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.length >= 8) swallow(trimmed)
+    }
+  }
+  const leakMark = /【(写空间日记|空间图文日记)】/
+  const blocks = out.split(/\n{2,}/).filter((block) => !leakMark.test(block) && !block.trim().startsWith('今天你在 QQ 上的聊天片段'))
+  return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
 export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, pickImage, composeDiary }) {
   const onebot = createQzoneOneBot({ onebot: rawOnebot, getConfig, log })
   const file = () => dataDir('diary.json')
@@ -163,7 +187,7 @@ export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, p
     return lines.join('\n')
   }
 
-  /** 写一篇并发出去。 */
+/** 写一篇并发出去。 */
   async function writeDiary({ visibility, preview = false } = {}) {
     if (busy) return { ok: false, message: '上一篇还在写' }
     busy = true
@@ -194,14 +218,15 @@ export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, p
       }
       const now = new Date()
       const excerpt = todayExcerpt()
-      const prompt = [
+      const promptParts = [
         `【写空间日记】现在是 ${now.getMonth() + 1} 月 ${now.getDate()} 日 ${now.toTimeString().slice(0, 5)}。`,
         excerpt ? `今天你在 QQ 上的聊天片段（「我」是你自己）：\n${excerpt}` : '今天还没怎么聊天。',
         `请用你自己的口吻写一条 QQ 空间说说，第一人称，${cfg.minChars}~${cfg.maxChars} 个字，像真人随手发的动态：可以写今天发生的小事、心情、想吃的白米饭。`,
         '不要分条、不要 |||、不要 <voice>/<sticker> 标记、不要 Markdown、不要加引号，只输出说说正文本身。',
-      ].join('\n\n')
+      ]
+      const prompt = promptParts.join('\n\n')
       let text = await hub.runSystemTurn('diary', '空间日记', prompt, ...(preview ? [{ noTools: true, key: 'preview' }] : []))
-      text = String(text || '').replace(/\|\|\|/g, ' ').replace(/<[^>]+>/g, '').replace(/^["「“]|["」”]$/g, '').trim()
+      text = stripPromptLeak(String(text || ''), promptParts).replace(/\|\|\|/g, ' ').replace(/<[^>]+>/g, '').replace(/^["「“]|["」”]$/g, '').trim()
       if (text.length > cfg.maxChars + 20) text = text.slice(0, cfg.maxChars + 20)
       if (!text || text === '[沉默]') return { ok: false, message: '她这次没写出来' }
       // 配图：面板「日记配图」开着时，从今天画的图 / 今天收的表情包里挑一张；挑不到就只发文字

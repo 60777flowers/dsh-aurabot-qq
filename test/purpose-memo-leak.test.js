@@ -28,3 +28,22 @@ test('备忘块：删完整段是空白时按沉默处理（返回空串）', ()
   const only = '【目的】无\n【需求】无\n【状态】跳过\n【待续】无'
   assert.equal(cleanOutboundText(only), '')
 })
+
+test('备忘块：写在 <draft> 里时不能连后面的 <say> 正文一起吃（#666）', () => {
+  // 现场原文：模型把备忘写在 <draft> 末尾，正文挂在后面的 <say> 里。
+  // 原来备忘区间一路删到文末，<say> 整段没了，出站只剩半截 <draft>，
+  // anti-ai 按「有 draft 没有完整 say」拦下，主动回合静默、主人什么都收不到。
+  const raw = [
+    '<draft>中午 12:30，正好是吃饭的点。挑那件一直想问的小事…不查岗。',
+    '',
+    '内部备忘：',
+    '【目的】中午搭一句，问他饭爱吃软的还是硬的 【需求】分享/陪',
+    '</draft>',
+    '<say>中午了诶，你吃了没呀',
+    '话说你平常饭喜欢软一点还是硬一点…</say>',
+  ].join('\n')
+  const out = cleanOutboundText(raw, { warn: () => {} })
+  assert.ok(out.includes('<say>中午了诶，你吃了没呀'), `正文被一起吃掉了：${JSON.stringify(out)}`)
+  assert.ok(out.includes('话说你平常饭喜欢软一点还是硬一点'), '正文第二行也要在')
+  assert.ok(!out.includes('【目的】'), '备忘本身仍要删干净')
+})
