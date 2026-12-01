@@ -260,14 +260,25 @@ const POKE_CLOSE_TAG = /[ \t]*<\s*\/\s*poke\s*>[ \t]*/gi
 // 判据要保守：正文里出现 ≥2 个不同备忘头才当备忘块（只出现 1 个可能是真在聊「目的」二字），
 // 命中就从第一个备忘头连到消息末尾整段删（备忘永远在回答末尾）。
 const MEMO_HEADER = /[【\[]\s*(?:目的|需求|情绪|感受|类型|状态|待续|持续)\s*[】\]]/g
+// 备忘块的天然边界：草稿闭合 / 正文开始。模型有时把备忘写在 <draft> 里、
+// 真正的正文放在后面的 <say> 里（#666），一路删到文末会把正文整段吃掉，
+// 出站只剩半截 <draft>，再被 anti-ai 之类按「有 draft 没完整 say」拦掉，主动回合直接静默。
+const MEMO_STOP = /<\s*\/\s*draft\s*>|<\s*say\b/gi
 
-/** 收集目的引擎备忘块的删除区间：≥2 个备忘头时，从第一个头删到末尾；不足 2 个不动。 */
+/** 收集目的引擎备忘块的删除区间：≥2 个备忘头时，从第一个头删到草稿结束或文末；不足 2 个不动。 */
 function memoLeakRanges(raw) {
   const text = String(raw || '')
   const hits = []
   for (const m of text.matchAll(MEMO_HEADER)) hits.push({ start: m.index, end: m.index + m[0].length })
   if (hits.length < 2) return []
-  return [{ start: hits[0].start, end: text.length }]
+  const from = hits[0].start
+  let end = text.length
+  for (const m of text.matchAll(new RegExp(MEMO_STOP.source, 'gi'))) {
+    if (m.index > from) { end = m.index; break }
+  }
+  let cut = end
+  while (cut > from && /\s/.test(text[cut - 1])) cut -= 1
+  return cut > from ? [{ start: from, end: cut }] : []
 }
 
 /** 收集 poke 闭合标签的删除区间；统一出站清洗和 parseReply 共用。 */
