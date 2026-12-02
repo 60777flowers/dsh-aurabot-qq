@@ -340,3 +340,17 @@ test('memsearch 规则不误伤普通聊天和方括号', () => {
     assert.equal(cleanOutboundText(text, { ownerPrivate: true }), text)
   }
 })
+
+test('空间日记的提示词头被续写进正文时删到结尾（#654 兜底）', () => {
+  const leaked = '今天有点累\n【写空间日记】现在是晚上十点，请写一条说说。\n今天你在 QQ 上的聊天片段（「我」是你自己）：\n阿澜好'
+  assert.equal(cleanOutboundText(leaked), '今天有点累')
+  // 只提一句「聊天片段」头，后面同样是内部内容
+  assert.equal(cleanOutboundText('晚安。\n今天你在 QQ 上的聊天片段（「我」是你自己）：\n阿澜早'), '晚安。')
+  // 正文里正常提到这几个字不算复读，不能把整条消息吞掉
+  const normal = '你说的那个【写空间日记】我不太懂'
+  assert.equal(cleanOutboundText(normal), normal)
+})
+
+test('system-reminder 包装块整块删掉，前后的正常话留着', () => {
+  assert.equal(cleanOutboundText('好呀<system-reminder>内部：代号 xyz</system-reminder>我这就来'), '好呀我这就来')
+})
