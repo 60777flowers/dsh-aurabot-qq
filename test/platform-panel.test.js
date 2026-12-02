@@ -14,7 +14,7 @@ test('平台页接上了 TABS、组件表和系统分组', () => {
   assert.ok(client.includes('function Platforms({ st, draft, setDraft, toast, reload, go, openWizard })'), '缺 Platforms 组件')
 })
 
-test('QQ详细设置只从 QQ 卡片进入，更多设置排在安全防护前', () => {
+test('QQ详细设置只从 QQ 卡片进入，更多设置紧跟安全防护', () => {
   assert.ok(!client.includes("{ id: 'connect', label: '连接QQ' }"), '连接页仍是常驻标签')
   assert.ok(client.includes("label: 'QQ详细设置'"), '临时页未改名为 QQ详细设置')
   assert.ok(client.includes("if (tab === 'connect')"), '详细设置页没有临时插入逻辑')
@@ -25,8 +25,8 @@ test('QQ详细设置只从 QQ 卡片进入，更多设置排在安全防护前',
   assert.ok(client.includes("cur.id === 'connect' || last[curGroup.id]"), '导航分组不应记住临时详细设置页')
   assert.ok(client.includes("t.id !== 'connect'"), '重新点系统分组不应自动打开详细设置页')
   assert.ok(client.includes("if (t.id === 'connect') return 0.5"), '详细设置页应排在通讯平台后面')
-  const systemTabs = "tabs: ['platforms', 'model', 'access', 'more-settings', 'security'"
-  assert.ok(client.includes(systemTabs), '更多设置应排在安全防护前')
+  const systemTabs = "tabs: ['platforms', 'model', 'access', 'security', 'more-settings'"
+  assert.ok(client.includes(systemTabs), '更多设置应紧跟安全防护')
   assert.ok(client.includes("right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导')"), '向导按钮未挂到通讯平台')
   assert.ok(!client.includes("right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导') : null }, h(GatewayChoice"), '连接页仍挂着向导按钮')
 })
