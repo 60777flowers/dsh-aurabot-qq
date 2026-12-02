@@ -15,6 +15,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { Script } from 'node:vm'
+import { webcrypto } from 'node:crypto'
 
 const CLIENT = () => readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
 
@@ -63,7 +64,7 @@ function loadPanel() {
   const source = CLIENT()
   const marker = '    exports.apply = apply'
   assert.ok(source.includes(marker), 'client.js 的导出锚点变了，测试要跟着改')
-  const inject = '    exports.panelTest = { AurabotPage, Overview, RecentLogs, TABS, pollPanel, ReplyDraftStatus }\n' + marker
+  const inject = '    exports.panelTest = { AurabotPage, Overview, RecentLogs, TABS, pollPanel, ReplyDraftStatus, DisconnectNotice, Connect }\n' + marker
   const script = new Script(source.replace(marker, inject), { filename: 'client/client.js' })
   const store = new Map()
   const calls = []
@@ -99,6 +100,7 @@ function loadPanel() {
       createElement: () => ({ style: {}, setAttribute() {}, appendChild() {} }), body: { appendChild() {} },
     },
     AbortController,
+    crypto: webcrypto,
     Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : [startedAt + elapsed])) }
       static now() { return startedAt + elapsed }
@@ -168,6 +170,12 @@ function loadPanel() {
 }
 
 const text = (node) => (node == null || node === false || node === true ? '' : typeof node !== 'object' ? String(node) : Array.isArray(node) ? node.map(text).join('') : text(node.children))
+const findMatchingNode = (node, pred) => {
+  if (node == null || typeof node !== 'object') return null
+  if (Array.isArray(node)) { for (const n of node) { const hit = findMatchingNode(n, pred); if (hit) return hit } return null }
+  if (pred(node)) return node
+  return findMatchingNode(node.children, pred)
+}
 
 // ---- ready 分支要用的最小状态 ----
 const PERSONAS = [{ id: 'dafeiyu', name: '大肥鱼', tags: [] }]
@@ -263,6 +271,108 @@ test('AurabotPage 关键页签逐个渲染：概览/连接/人格/聊天/模型/
     assert.ok(tree && typeof tree === 'object' && tree.type, `页签 ${tab} 渲染要返回元素树`)
     assert.ok(text(tree).length > 0, `页签 ${tab} 渲染结果为空，疑似页面级挂载回归`)
   }
+})
+
+test('断联通知页：连接状态卡片有入口，页面渲染渠道 Tab 和断联字段', () => {
+  const p = loadPanel()
+  assert.match(CLIENT(), /断联通知渠道/, '连接状态卡片应有打开断联通知页的按钮')
+  const { tree } = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { enabled: true, template: '', channels: {} } },
+    setDraft: () => {},
+  })
+  const t = text(tree)
+  assert.match(t, /断联通知/)
+  assert.match(t, /Telegram Bot/)
+  assert.match(t, /Webhook/)
+  assert.match(t, /QQ 官方 Bot（QQ 开放平台）/)
+  assert.match(t, /心跳探测/)
+})
+
+test('断联通知配置页：按渠道 Tab 只渲染当前渠道，默认首个已启用', () => {
+  const p = loadPanel()
+  const makeDraft = (channels) => ({ ...minimalDraft, qqDisconnectNotice: { channels } })
+  let page = p.render('DisconnectNotice', {
+    draft: makeDraft({ telegram: { enabled: false }, webhook: { enabled: true }, qqbot: { enabled: false } }),
+    setDraft: () => {},
+    saveChannel: () => {},
+  })
+  let t = text(page.tree)
+  assert.match(t, /Webhook URL/, '默认应选中首个已启用渠道 Webhook')
+  assert.doesNotMatch(t, /Bot Token/, '未选中 Telegram 时不应平铺 Telegram 字段')
+  assert.doesNotMatch(t, /AppID/, '未选中 QQ 官方 Bot 时不应平铺它的字段')
+
+  const p2 = loadPanel()
+  page = p2.render('DisconnectNotice', {
+    draft: makeDraft({ telegram: { enabled: false }, webhook: { enabled: false }, qqbot: { enabled: false } }),
+    setDraft: () => {},
+    saveChannel: () => {},
+  })
+  t = text(page.tree)
+  assert.match(t, /Bot Token/, '没有已启用渠道时应默认选首个 Telegram')
+  assert.doesNotMatch(t, /Webhook URL/, '未选中 Webhook 时不应平铺 Webhook 字段')
+})
+
+test('断联通知配置页：点 Tab 切换到目标渠道，且切换不丢草稿', () => {
+  const p = loadPanel()
+  const draft = { ...minimalDraft, qqDisconnectNotice: { channels: { telegram: { enabled: false, botToken: 'keep-telegram' }, webhook: { enabled: false, url: 'https://keep.example/hook' }, qqbot: { enabled: false } } } }
+  const props = { draft, setDraft: () => {}, saveChannel: () => {} }
+  let page = p.render('DisconnectNotice', props)
+  assert.match(text(page.tree), /Bot Token/, '初始默认 Telegram')
+  const tab = findMatchingNode(page.tree, (n) => n.type === 'button' && text(n) === 'Webhook')
+  assert.ok(tab, '找不到 Webhook Tab')
+  tab.props.onClick()
+  page = p.render('DisconnectNotice', props)
+  const switched = text(page.tree)
+  assert.match(switched, /Webhook URL/, '切换后应显示 Webhook 字段')
+  assert.match(switched, /Body 自定义配置（JSON）/, 'Webhook 应提供 JSON body 配置')
+  assert.match(switched, /\$\{message\}/, 'Webhook body 预览应使用实际变量')
+  assert.match(switched, /"text":"\$\{message\}"/, '默认 body 提示应与预览一致')
+  assert.match(switched, /下方灰色预览即默认结构/, '提示应说明灰色预览就是默认结构')
+  assert.doesNotMatch(switched, /Aurabot 可用变量/, '变量说明应移到文档，不占用面板空间')
+  assert.doesNotMatch(switched, /Bot Token/, '切换后不应显示 Telegram 字段')
+  assert.equal(draft.qqDisconnectNotice.channels.telegram.botToken, 'keep-telegram', '切换 Tab 不应改动草稿')
+  assert.equal(draft.qqDisconnectNotice.channels.webhook.url, 'https://keep.example/hook', '切换 Tab 不应丢掉目标渠道草稿')
+})
+
+test('断联通知配置页：发送测试按钮把当前渠道交给测试回调', async () => {
+  const p = loadPanel()
+  const tested = []
+  const page = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { channels: { telegram: { enabled: true }, webhook: { enabled: false }, qqbot: { enabled: false } } } },
+    setDraft: () => {},
+    saveChannel: () => {},
+    testChannel: async (name) => { tested.push(name); return { ok: true } },
+  })
+  const btn = findMatchingNode(page.tree, (n) => n.type === 'button' && text(n) === '发送测试')
+  assert.ok(btn, '找不到发送测试按钮')
+  await btn.props.onClick()
+  assert.deepEqual(tested, ['telegram'])
+})
+
+test('断联通知 QQ Bot 页：提供绑定用户和绑定群 OpenID 按钮', () => {
+  const p = loadPanel()
+  const page = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { channels: { qqbot: { enabled: true } } } },
+    setDraft: () => {},
+    saveChannel: () => {},
+  })
+  const t = text(page.tree)
+  assert.match(t, /绑定用户 OpenID/, 'QQ Bot 页应有绑定用户 OpenID 按钮')
+  assert.match(t, /绑定群 OpenID/, 'QQ Bot 页应有绑定群 OpenID 按钮')
+})
+
+test('断联通知配置页：保存按钮只保存当前渠道', async () => {
+  const p = loadPanel()
+  const saved = []
+  const page = p.render('DisconnectNotice', {
+    draft: { ...minimalDraft, qqDisconnectNotice: { channels: { telegram: { enabled: true }, webhook: { enabled: false }, qqbot: { enabled: false } } } },
+    setDraft: () => {},
+    saveChannel: async (name) => { saved.push(name); return true },
+  })
+  const btn = findMatchingNode(page.tree, (n) => n.type === 'button' && text(n) === '保存本渠道')
+  assert.ok(btn, '找不到保存本渠道按钮')
+  await btn.props.onClick()
+  assert.deepEqual(saved, ['telegram'])
 })
 
 test('TABS 每个 id 都在 body 映射里有落点（防「映射到不存在组件」回归）', () => {
@@ -545,6 +655,108 @@ function findButton(node, label) {
     return findButton(node.children, label)
   }
 }
+
+test('断联渠道只提交当前渠道，回执保留期间编辑和其他密钥', async t => {
+  const { p, boot } = pendingStartup()
+  t.after(() => p.React.unmount())
+  const notice = { enabled: false, channels: { telegram: { chatId: 'old' }, qqbot: { clientSecret: '', clientSecretSet: false } } }
+  const config = { ...combinedBoot.config, qqDisconnectNotice: notice }
+  p.render()
+  boot[0].resolve(reply({ ...combinedBoot, config }))
+  await flush()
+  p.state[3] = 'connect'
+  p.state[0] = { ...minimalSt, config }
+  p.state[2] = { ...p.state[2], ownerName: '未保存', qqDisconnectNotice: {
+    enabled: true, channels: { telegram: { chatId: 'submitted' }, qqbot: { clientSecret: 'other-draft', clientSecretSet: false } },
+  } }
+  const page = findNode(p.render(undefined, undefined, { shallow: true }).raw, p.panelTest.Connect)
+  assert.ok(page)
+  const original = p.env.fetch
+  const sent = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  p.env.fetch = (url, opts) => {
+    if (!url.endsWith('/save')) return original(url, opts)
+    sent.resolve(JSON.parse(opts.body))
+    return response.promise
+  }
+  const saving = page.props.saveChannel('telegram')
+  const payload = await sent.promise
+  p.state[2].qqDisconnectNotice.channels.telegram = { chatId: 'edited-again' }
+  response.resolve(reply({ ok: true, bootId: combinedBoot.bootId, configRevision: 2,
+    committedPaths: ['/qqDisconnectNotice/channels/telegram/chatId'],
+    config: { ...config, qqDisconnectNotice: { ...notice, channels: { ...notice.channels, telegram: { chatId: 'submitted' } } } },
+  }))
+  assert.equal(await saving, true)
+  assert.deepEqual(payload, { qqDisconnectNotice: { channels: { telegram: { chatId: 'submitted' } } } })
+  assert.equal(p.state[2].qqDisconnectNotice.channels.telegram.chatId, 'edited-again')
+  assert.equal(p.state[2].qqDisconnectNotice.channels.qqbot.clientSecret, 'other-draft')
+  assert.equal(p.state[2].qqDisconnectNotice.enabled, true)
+  assert.equal(p.state[2].ownerName, '未保存')
+})
+
+test('QQ 绑定迟到结果只交给最新保存回调；取消在途轮询不保存', async t => {
+  for (const cancel of [false, true]) await t.test(cancel ? '取消' : '更新', async () => {
+    const p = loadPanel()
+    const response = Promise.withResolvers()
+    const saves = []
+    let reads = 0
+    let id
+    p.env.fetch = (url, opts) => {
+      if (url.endsWith('/start')) {
+        id = JSON.parse(opts.body).id
+        return Promise.resolve(reply({ ok: true, id, binding: { status: 'waiting' } }))
+      }
+      if (url.includes('/status?')) { reads++; return response.promise }
+      return Promise.resolve(reply({ ok: true }))
+    }
+    const draft = { qqDisconnectNotice: { channels: { qqbot: { enabled: true, appId: 'app', openId: '', template: '' } } } }
+    const render = (props) => p.render('DisconnectNotice', props).tree
+    const props = { draft, setDraft: () => saves.push('whole-draft'), saveChannel: async () => saves.push('stale') }
+    findButton(render(props), '绑定用户 OpenID').props.onClick()
+    await p.advance(0)
+    await p.advance(1000)
+    assert.equal(reads, 1)
+    await p.advance(2000)
+    assert.equal(reads, 1, '同一个状态请求未结束时不再轮询')
+    const latest = { ...props, draft: { qqDisconnectNotice: { channels: { qqbot: { ...draft.qqDisconnectNotice.channels.qqbot, template: 'still drafting' } } } },
+      saveChannel: async (...args) => { saves.push(args.slice(0, 3)); return true },
+    }
+    const tree = render(latest)
+    if (cancel) await findButton(tree, '取消绑定').props.onClick()
+    response.resolve(reply({ ok: true, binding: { status: 'success', openId: 'confirmed' } }))
+    await flush()
+    assert.deepEqual(JSON.parse(JSON.stringify(saves)), cancel ? [] : [['qqbot', { openId: 'confirmed' }, { id, type: 'user' }]])
+    p.React.unmount()
+  })
+})
+
+test('QQ 绑定 start 回执未到也能用预分配 ID 取消', async t => {
+  const p = loadPanel()
+  t.after(() => p.React.unmount())
+  const start = Promise.withResolvers()
+  const requests = []
+  p.env.fetch = (url, opts) => {
+    requests.push({ url, body: JSON.parse(opts.body) })
+    if (url.endsWith('/start')) return start.promise
+    return Promise.resolve(reply({ ok: true }))
+  }
+  const props = { draft: { qqDisconnectNotice: { channels: { qqbot: { enabled: true, appId: 'app' } } } } }
+  const render = () => p.render('DisconnectNotice', props).tree
+  const pending = findButton(render(), '绑定用户 OpenID').props.onClick()
+  const id = requests[0].body.id
+  assert.match(id || '', /^[a-f0-9]{32}$/)
+  await p.advance(0)
+  const tree = render()
+  const cancel = findButton(tree, '取消绑定')
+  assert.ok(cancel, text(tree))
+  cancel.props.onClick()
+  assert.ok(requests[1].url.endsWith('/cancel'))
+  assert.equal(requests[1].body.id, id)
+  start.resolve(reply({ ok: true, id }))
+  await pending
+  await p.advance(1000)
+  assert.equal(requests.length, 2)
+})
 
 test('诊断开关启用后按请求记录发起、响应头和正文完成的耗时', async () => {
   const p = loadPanel()

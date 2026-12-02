@@ -57,9 +57,9 @@ window.__ModuleLoader__.load({
         return data
       })
     }
-    const post = (p, body, headers) =>
+    const post = (p, body, headers, signal) =>
       fetch(API + p, {
-        method: 'POST',
+        method: 'POST', signal,
         headers: { 'content-type': 'application/json', ...(p === '/save' ? { 'x-aurabot-save-view': 'compact' } : {}), ...headers },
         body: JSON.stringify(body || {}),
       })
@@ -992,7 +992,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-deep:#9cc4f5;--ab-sea:#6
 .ab-mood > i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--ab-sky),var(--ab-sea))}
 .ab-savebar{position:sticky;bottom:12px;margin-top:16px;display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:12px;background:var(--ab-card);border:1px solid var(--ab-sea);box-shadow:0 6px 24px rgba(0,0,0,.12);z-index:6}
 .ab-savebar .msg{flex:1;color:var(--ab-deep);font-weight:560}
-.ab-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);padding:9px 16px;border-radius:10px;background:var(--dsw-alias-toast-bg,#1f2328);color:var(--dsw-alias-toast-label,#fff);font-size:13px;z-index:50;box-shadow:0 6px 24px rgba(0,0,0,.2);max-width:80vw}
+.ab-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);padding:9px 16px;border-radius:10px;background:var(--dsw-alias-toast-bg,#1f2328);color:var(--dsw-alias-toast-label,#fff);font-size:13px;z-index:100;box-shadow:0 6px 24px rgba(0,0,0,.2);max-width:80vw}
 .ab-empty{padding:28px 12px;text-align:center;color:var(--ab-dim)}
 .ab-empty .big{font-size:28px;margin-bottom:4px}
 .ab-table{width:100%;border-collapse:collapse;font-size:12.5px}
@@ -2106,6 +2106,205 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h(Row, { label: 'WebSocket 令牌', hint: '对方设了 access_token 就填，没设留空' }, f.secret('snowluma.wsToken', { placeholder: draft.snowluma.wsTokenSet ? '已保存' : '没有就留空' })),
         h(Row, { label: 'HTTP 地址', hint: '可选。填了就用 HTTP 调接口，不填就都走 WebSocket' }, f.text('snowluma.httpUrl', { size: 'wide', placeholder: 'http://127.0.0.1:3000' })),
         h(Row, { label: 'HTTP 令牌' }, f.text('snowluma.httpToken', { type: 'password', placeholder: draft.snowluma.httpTokenSet ? '已保存' : '没有就留空' })))
+    }
+
+    const NOTICE_CHANNELS = [
+      { id: 'telegram', name: 'Telegram', desc: '通过 Telegram Bot API 的 sendMessage 发送。' },
+      { id: 'webhook', name: 'Webhook', desc: '向指定 URL POST JSON；默认 { text, event }，也可用自定义 JSON body；可带 Bearer token。' },
+      { id: 'qqbot', name: 'QQ 官方 Bot（QQ 开放平台）', desc: 'QQ 开放平台官方 Bot（非个人 QQ / 第三方 OneBot）：用 AppID + AppSecret 换 access_token，按 C2C OpenID 或群 OpenID 发送。' },
+    ]
+
+    /** 断联通知渠道配置页：Tab 按渠道切换，每个渠道独立保存。 */
+    function DisconnectNotice({ draft, setDraft, saveChannel, testChannel }) {
+      const f = useField(draft, setDraft)
+      const base = 'qqDisconnectNotice'
+      const notice = draft.qqDisconnectNotice || {}
+      const channels = notice.channels || {}
+      const ch = (name) => channels[name] || {}
+      const p = (name, key) => `${base}.channels.${name}.${key}`
+      const [activeChannel, setActiveChannel] = useState(() => {
+        const firstEnabled = NOTICE_CHANNELS.find((c) => Boolean(ch(c.id).enabled))
+        return (firstEnabled || NOTICE_CHANNELS[0]).id
+      })
+      const [testState, setTestState] = useState({ channel: '', text: '', kind: '' })
+      const [qqBind, setQqBind] = useState({ type: '', id: '', status: '', message: '', code: '' })
+      const qqBindSession = useRef(null)
+      const qqBindLatest = useRef(null)
+      qqBindLatest.current = { channel: ch('qqbot'), saveChannel }
+      const cancelSession = () => {
+        const session = qqBindSession.current
+        qqBindSession.current = null
+        if (!session) return
+        clearTimeout(session.timer)
+        clearTimeout(session.startTimer)
+        session.controller.abort()
+        if (session.id) void post('/panel/qq-bind/cancel', { id: session.id })
+      }
+      useEffect(() => cancelSession, [])
+      const current = NOTICE_CHANNELS.find((c) => c.id === activeChannel) || NOTICE_CHANNELS[0]
+      const saveActive = async () => {
+        if (typeof saveChannel === 'function') await saveChannel(current.id)
+      }
+      const testActive = async () => {
+        const name = current.id
+        setTestState({ channel: name, text: '发送中…', kind: '' })
+        try {
+          // testChannel 由页面包一层 toast；直接 post 的兜底保证组件单独复用时按钮也真的能发。
+          const r = typeof testChannel === 'function'
+            ? await testChannel(name)
+            : await post('/panel/notice-test', { channel: name, config: draft.qqDisconnectNotice })
+          setTestState({ channel: name, text: r?.message || (r?.ok ? '测试通知已发送' : '测试通知发送失败'), kind: r?.ok ? 'ok' : 'err' })
+        } catch (error) {
+          setTestState({ channel: name, text: '测试通知发送失败：' + (error?.message || error), kind: 'err' })
+        }
+      }
+      const bindingIdentity = ['appId', 'clientSecret', 'apiBase', 'tokenUrl']
+      const cancelQqBind = () => {
+        cancelSession()
+        setQqBind(v => ({ ...v, status: 'cancelled', message: '已取消绑定' }))
+      }
+      const showBinding = (session, binding) => {
+        setQqBind({ type: session.type, id: session.id, status: binding.status, message: binding.message || '',
+          candidateOpenId: binding.candidateOpenId || '' })
+      }
+      const applyBinding = async (session, binding) => {
+        const { channel, saveChannel: saveBoundChannel } = qqBindLatest.current
+        const { type, id, field, initial } = session
+        if ([...bindingIdentity, field].some(key => channel[key] !== initial[key])) {
+          qqBindSession.current = null
+          showBinding(session, { status: 'error', message: '绑定期间机器人配置或目标已更改，未保存；请重新绑定。' })
+          return
+        }
+        showBinding(session, { status: 'saving', message: '正在保存绑定结果…' })
+        let saved = false
+        try { saved = await saveBoundChannel?.('qqbot', { [field]: binding.openId }, { id, type }, () => qqBindSession.current === session) === true }
+        catch { /* show failure below */ }
+        if (qqBindSession.current !== session) return
+        qqBindSession.current = null
+        showBinding(session, { status: saved ? 'success' : 'error', message: saved ? '绑定成功，已保存' : '未保存绑定。请先确认配置，再重新绑定。' })
+      }
+      const confirmQqBind = async () => {
+        const session = qqBindSession.current
+        if (!session?.candidate || session.confirming) return
+        session.confirming = true
+        const r = await post('/panel/qq-bind/confirm', { id: session.id, candidateOpenId: session.candidate })
+        if (qqBindSession.current !== session) return
+        if (!r?.ok || !r.binding?.openId) {
+          session.confirming = false
+          showBinding(session, { status: 'candidate', candidateOpenId: session.candidate, message: r?.message || '确认失败，请重试或重新绑定' })
+          return
+        }
+        await applyBinding(session, r.binding)
+      }
+      const startQqBind = async (type) => {
+        if (qqBindSession.current) {
+          if (qqBindSession.current.type === type || qqBindSession.current.confirming || qqBind.status === 'saving') return
+          cancelSession()
+        }
+        const field = type === 'group' ? 'groupOpenId' : 'openId'
+        const initial = clone(qqBindLatest.current.channel)
+        let id
+        try { id = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('') }
+        catch { showBinding({ type }, { status: 'error', message: '浏览器无法生成安全的绑定请求 ID' }); return }
+        const session = { type, field, initial, id, controller: new AbortController(), timer: null, startTimer: null }
+        qqBindSession.current = session
+        showBinding(session, { status: 'starting', message: '正在连接 QQ 网关…' })
+        session.startTimer = setTimeout(() => {
+          if (qqBindSession.current !== session) return
+          cancelSession()
+          showBinding(session, { status: 'error', message: '启动绑定等待超时，请重试' })
+        }, 10000)
+        const r = await post('/panel/qq-bind/start', { id, type, config: initial }, undefined, session.controller.signal)
+        clearTimeout(session.startTimer)
+        if (r?.id && r.id !== id) void post('/panel/qq-bind/cancel', { id: r.id })
+        if (qqBindSession.current !== session) return
+        if (!r?.ok || r.id !== id) {
+          cancelSession()
+          showBinding(session, { status: 'error', message: r?.message || '绑定失败' })
+          return
+        }
+        const poll = async () => {
+          const s = await get('/panel/qq-bind/status?id=' + encodeURIComponent(session.id), { signal: session.controller.signal, timeout: 5000 })
+          if (qqBindSession.current !== session) return
+          const result = s?.binding
+          if (!result) {
+            cancelSession()
+            showBinding(session, { status: 'error', message: s?.message || '绑定流程已失效' })
+            return
+          }
+          if (result.status === 'success' && result.openId) { await applyBinding(session, result); return }
+          showBinding(session, result)
+          if (result.status === 'starting' || result.status === 'waiting') session.timer = setTimeout(poll, 1000)
+          else if (result.status === 'candidate') session.candidate = result.candidateOpenId
+          else qqBindSession.current = null
+        }
+        session.timer = setTimeout(poll, 1000)
+      }
+      const bindingButton = (type, label) => {
+        const active = qqBind.type === type && ['starting', 'waiting', 'candidate'].includes(qqBind.status)
+        return h(Btn, { small: true, kind: 'ghost', disabled: qqBind.status === 'saving',
+          onClick: active ? cancelQqBind : () => { void startQqBind(type) } }, active ? '取消绑定' : label)
+      }
+      const qqBindStatus = (type) => qqBind.type === type && qqBind.message
+        ? h('div', { className: cx('ab-note', qqBind.status === 'error' ? 'err' : ''), style: { marginTop: 6 } }, qqBind.message,
+          qqBind.status === 'candidate' && qqBind.candidateOpenId ? h('div', { className: 'ab-flex' },
+            h('code', { style: { overflowWrap: 'anywhere' } }, qqBind.candidateOpenId), h(Btn, { small: true, onClick: confirmQqBind }, '确认此群')) : null)
+        : null
+      const common = (name) => h(Fragment, null,
+        h(Row, { label: '超时（毫秒）', hint: '500–60000；单个请求的最长等待时间' }, f.num(p(name, 'timeoutMs'), { min: 500, max: 60000, step: 500 })),
+        h(Row, { label: '重试次数', hint: '首次失败后最多再试几次（0 = 只发一次）' }, f.num(p(name, 'retries'), { min: 0, max: 10, step: 1 })),
+        h(Row, { label: '重试间隔（毫秒）', hint: '每次重试前的等待时间' }, f.num(p(name, 'retryDelayMs'), { min: 0, max: 60000, step: 500 })))
+      const saveRow = () => h(Fragment, null,
+        h('div', { className: 'ab-flex', style: { justifyContent: 'flex-end', gap: 8, marginTop: 12 } },
+          h(Btn, { small: true, kind: 'ghost', onClick: testActive }, '发送测试'),
+          h(Btn, { kind: 'primary', onClick: saveActive }, '保存本渠道')),
+        testState.channel === current.id && testState.text
+          ? h('div', { className: cx('ab-note', testState.kind), style: { marginTop: 8, textAlign: 'right' } }, testState.text)
+          : null)
+      const switchRow = (name) => h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8 } },
+        h('span', { className: 'ab-muted ab-small' }, ch(name).enabled ? '已启用' : '已停用'),
+        f.sw(p(name, 'enabled')))
+      return h('div', { className: 'ab-grid' },
+        h(Card, { title: '通知设置', desc: 'QQ 连接断开时通知外部渠道。默认关闭；不配置时不影响原有连接、重连和消息流程。' },
+          h(Row, { label: '启用断联通知' }, f.sw(`${base}.enabled`)),
+          h(Row, { label: '去重窗口（秒）', hint: '同一账号 / 实例的重复断开在窗口内只通知一次' }, f.num(`${base}.dedupeWindowSec`, { min: 1, max: 86400, step: 1 })),
+          h(Row, { label: '心跳探测（秒）', hint: '0 = 不主动探测；大于 0 时按周期用 get_login_info 探活，超时按心跳超时通知并重连' }, f.num(`${base}.heartbeatSec`, { min: 0, max: 3600, step: 1 })),
+          h(Row, { label: '全局消息模板', hint: '占位符：{time} {account} {instance} {reason} {detail}' }, f.area(`${base}.template`, { rows: 4 })),
+          h(Btn, { small: true, onClick: () => saveChannel?.('settings') }, '保存通知设置')),
+        h('div', { style: { marginTop: 4 } }, h(Seg, {
+          value: current.id,
+          options: NOTICE_CHANNELS.map((c) => ({ value: c.id, label: c.name })),
+          onChange: (id) => setActiveChannel(id),
+        })),
+        current.id === 'telegram' ? h(Card, { title: current.name, desc: current.desc, right: switchRow('telegram') },
+          h(Row, { label: 'API 地址', hint: '默认 https://api.telegram.org' }, f.text(p('telegram', 'apiBase'), { size: 'wide', placeholder: 'https://api.telegram.org' })),
+          h(Row, { label: 'Bot Token', hint: 'BotFather 给的 token；已保存的不会回显' }, f.secret(p('telegram', 'botToken'), { placeholder: ch('telegram').botTokenSet ? '已保存，不改就留空' : 'BotFather token' })),
+          h(Row, { label: 'Chat ID', hint: '接收通知的私聊或群 chat id' }, f.text(p('telegram', 'chatId'))),
+          h(Row, { label: '消息模板', hint: '留空使用全局消息模板' }, f.area(p('telegram', 'template'), { rows: 3 })),
+          common('telegram'), saveRow()) : null,
+        current.id === 'webhook' ? h(Card, { title: current.name, desc: current.desc, right: switchRow('webhook') },
+          h(Row, { label: 'Webhook URL', hint: '接收 POST 的完整地址' }, f.text(p('webhook', 'url'), { size: 'wide', placeholder: 'https://example.com/hooks/aurabot' })),
+          h(Row, { label: 'Bearer Token', hint: '可留空；会放进 Authorization 请求头，已保存的不会回显' }, f.secret(p('webhook', 'token'), { placeholder: ch('webhook').tokenSet ? '已保存，不改就留空' : '可留空' })),
+          h(Row, { label: 'Body 自定义配置（JSON）', hint: '留空则发送默认 {"text":"${message}","event":"${event}"}；下方灰色预览即默认结构。' }, f.area(p('webhook', 'body'), { rows: 7, placeholder: '{\n  "text": "${message}",\n  "event": "${event}"\n}' })),
+          common('webhook'), saveRow()) : null,
+        current.id === 'qqbot' ? h(Card, { title: current.name, desc: current.desc, right: switchRow('qqbot') },
+          h(Row, { label: 'AppID', hint: 'QQ 开放平台官方 Bot 的 AppID' }, f.text(p('qqbot', 'appId'), { size: 'wide', placeholder: '例如 102xxxxxx' })),
+          h(Row, { label: 'AppSecret', hint: 'QQ 开放平台官方 Bot 的 AppSecret；已保存的不会回显' }, f.secret(p('qqbot', 'clientSecret'), { placeholder: ch('qqbot').clientSecretSet ? '已保存，不改就留空' : 'QQ 开放平台 AppSecret' })),
+          h(Row, { label: 'C2C 用户 OpenID', hint: '至少填写一个目标。绑定成功会保存对应 OpenID 和当前填写的机器人身份设置。' },
+            h(Fragment, null,
+              h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center' } },
+                f.text(p('qqbot', 'openId'), { size: 'wide', placeholder: '用户 openid' }),
+                bindingButton('user', '绑定用户 OpenID')),
+              qqBindStatus('user'))),
+          h(Row, { label: '群 OpenID', hint: '可在群里 @机器人并发送完整验证码；仅收到入群事件时须核对并确认。' },
+            h(Fragment, null,
+              h('div', { className: 'ab-flex', style: { gap: 8, alignItems: 'center' } },
+                f.text(p('qqbot', 'groupOpenId'), { size: 'wide', placeholder: '群 group_openid' }),
+                bindingButton('group', '绑定群 OpenID')),
+              qqBindStatus('group'))),
+          h(Row, { label: 'API 地址', hint: '默认 https://api.sgroup.qq.com' }, f.text(p('qqbot', 'apiBase'), { size: 'wide', placeholder: 'https://api.sgroup.qq.com' })),
+          h(Row, { label: '消息模板', hint: '留空使用全局消息模板' }, f.area(p('qqbot', 'template'), { rows: 3 })),
+          common('qqbot'), saveRow()) : null)
     }
 
     const PLATFORM_NAMES = { qq: 'QQ', feishu: '飞书', qqbot: 'QQ 官方机器人', 'wechat-clawbot': '微信 ClawBot', dingtalk: '钉钉', wecom: '企业微信', bridge: '通用桥' }
@@ -3765,7 +3964,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
-    function Connect({ st, draft, setDraft, toast, reload }) {
+    function Connect({ st, draft, setDraft, toast, reload, saveChannel, testChannel }) {
       const f = useField(draft, setDraft)
       const sl = st.snowluma
       const [procs, setProcs] = useState(null)
@@ -3773,6 +3972,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [moveTo, setMoveTo] = useState('')
       // 远端桌宠直连：对外地址的本地编辑态（null = 跟着服务端当前值显示）
       const [pubBase, setPubBase] = useState(null)
+      const [noticeOpen, setNoticeOpen] = useState(false)
       // SnowLuma 原生 statusCommand；不在 DSH 配置里重造一份。
       const [slCmd, setSlCmd] = useState(null)
       const [slCmdBusy, setSlCmdBusy] = useState(false)
@@ -3813,7 +4013,14 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const testBtns = h('div', { className: 'ab-flex', style: { marginTop: 8 } },
         h(Btn, { small: true, onClick: async () => { const r = await get('/onebot/test'); toast(r.message) } }, '测试连接'),
         h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接'))
-      return h('div', { className: 'ab-grid' },
+      const noticeModal = noticeOpen ? h('div', { style: { position: 'fixed', inset: 0, background: 'rgba(12,28,38,.45)', zIndex: 80, overflowY: 'auto', padding: '24px' }, onClick: () => setNoticeOpen(false) },
+        h('div', { className: 'ab-card', style: { maxWidth: 980, margin: '0 auto', padding: 20 }, onClick: (e) => e.stopPropagation() },
+          h('div', { className: 'ab-flex', style: { alignItems: 'center', marginBottom: 12 } },
+            h('h3', { style: { margin: 0 } }, '断联通知渠道'),
+            h('div', { className: 'ab-spacer' }),
+            h(Btn, { small: true, kind: 'ghost', onClick: () => setNoticeOpen(false) }, '关闭')),
+          h(DisconnectNotice, { draft, setDraft, saveChannel, testChannel }))) : null
+      return h(Fragment, null, h('div', { className: 'ab-grid' },
         h(Card, { title: '用什么接 QQ' }, h(GatewayChoice, { draft, setDraft })),
         external ? h(Card, { title: '接上 QQ（已有的 OneBot 机器人）', desc: '让你的 OneBot 服务登录机器人号 ' + (draft.botQQ || '') + '，把它的正向 WebSocket 地址填在这里，保存后插件就会去连。插件只连接，不会启动或注入任何东西；连上后会先核对登录的是不是机器人号，不是就断开。' },
           h(OneBotFields, { draft, f }),
@@ -3878,7 +4085,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h('span', null, 'WebSocket'), h('span', null, st.onebot.endpoint.wsUrl || '—'),
           ),
           !conn && st.onebot.problem ? h('div', { className: 'ab-note warn', style: { marginTop: 10 } }, st.onebot.problem) : null,
-          h('div', { className: 'ab-flex', style: { marginTop: 10 } }, h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接')),
+          h('div', { className: 'ab-flex', style: { marginTop: 10, flexWrap: 'wrap' } },
+            h(Btn, { small: true, kind: 'primary', onClick: () => setNoticeOpen(true) }, '断联通知渠道'),
+            h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接')),
         ),
         // 远端桌宠直连（2026-11-02）：插件跑在服务器（无桌面）时，桌宠在你自己电脑上运行、直连这里。
         (() => {
@@ -3932,7 +4141,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
                   h(Btn, { small: true, kind: 'primary', disabled: slCmdBusy, onClick: saveSlCmd }, slCmdBusy ? '保存中…' : '保存到 SnowLuma'),
                   h('span', { className: 'ab-small ab-muted' }, '开启后会同时让 SnowLuma 吞掉这条消息，避免 Aurabot 再回一遍。')))
               : h('div', { className: 'ab-small ab-muted' }, slCmdError || '正在读取 SnowLuma 配置…')),
-      )
+      ), noticeModal)
     }
 
     /** 选一张图片当头像（最多 5MB）。 */
@@ -13968,43 +14177,51 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (draftBaseRef.current) setDraft(clone(draftBaseRef.current))
         loadConfigDraft() // 顺手把基线对齐到最新权威快照（没在编辑时直接采纳）
       }
-      const saveImpl = async (override) => {
+      const saveImpl = async (override, options = {}) => {
         discardOverviewPreview()
         const bootEpoch = readEpoch.current
-        const { allow, commandAllow, capabilityAllow, ...rest } = clone(override || draft)
-        // 基线来自 /panel/config 快照；只提交本次编辑过的顶层字段，没变的键不回传
-        //（整表字段照旧整键发送，mergeFromPanel 语义不变）。
         const baseline = draftBaseRef.current || st.config
         const changed = (a, b) => JSON.stringify(a) !== JSON.stringify(b)
-        const expected = {}
-        const body = {}
-        for (const k of Object.keys(rest)) {
-          if (k === 'memberFilter' || k === 'group' || k === 'memory') continue // 这几个有单独的基线比对，见下
-          if (changed(rest[k], baseline ? baseline[k] : undefined)) body[k] = rest[k]
+        const { body: scopedBody, paths: scopedPaths } = options
+        const submittedDraft = scopedBody ? clone(draft) : null
+        const body = scopedBody || {}
+        if (!scopedBody) {
+          const { allow, commandAllow, capabilityAllow, ...rest } = clone(override || draft)
+          // 基线来自 /panel/config 快照；只提交本次编辑过的顶层字段，没变的键不回传
+          //（整表字段照旧整键发送，mergeFromPanel 语义不变）。
+          const expected = {}
+          for (const k of Object.keys(rest)) {
+            if (k === 'memberFilter' || k === 'group' || k === 'memory') continue // 这几个有单独的基线比对，见下
+            if (changed(rest[k], baseline ? baseline[k] : undefined)) body[k] = rest[k]
+          }
+          if (body.ownerPrimary) body.ownerPrimary = prepareSaveBody({ ownerPrimary: body.ownerPrimary }, baseline).ownerPrimary
+          // 未编辑的群设置不回写；编辑过的带上草稿基线，避免悄悄撤销 QQ 命令。
+          if (changed(rest.memberFilter, baseline.memberFilter)) { body.memberFilter = rest.memberFilter; expected.memberFilter = baseline.memberFilter }
+          if (changed(allow?.groups, baseline.allow?.groups)) {
+            body.allow = { groups: allow.groups }
+            expected.groups = baseline.allow.groups
+          }
+          if (changed(rest.group?.moduleOnlyGroups, baseline.group?.moduleOnlyGroups)) expected.groups = baseline.allow.groups
+          if (changed(rest.group, baseline.group)) { body.group = rest.group; expected.group = baseline.group }
+          if (changed(rest.memory, baseline.memory)) {
+            const mem = clone(rest.memory || {})
+            if (changed(mem.groupExtraction, baseline.memory?.groupExtraction)) expected.groupExtraction = baseline.memory?.groupExtraction || {}
+            else delete mem.groupExtraction
+            if (changed(mem.passiveGroups, baseline.memory?.passiveGroups)) expected.passiveGroups = baseline.memory?.passiveGroups
+            else delete mem.passiveGroups
+            if (Object.keys(mem).length) body.memory = mem
+          }
+          if (Object.keys(expected).length) body._groupSettingsBase = expected
         }
-        if (body.ownerPrimary) body.ownerPrimary = prepareSaveBody({ ownerPrimary: body.ownerPrimary }, baseline).ownerPrimary
-        // 未编辑的群设置不回写；编辑过的带上草稿基线，避免悄悄撤销 QQ 命令。
-        if (changed(rest.memberFilter, baseline.memberFilter)) { body.memberFilter = rest.memberFilter; expected.memberFilter = baseline.memberFilter }
-        if (changed(allow?.groups, baseline.allow?.groups)) {
-          body.allow = { groups: allow.groups }
-          expected.groups = baseline.allow.groups
-        }
-        if (changed(rest.group?.moduleOnlyGroups, baseline.group?.moduleOnlyGroups)) expected.groups = baseline.allow.groups
-        if (changed(rest.group, baseline.group)) { body.group = rest.group; expected.group = baseline.group }
-        if (changed(rest.memory, baseline.memory)) {
-          const mem = clone(rest.memory || {})
-          if (changed(mem.groupExtraction, baseline.memory?.groupExtraction)) expected.groupExtraction = baseline.memory?.groupExtraction || {}
-          else delete mem.groupExtraction
-          if (changed(mem.passiveGroups, baseline.memory?.passiveGroups)) expected.passiveGroups = baseline.memory?.passiveGroups
-          else delete mem.passiveGroups
-          if (Object.keys(mem).length) body.memory = mem
-        }
-        if (Object.keys(expected).length) body._groupSettingsBase = expected
         // 提交前使先前的配置 GET 过期（读到一半的旧快照不许再被当成新基线）
         configReadEpoch.current++
         bustPanelGet('/panel/config', jobsRef.current)
         const r = await post('/save', body)
         if (bootEpoch !== readEpoch.current) return false
+        if (options.allowReceipt && !options.allowReceipt()) {
+          void loadConfigDraft() // it may already be persisted; do not replay the stale binding into the draft
+          return false
+        }
         if (r.ok === false) {
           if (typeof r.message === 'string' && r.message.indexOf('连不上插件') === 0) {
             // 回执未知（网络中断/超时）：先重读权威快照显示最新已知状态，保留草稿，由用户决定是否重试
@@ -14020,7 +14237,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           toast(r.message || '保存失败', 'err'); return false
         }
         setSaveConflict('')
-        if (r.bootId === undefined) {
+        if (r.bootId === undefined && !scopedBody) {
           // 旧宿主响应（没有回执扩展）：沿用原行为，整份快照回灌
           draftBaseRef.current = clone(r.config)
           draftSnapRef.current = clone(r.config)
@@ -14044,28 +14261,42 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         const snap = clone((hasNewerConfig ? draftSnapRef.current : r.config) || draftSnapRef.current || {})
         draftSnapRef.current = snap
         const committed = (r.committedPaths || []).map(ptrToDots)
-        // #520：dirty 基线不能直接用脱敏 snap，否则草稿里填过的 secret 永远和它不相等，
-        // 「有改动还没保存」一直显示。基线用本次完整草稿，但已提交字段以服务端归一化快照为准，
-        // 并清空 secret 原文（保留 *Set 标志），避免明文留在草稿里、后续保存覆盖新密钥。
-        let savedDraft = maskSecretFields(clone(hasNewerConfig ? snap : override || draft))
-        for (const dots of committed) savedDraft = setPath(savedDraft, dots, getPath(snap, dots))
-        if (Array.isArray(snap.ownerPrimary?.fallbackOrder)) savedDraft = setPath(savedDraft, 'ownerPrimary.fallbackOrder', clone(snap.ownerPrimary.fallbackOrder))
-        maskSecretFields(savedDraft)
-        copySecretFlags(savedDraft, snap)
-        draftBaseRef.current = savedDraft
-        // 用新对象触发 useMemo（它的依赖只有 draft）；保存期间用户又改的部分原样保留，
-        // 已经提交的旧 secret 也要从 current 清掉，避免下次整段回传覆盖别处轮换的新 key。
-        setDraft((current) => {
-          if (current === draft) return clone(savedDraft)
-          let next = clone(current)
-          maskSecretFields(next, draft)
-          copySecretFlags(next, snap)
-          if (Array.isArray(snap.ownerPrimary?.fallbackOrder) && !changed(current.ownerPrimary?.fallbackOrder, draft.ownerPrimary?.fallbackOrder)) {
-            next = setPath(next, 'ownerPrimary.fallbackOrder', clone(snap.ownerPrimary.fallbackOrder))
-          }
-          return next
-        })
-        dirtyRef.current = false
+        if (scopedBody) {
+          // Match only the fields we sent. A later edit of even the same field wins.
+          // The selected channel's secret flag can also change when its endpoint changes.
+          const receiptPaths = [...new Set(scopedPaths.flatMap(dots => {
+            const flag = dots.replace(/\.[^.]+$/, match => match + 'Set')
+            return getPath(snap, flag) === undefined ? [dots] : [dots, flag]
+          }).concat(options.secretFlag && getPath(snap, options.secretFlag) !== undefined ? [options.secretFlag] : []))]
+          const apply = (value, keepEdits) => receiptPaths.reduce((next, dots) => {
+            const saved = getPath(snap, dots)
+            if (saved === undefined || (keepEdits && changed(getPath(value, dots), getPath(submittedDraft, dots)))) return next
+            return setPath(next, dots, saved)
+          }, value)
+          draftBaseRef.current = apply(draftBaseRef.current || baseline, false)
+          setDraft(current => apply(current, true))
+        } else {
+          // #520：dirty 基线不能直接用脱敏 snap，否则草稿里填过的 secret 永远和它不相等，
+          // 「有改动还没保存」一直显示。基线用本次完整草稿，但已提交字段以服务端归一化快照为准，
+          // 并清空 secret 原文（保留 *Set 标志），避免明文留在草稿里、后续保存覆盖新密钥。
+          let savedDraft = maskSecretFields(clone(hasNewerConfig ? snap : override || draft))
+          for (const dots of committed) savedDraft = setPath(savedDraft, dots, getPath(snap, dots))
+          if (Array.isArray(snap.ownerPrimary?.fallbackOrder)) savedDraft = setPath(savedDraft, 'ownerPrimary.fallbackOrder', clone(snap.ownerPrimary.fallbackOrder))
+          maskSecretFields(savedDraft)
+          copySecretFlags(savedDraft, snap)
+          draftBaseRef.current = savedDraft
+          setDraft((current) => {
+            if (current === draft) return clone(savedDraft)
+            let next = clone(current)
+            maskSecretFields(next, draft)
+            copySecretFlags(next, snap)
+            if (Array.isArray(snap.ownerPrimary?.fallbackOrder) && !changed(current.ownerPrimary?.fallbackOrder, draft.ownerPrimary?.fallbackOrder)) {
+              next = setPath(next, 'ownerPrimary.fallbackOrder', clone(snap.ownerPrimary.fallbackOrder))
+            }
+            return next
+          })
+          dirtyRef.current = false
+        }
         setSt(prev => prev ? {
           ...prev, config: clone(snap),
           ...(revisionAdvanced || snap.setupDone !== true ? { overviewStats: null, overviewPreview: null } : {}),
@@ -14083,6 +14314,34 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         finally { savingRef.current = false }
       }
       saveRef.current = save
+      const saveChannel = async (channelName, patch = null, binding = null, allowReceipt = null) => {
+        if (!ready || !writablePanel.current || displayedEpoch !== readEpoch.current || savingRef.current) return false
+        if (channelName !== 'settings' && !NOTICE_CHANNELS.some(c => c.id === channelName)) return false
+        const prefix = channelName === 'settings' ? 'qqDisconnectNotice' : `qqDisconnectNotice.channels.${channelName}`
+        const current = getPath(draft, prefix) || {}
+        const baseline = getPath(draftBaseRef.current || st.config, prefix) || {}
+        const values = patch ? { ...patch } : Object.fromEntries(Object.entries(current).filter(([key, value]) =>
+          key !== 'channels' && !key.endsWith('Set') && JSON.stringify(value) !== JSON.stringify(baseline[key])))
+        if (binding) for (const key of ['appId', 'clientSecret', 'apiBase', 'tokenUrl']) {
+          if (current[key] !== undefined && current[key] !== baseline[key]) values[key] = current[key]
+        }
+        const paths = Object.keys(values).map(key => `${prefix}.${key}`)
+        if (!paths.length) return true
+        const secret = ({ telegram: 'botToken', qqbot: 'clientSecret', webhook: 'token' })[channelName]
+        const secretFlag = secret ? `${prefix}.${secret}Set` : null
+        savingRef.current = true
+        const body = setPath({}, prefix, clone(values))
+        if (binding) body._qqNoticeBinding = binding
+        try { return await saveImpl(undefined, { body, paths, secretFlag, allowReceipt }) }
+        catch (error) { toast('保存失败：' + (error && error.message ? error.message : error), 'err'); return false }
+        finally { savingRef.current = false }
+      }
+      // 手工测试：直接拿当前草稿配置发给后端，不要求先保存；方便边填边试。
+      const testChannel = async (channelName) => {
+        const r = await post('/panel/notice-test', { channel: channelName, config: draft.qqDisconnectNotice })
+        toast(r.message || (r.ok ? '测试通知已发送' : '测试通知发送失败'), r.ok ? 'ok' : 'err')
+        return r
+      }
       // 右上角的开关立刻生效；有没保存的改动时连同改动一起保存，不会把它们冲掉
       const quickToggle = async (path, v) => {
         await save(setPath(dirtyRef.current ? draft : clone(draftBaseRef.current || st.config), path, v))
@@ -14201,7 +14460,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             : null
       const persona = (st.personas || []).find((p) => p.id === cfg.persona?.current)
       const waitingForAvatar = tab === 'overview' && st.partial && boot?.overviewSummary && !wantsWizard && !st.overviewReady
-      const props = { st, boot, draft, setDraft: setD, toast, reload, go, openWizard: () => setWizardOpen(true),
+      const props = { st, boot, draft, setDraft: setD, toast, reload, saveChannel, testChannel, go, openWizard: () => setWizardOpen(true),
         overviewError: boot?.overviewSummary ? overviewError : err, retryOverview: boot?.overviewSummary ? retryOverview : loadState,
         voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
       const showWizard = wantsWizard

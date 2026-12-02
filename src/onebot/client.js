@@ -222,7 +222,7 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, retryDelay
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => {
         pending.delete(echo)
-        reject(new OneBotError(action, { message: '超时' }, { uncertain: true }))
+        reject(Object.assign(new OneBotError(action, { message: '超时' }, { uncertain: true }), { code: 'ONEBOT_WS_TIMEOUT' }))
       }, timeoutMs)
       pending.set(echo, { resolve, reject, t, action, socket })
       try {

@@ -26,6 +26,9 @@ import { createReplyStatus } from './core/reply-status.js'
 import { registerSecret, redact } from './core/redact.js'
 import { createOneBotClient } from './onebot/client.js'
 import { createOutbox } from './onebot/outbox.js'
+import { createQQDisconnectNotifier, isDisconnectNoticeEnabled } from './onebot/disconnect-notifier.js'
+import { createDisconnectHeartbeat } from './onebot/disconnect-heartbeat.js'
+import { createQqBindingManager } from './onebot/qq-binding.js'
 import { createSnowLumaManager, DOWNLOAD_PAGE } from './snowluma/manager.js'
 import { createHub, workspaceDirOf } from './chat/hub.js'
 import { createPersonaMemoryRuntime } from './core/persona-memory-bridge.js'
@@ -1017,6 +1020,14 @@ export function apply(ctx, opts = {}) {
     }
   }
   let onebotState = 'stopped'
+  // QQ 断开通知服务：默认配置关闭；由下面的 onState 触发，不阻塞重连 / 消息主流程。
+  const disconnectNotifier = createQQDisconnectNotifier({
+    getConfig,
+    log: logger.child('disconnect-notice'),
+  })
+  const qqBindingManager = createQqBindingManager({
+    log: logger.child('qq-bind'),
+  })
   // 连上后先核对登录的是不是机器人号，核对通过前不处理任何消息；不是就断开，不再自动重连
   let loginOk = false
   let wrongAccount = ''
@@ -1891,6 +1902,16 @@ export function apply(ctx, opts = {}) {
         logger.child('onebot').debug(line)
       }
       if (legacyQqOwnsConnection()) mods?.emit('onebot/state', s)
+      if (legacyQqAvailable() && (s === 'disconnected' || s === 'stopped')) {
+        const ep = endpoint()
+        void disconnectNotifier.notify({
+          state: s,
+          detail: d,
+          account: cfg.botQQ,
+          instance: ep.wsUrl || ep.httpUrl || cfg.gateway,
+          gateway: cfg.gateway,
+        }).catch((error) => logger.child('disconnect-notice').warn('发送断开通知出错：', error.message))
+      }
     },
     onEvent: (ev) => {
       if (!legacyQqActive()) return
@@ -2918,6 +2939,29 @@ export function apply(ctx, opts = {}) {
     }
   }
   ctx.effect(() => ctx.interval(() => { probeWarmup().catch(() => {}) }, 2000), 'aurabot: 网关预热探测')
+
+  const disconnectHeartbeat = createDisconnectHeartbeat({
+    state: () => ({
+      enabled: isDisconnectNoticeEnabled(cfg.qqDisconnectNotice) && legacyQqActive() && onebotState === 'connected',
+      intervalMs: (Number(cfg.qqDisconnectNotice?.heartbeatSec) || 0) * 1000,
+      generation: loginGeneration,
+    }),
+    capture: () => onebot.captureTransport(),
+    onFailure: () => {
+      logger.child('disconnect-notice').warn('QQ WebSocket 心跳探测失败，准备重连')
+      const ep = endpoint()
+      void disconnectNotifier.notify({
+        state: 'disconnected',
+        detail: 'heartbeat timeout',
+        reason: 'heartbeat_timeout',
+        account: cfg.botQQ,
+        instance: ep.wsUrl || ep.httpUrl || cfg.gateway,
+        gateway: cfg.gateway,
+      }).catch(() => {})
+      onebot.restart()
+    },
+  })
+  ctx.effect(() => ctx.interval(() => { void disconnectHeartbeat() }, 1000), 'aurabot: QQ 断开通知心跳探测')
   const groupRoles = createGroupRoles({ onebot, getGateway: () => platformGateway, getConfig, dataDir, log: logger.child('chat') })
   const local = createLocal({ getConfig, log: logger })
   const mutes = createMutes()
@@ -3374,6 +3418,10 @@ export function apply(ctx, opts = {}) {
         if (panelBlocked(req, res)) return undefined
         if (!opts.skipHostCheck && adminHostBlocked(req, res)) return undefined // DNS rebinding 防护（含 GET）
         if (csrfBlocked(req, res)) return undefined
+        if (opts.method && req.method !== opts.method) {
+          res.setHeader('Allow', opts.method)
+          return send(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: `仅支持 ${opts.method}` })
+        }
         if (trace) recordPanelTiming(path, res, trace)
         return handler(req, res)
       }, opts.serverTiming)
@@ -4107,6 +4155,7 @@ export function apply(ctx, opts = {}) {
     mods.dispose()
     Promise.resolve(platformAuth?.dispose?.()).catch(() => {})
     onebot.stop()
+    qqBindingManager.dispose()
     snowluma.dispose()
   }, 'aurabot: 收尾')
 
@@ -4584,6 +4633,8 @@ export function apply(ctx, opts = {}) {
       (Object.hasOwn(expected, 'groupExtraction') && !isDeepStrictEqual(expected.groupExtraction, cfg.memory.groupExtraction || {})) ||
       (Object.hasOwn(expected, 'passiveGroups') && !isDeepStrictEqual(expected.passiveGroups, cfg.memory.passiveGroups))
     )) return saveEnvelope({ ok: false, code: 'group_settings_conflict', message: '群设置已在别处修改，本次没有保存。请记下要保留的改动，再点「读取最新设置」放弃草稿。' })
+    const binding = body?._qqNoticeBinding
+    if (body) delete body._qqNoticeBinding
     const before = cfg
     // ---- 保存回执（方案 §2.2）：按提交前后（归一化后）的实际结果逐字段确认。 ----
     // body 此时已剥掉 _groupSettingsBase 与 snowluma.webuiPassword（密码走单独通道，不算普通配置字段）。
@@ -4596,8 +4647,16 @@ export function apply(ctx, opts = {}) {
     const order = validateOwnerFallbackOrder(identity.owner(), body?.ownerPrimary?.fallbackOrder)
     if (!order.ok) return saveEnvelope({ ok: false, message: order.message })
     const mergedNext = mergeFromPanel(before, body)
+    if (binding != null) {
+      const field = binding.type === 'group' ? 'groupOpenId' : 'openId'
+      const target = body?.qqDisconnectNotice?.channels?.qqbot?.[field]
+      if (typeof target !== 'string' || !qqBindingManager.matches(binding.id, binding.type, target, mergedNext.qqDisconnectNotice?.channels?.qqbot)) {
+        return saveEnvelope({ ok: false, message: '机器人身份或绑定结果已变化，未保存；请重新绑定。' })
+      }
+    }
     mergedNext.ownerPrimary = { ...mergedNext.ownerPrimary, fallbackOrder: order.list }
     setConfig(mergedNext, '/save')
+    if (binding != null) qqBindingManager.consume(binding.id)
     // committed/unchanged 分类必须在提交之后：commitConfig 返回新的归一化对象（变化时），
     // 逐字段对比 before（提交前）与 cfg（提交后）——真写了的进 committedPaths，
     // 显式提交但值相同（含 mergeFromPanel 归一化后等值）的进 unchangedPaths（草稿别一直标脏）。
@@ -4646,6 +4705,70 @@ export function apply(ctx, opts = {}) {
     }
     return saveResponse({ message: '保存好了' + (pw ? '，' + pw.message : '') + debugNote })
   })
+
+  // 面板「发送测试」：使用当前草稿配置直接发一条测试通知，不要求先保存；绕过总开关和渠道 enabled。
+  route('/panel/notice-test', async (req) => {
+    const body = await readBody(req)
+    const channel = String(body.channel || '').trim()
+    if (!channel) return { ok: false, message: '没有指定通知渠道' }
+    try {
+      const cfg = getConfig()
+      // 草稿里的空 secret 是「未修改」，测试前先和已保存配置合并，避免测试因空 token 失败。
+      const draftCfg = body.config ? mergeFromPanel(cfg, { qqDisconnectNotice: body.config }) : cfg
+      const result = await disconnectNotifier.testChannel(channel, draftCfg.qqDisconnectNotice, {
+        account: cfg.botQQ,
+        instance: '面板手动测试',
+        gateway: cfg.gateway,
+      })
+      return {
+        ok: Boolean(result.ok),
+        message: result.ok ? `测试通知已发送（${channel}）` : `测试通知发送失败：${result.error || '未知错误'}`,
+        result,
+      }
+    } catch (error) {
+      return { ok: false, message: '测试通知发送失败：' + (error && error.message ? error.message : error), result: null }
+    }
+  }, { method: 'POST' })
+
+  // QQ 官方 Bot OpenID 绑定：C2C / 群 OpenID 只能从 QQ 网关事件中被动获取。
+  route('/panel/qq-bind/start', async (req) => {
+    const body = await readBody(req)
+    const type = body.type === 'group' ? 'group' : 'user'
+    try {
+      const cfg = getConfig()
+      const draftCfg = body.config
+        ? mergeFromPanel(cfg, { qqDisconnectNotice: { channels: { qqbot: body.config } } })
+        : cfg
+      const qq = draftCfg.qqDisconnectNotice?.channels?.qqbot || {}
+      const result = qqBindingManager.start({
+        id: body.id,
+        type,
+        appId: qq.appId,
+        clientSecret: qq.clientSecret,
+        tokenUrl: qq.tokenUrl,
+        apiBase: qq.apiBase,
+      })
+      return result
+    } catch (error) {
+      return { ok: false, message: '启动绑定失败：' + (error && error.message ? error.message : error) }
+    }
+  }, { method: 'POST' })
+
+  route('/panel/qq-bind/status', async (req) => {
+    let id = ''
+    try { id = new URL(req.url, 'http://x').searchParams.get('id') || '' } catch (error) {}
+    return qqBindingManager.status(id)
+  }, { method: 'GET' })
+
+  route('/panel/qq-bind/confirm', async (req) => {
+    const body = await readBody(req)
+    return qqBindingManager.confirm(body.id, body.candidateOpenId)
+  }, { method: 'POST' })
+
+  route('/panel/qq-bind/cancel', async (req) => {
+    const body = await readBody(req)
+    return qqBindingManager.cancel(body.id)
+  }, { method: 'POST' })
 
   route('/debug/session', async () => {
     try {
