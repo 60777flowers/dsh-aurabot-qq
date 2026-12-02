@@ -1,4 +1,5 @@
 import { normalizePools, maskPools, restorePoolKeys } from '../voice/key-pool.mjs'
+import { normalizeRatios } from './compaction-tune.js'
 import { normalizeMemberFilter } from '../chat/member-filter.js'
 // 插件配置：默认值 + 归一化 + 读写。配置文件 ~/.dsh/plugins-data/aurabot/config.json
 
@@ -118,7 +119,7 @@ export const DEFAULTS = {
   },
   // 留空 = 跟随 DSH 默认；vision: auto/on/off（聊天模型自己能不能收图片）；
   // visionModel: 单独选的识图模型 —— 配了它以后图片先交给它看，聊天模型只收文字描述
-  model: { provider: '', model: '', reasoningEffort: 'low', vision: 'auto', visionModel: { provider: '', model: '' }, visionReasoningEffort: 'low' },
+  model: { provider: '', model: '', reasoningEffort: 'low', vision: 'auto', visionModel: { provider: '', model: '' }, visionReasoningEffort: 'low', compactionThresholdRatio: 0.25, compactionRetainRatio: 0.05 },
   // 按聊天选模型（主人在面板「模型」页设）：私聊 QQ 号 > 群号 > 所有私聊 / 所有群默认 > 上面的全局模型；没写的一级退到下一级
   chatEfforts: {}, // QQ 聊天单独选择的思考档位
   chatModels: { privateDefault: { provider: '', model: '', reasoningEffort: '' }, groupDefault: { provider: '', model: '', reasoningEffort: '' }, privates: {}, groups: {} },
@@ -761,6 +762,12 @@ export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   c.model.visionModel = vmProvider && vmModel ? { provider: vmProvider, model: vmModel } : { provider: '', model: '' }
   // 识图模型的思考强度和聊天模型分开设：只认「低 / 高 / 最高」三档，坏数据一律回到默认「低」
   c.model.visionReasoningEffort = VISION_EFFORTS.includes(c.model.visionReasoningEffort) ? c.model.visionReasoningEffort : 'low'
+  // 会话压缩线（面板「模型」页可调）：写进插件自己的 cordis.patch.yml，重启 DSH 生效。坏数据回默认，保留比例夹到压缩线以下
+  {
+    const ratios = normalizeRatios(c.model)
+    c.model.compactionThresholdRatio = ratios.thresholdRatio
+    c.model.compactionRetainRatio = ratios.retainRatio
+  }
   c.setupDone = bool(c.setupDone, false)
   c.ownerLevel = LEVELS.includes(c.ownerLevel) ? c.ownerLevel : 'full'
   c.multiPlatformPrivateSession = c.multiPlatformPrivateSession === true
