@@ -3192,12 +3192,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           reload()
         } finally { setBusy('') }
       }
-      const toggle = async (inst) => {
+      const toggle = async (inst, enabled = !inst.enabled) => {
         setBusy(inst.instance)
         try {
           const r = inst.legacy
-            ? await post('/platforms/legacy-qq/toggle', { enabled: !inst.enabled })
-            : await post('/platforms/toggle', { instance: inst.instance, enabled: !inst.enabled })
+            ? await post('/platforms/legacy-qq/toggle', { enabled })
+            : await post('/platforms/toggle', { instance: inst.instance, enabled })
           toast(r.message || (r.ok ? '已切换' : '没成功'), r.ok === false ? 'err' : 'ok')
           if (r.instances) {
             acceptData(r)
@@ -3406,7 +3406,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           right: h('span', { className: 'ab-badge' }, qqMigration.legacyQqEnabled ? '当前：旧版直连 QQ' : '当前：网关托管 QQ'),
         },
           legacyQq && !legacyQq.owned && !legacyQq.userEnabled && !legacyQq.blocked
-            ? h(Btn, { small: true, disabled: busy === 'qq', onClick: () => toggle({ instance: 'qq', legacy: true, enabled: false }) }, '允许旧版连接') : null,
+            ? h(Btn, { small: true, disabled: busy === 'qq', onClick: () => toggle({ instance: 'qq', legacy: true }, true) }, '允许旧版连接') : null,
           h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
             '阶段：' + (qqMigration.phaseLabel || qqMigration.phase)
             + (qqMigration.txnId ? ' · 事务 ' + qqMigration.txnId : '')),
@@ -3746,7 +3746,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         },
           h(Row, { label: '启用这个实例' }, inst.legacy && !legacyQq
             ? h('span', { className: 'ab-small ab-muted' }, '旧版直连模式：请到「QQ 网关」页启停')
-            : h(Switch, { on: Boolean(inst.enabled), disabled: busy === inst.instance || (inst.legacy && legacyQq?.blocked), onChange: () => toggle(inst) })),
+            : h(Switch, { on: Boolean(inst.enabled), disabled: busy === inst.instance || (inst.legacy
+              && (legacyQq?.blocked || (!inst.enabled && legacyQq?.needsPairReview && !legacyQq.configured))), onChange: () => toggle(inst) })),
           inst.self ? h(Row, { label: inst.legacy && inst.state !== 'connected' ? '配置的账号' : '登录账号' }, h('span', null, inst.self.name ? inst.self.name + '（' + inst.self.account + '）' : inst.self.account)) : null,
           inst.detail ? h('div', { className: cx('ab-small', inst.state === 'connected' ? 'ab-muted' : 'ab-note warn'), style: { marginBottom: 8 } }, inst.detail) : null,
           inst.instance === 'qq' && inst.migration && (inst.migration.paused || inst.migration.phase !== 'idle' || inst.migration.bufferTotal > 0 || inst.migration.overflowCount > 0 || inst.migration.corruptCount > 0)
@@ -4003,7 +4004,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
 
     function Connect({ st, draft, setDraft, toast, reload, saveChannel, testChannel, acceptPlatformState }) {
       const f = useField(draft, setDraft)
-      const diagnostics = useLegacyQqDiagnostics(st)
+      const diagnostics = useLegacyQqDiagnostics(st, st.legacyQq?.owned !== false)
       const sl = diagnostics ? diagnostics.snowluma || {} : st.snowluma || {}
       const onebot = diagnostics?.onebot || st.onebot || stoppedOnebot()
       const legacyQq = st.legacyQq
@@ -4104,8 +4105,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             otherProcs.length ? h('div', { className: 'ab-note warn', style: { marginTop: 8 } }, '另外看到 ' + otherProcs.length + ' 个老版 QQ（' + otherProcs.map((p) => (p.qqVersion || '版本未知') + '，pid ' + p.pid).join('；') + '）：SnowLuma 接不了，别用它登录机器人号。') : null) : null,
         ),
         h(Card, { title: '连接状态' },
+          legacyQq?.needsPairReview && !legacyQq.blocked ? h('div', { className: 'ab-note warn' },
+            '请核对旧版 QQ 设置。如需使用旧 QQ 主人账号，请先绑定到当前主人身份。') : null,
           legacyQq?.owned ? h(Row, { label: '启用旧版直连', hint: '先保存机器人号和连接设置，再启用并核对登录账号' },
-            h(Btn, { small: true, disabled: legacyQq.blocked, onClick: async () => {
+            h(Btn, { small: true, disabled: legacyQq.blocked || (!legacyQq.userEnabled && legacyQq.needsPairReview && !legacyQq.configured), onClick: async () => {
               const r = await post('/platforms/legacy-qq/toggle', { enabled: !legacyQq.userEnabled })
               toast(r.message, r.ok ? 'ok' : 'err')
               if (r.ok) { acceptPlatformState?.(r); reload() }

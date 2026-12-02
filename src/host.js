@@ -691,7 +691,8 @@ export function apply(ctx, opts = {}) {
   if (startupOwner && cfg.ownerQQ && legacyQqOwner !== startupOwner) {
     log.warn('配置里的 ownerQQ 与当前身份库主人不一致，已清空陈旧 ownerQQ 并重置授权代次')
     const actualQq = identity.accountOn(startupOwner, 'qq') || ''
-    try { cfg = saveConfig({ ...cfg, ownerQQ: actualQq, ownerPersonId: startupOwner }, { ...cfg, ownerAuthorization: undefined }) }
+    const pairReview = cfg.botQQ && cfg.botQQ !== cfg.ownerQQ ? { legacyQqPairReviewBot: cfg.botQQ } : {}
+    try { cfg = saveConfig({ ...cfg, ...pairReview, ownerQQ: actualQq, ownerPersonId: startupOwner }, { ...cfg, ownerAuthorization: undefined }) }
     catch { log.warn('重置不一致主人配置失败，本次启动沿用会话授权') }
   } else if (startupOwner !== cfg.ownerPersonId) {
     const verified = Boolean(startupOwner && !cfg.ownerPersonId && legacyQqOwner === startupOwner)
@@ -839,23 +840,37 @@ export function apply(ctx, opts = {}) {
   const personaMemoryRuntime = createPersonaMemoryRuntime({ getConfig, identity })
   let qqOwnershipRevision = 0
   const legacyQqOwnsConnection = () => cfg.legacyQqEnabled !== false
-  let legacyWasVerified = false
+  let legacyQqVerification = null
   let legacyQqChanging = false
-  const hasLegacyQqSettings = (conf) => Boolean(
-    (conf.botQQ && (conf.ownerQQ || identity.accountOn(identity.owner(), 'qq') || conf.snowluma?.webuiPassword))
-    || conf.snowluma?.wsUrl || conf.snowluma?.httpUrl
-    || conf.platforms?.qq?.wsUrl || conf.platforms?.qq?.httpUrl || conf.platforms?.qq?.selfId
-    || legacyWasVerified,
-  )
+  const legacyQqConnectionSettings = (conf) => [
+    conf.botQQ, conf.gateway, conf.snowluma.dir, conf.snowluma.httpUrl, conf.snowluma.wsUrl, conf.snowluma.httpToken, conf.snowluma.wsToken,
+  ]
+  const legacyQqVerificationScope = (conf, owner, ownerAccount) => [
+    ...legacyQqConnectionSettings(conf), conf.legacyQqEnabled, conf.legacyQqConnectionEnabled, owner, ownerAccount,
+    conf.snowluma.webuiPassword, conf.platforms?.qq?.wsUrl, conf.platforms?.qq?.httpUrl, conf.platforms?.qq?.selfId,
+  ]
+  function legacyQqSettings(conf) {
+    const owner = conf.botQQ ? identity.owner() || '' : ''
+    const ownerAccount = owner ? identity.accountOn(owner, 'qq') || '' : ''
+    if (legacyQqVerification && !isDeepStrictEqual(legacyQqVerification, legacyQqVerificationScope(conf, owner, ownerAccount))) {
+      legacyQqVerification = null
+    }
+    return {
+      configured: Boolean((conf.botQQ && (ownerAccount || conf.snowluma.webuiPassword || legacyQqVerification))
+        || conf.snowluma.wsUrl || conf.snowluma.httpUrl
+        || conf.platforms?.qq?.wsUrl || conf.platforms?.qq?.httpUrl || conf.platforms?.qq?.selfId),
+      needsPairReview: Boolean(conf.legacyQqPairReviewBot && !ownerAccount),
+    }
+  }
   const legacyQqState = () => {
     const owned = legacyQqOwnsConnection()
-    const configured = hasLegacyQqSettings(cfg)
+    const { configured, needsPairReview } = legacyQqSettings(cfg)
     const blocked = Boolean(qqOwnershipTransfer || isQqRecoveryPaused())
     const userEnabled = cfg.legacyQqConnectionEnabled ?? !(
-      owned && !configured && !blocked && cfg.setupDone && configuredExternalOwner()
+      owned && !configured && !blocked && (needsPairReview || (cfg.setupDone && configuredExternalOwner()))
     )
     const available = owned && userEnabled && !blocked
-    return { owned, configured, userEnabled, available, active: available && cfg.enabled, blocked }
+    return { owned, configured, needsPairReview: owned && needsPairReview, userEnabled, available, active: available && cfg.enabled, blocked }
   }
   const legacyQqAvailable = () => legacyQqState().available
   const legacyQqActive = () => legacyQqState().active
@@ -891,10 +906,17 @@ export function apply(ctx, opts = {}) {
     return before
   }
   const publishConfig = (before) => {
-    // 改机器人号后旧连接的核对结果立刻失效，必须重新核对才能处理消息或完成向导。
-    if (before.botQQ !== cfg.botQQ) {
+    const ownershipChanged = before.legacyQqEnabled !== cfg.legacyQqEnabled
+    // 已验号的证据与当时的连接配置和主人绑定。配置改回原值也要重新验号。
+    if (legacyQqVerification) legacyQqSettings(cfg)
+    const connectionChanged = !isDeepStrictEqual(legacyQqConnectionSettings(before), legacyQqConnectionSettings(cfg))
+    if (connectionChanged && legacyQqOwnsConnection()) {
       wrongAccount = ''
-      if (legacyQqActive() && onebotState === 'connected') onebot.restart()
+      if (onebotState !== 'stopped' && legacyQqActive()) onebot.restart()
+      else if (onebotState !== 'stopped') {
+        onebot.stop()
+        rebindLegacyQq()
+      }
     }
     secrets()
     if (before.persona.current !== cfg.persona.current || before.persona.dataOwner !== cfg.persona.dataOwner) {
@@ -902,7 +924,6 @@ export function apply(ctx, opts = {}) {
     }
     if (bridge && (before.bridge.dshTools !== cfg.bridge.dshTools || before.persona.current !== cfg.persona.current)) bridge.refresh()
     const platformsChanged = JSON.stringify(before.platforms) !== JSON.stringify(cfg.platforms)
-    const ownershipChanged = before.legacyQqEnabled !== cfg.legacyQqEnabled
     const legacyChoiceChanged = before.legacyQqConnectionEnabled !== cfg.legacyQqConnectionEnabled
     if (platformsChanged || ownershipChanged || (!legacyQqOwnsConnection() && before.enabled !== cfg.enabled)) {
       if (hasAnyPlatform() && !platformGateway) ensureGateway()
@@ -1077,6 +1098,8 @@ export function apply(ctx, opts = {}) {
   async function checkLogin() {
     if (!legacyQqActive()) return
     const generation = loginGeneration
+    const owner = identity.owner() || ''
+    const verification = legacyQqVerificationScope(cfg, owner, owner ? identity.accountOn(owner, 'qq') || '' : '')
     const current = () => generation === loginGeneration && legacyQqActive() && onebotState === 'connected'
     verifying = true
     pendingEvents = []
@@ -1098,7 +1121,7 @@ export function apply(ctx, opts = {}) {
       const confirmed = await snowluma.confirmLogin(uin)
       if (!current()) return
       if (confirmed) {
-        legacyWasVerified = true
+        legacyQqVerification = verification
         loginSnapshot = { uin, nickname: info?.nickname || '', at: Date.now() }
         loginOk = true
         rebindLegacyQq()
@@ -1181,7 +1204,8 @@ export function apply(ctx, opts = {}) {
   }
   function configuredExternalOwner() {
     const owner = identity.owner()
-    return Boolean(owner && wizardPlatforms().some(({ platform }) => platform !== 'qq' && identity.accountOn(owner, platform)))
+    return Boolean(owner && wizardPlatforms().some(({ instance, platform }) =>
+      instance !== defaultPlatform && identity.accountOn(owner, platform)))
   }
   const gatewayQqStatus = () => platformGateway?.instances().find((status) => status.instance === defaultPlatform)
   let lastBlockedRoute = null // { at, reason, target, purpose }
@@ -4486,7 +4510,7 @@ export function apply(ctx, opts = {}) {
       ? `${qqRecoveryPausedMessage}${mig.guard?.reason ? `（${mig.guard.reason}）` : ''}`
       : qqOwnershipTransfer
         ? qqTransferMessage
-        : !legacy.userEnabled ? '已停用'
+        : !legacy.userEnabled ? (legacy.needsPairReview ? '请核对旧版 QQ 设置。如需使用旧 QQ 主人账号，请先绑定到当前主人身份。' : '已停用')
           : !cfg.enabled ? '总开关关闭'
             : wrongAccount ? '账号与配置的机器人号不符，请核对后重试' : '旧版直连 QQ（由连接页管理）',
     self: cfg.botQQ ? { account: String(cfg.botQQ), name: '' } : null,
@@ -4494,7 +4518,7 @@ export function apply(ctx, opts = {}) {
     settings: [],
     migration: qqMigrationSummary(mig),
   })
-  const showLegacyQqInstance = (legacy) => legacy.owned && (legacy.configured || legacy.userEnabled || legacy.blocked)
+  const showLegacyQqInstance = (legacy) => legacy.owned && (legacy.configured || legacy.needsPairReview || legacy.userEnabled || legacy.blocked)
   const platformInstancesSummary = () => {
     if (platformGateway) return knownPlatformInstances()
     const list = []
@@ -4770,12 +4794,9 @@ export function apply(ctx, opts = {}) {
     }
     let pw = null
     if (newPw && newPw !== before.snowluma.webuiPassword) pw = await snowluma.setPassword(newPw)
-    const changedConn = before.gateway !== cfg.gateway || ['httpUrl', 'wsUrl', 'httpToken', 'wsToken', 'dir'].some((k) => before.snowluma[k] !== cfg.snowluma[k])
     // 换了模型：思考强度和「能不能看图」的探测结果都得重来，不然要等 10 分钟缓存过期
     const changedModel = before.model.provider !== cfg.model.provider || before.model.model !== cfg.model.model
     if (changedModel) { clearReasoningCache(); clearVisionCache() }
-    if (changedConn || before.botQQ !== cfg.botQQ) wrongAccount = ''
-    if (changedConn && legacyQqActive() && onebot.state !== 'stopped') onebot.restart()
     if (!before.enabled && cfg.enabled) setTimeout(safe(watchdog, '看门狗'), 100)
     if (before.enabled && !cfg.enabled) onebot.stop()
     log.info(`设置已保存｜总开关 ${cfg.enabled ? '开' : '关'}｜试运行 ${cfg.dryRun && !cfg.debug ? '开' : '关'}｜调试 ${cfg.debug ? '开' : '关'}`)
@@ -5647,7 +5668,7 @@ export function apply(ctx, opts = {}) {
         return { ok: false, message: '不支持的向导完成类型' }
       }
       const firstExternal = external && selected && legacyQqOwnsConnection() && !cfg.setupDone
-        && cfg.legacyQqConnectionEnabled === undefined && !hasLegacyQqSettings(cfg) && !legacyQqState().blocked
+        && cfg.legacyQqConnectionEnabled === undefined && !legacyQqSettings(cfg).configured && !legacyQqState().blocked
       const wasLegacyActive = legacyQqActive()
       setConfig({ ...cfg, ownerPersonId: ownerId, setupDone: true, ...(firstExternal ? { legacyQqConnectionEnabled: false } : {}) })
       if (firstExternal || (wasLegacyActive && !legacyQqActive())) await stopLegacyQqConnection()
@@ -6758,6 +6779,9 @@ export function apply(ctx, opts = {}) {
     const b = await readBody(req)
     const platform = String(b.platform || '').trim()
     if (!platform) return { ok: false, message: '先选要添加的平台' }
+    if (platform === defaultPlatform && legacyQqOwnsConnection()) {
+      return { ok: false, code: 'LEGACY_QQ_OWNS_DEFAULT', message: '默认 QQ 由旧版直连持有，请通过托管迁移切换' }
+    }
     if (!platformGateway) ensureGateway()
     const entry = (platformGateway?.catalog?.() || []).find((x) => x.id === platform)
     if (!entry) return { ok: false, message: '这个平台端没有注册' }
@@ -6790,6 +6814,9 @@ export function apply(ctx, opts = {}) {
       return { ok: false, code: 'LEGACY_QQ_BUSY', message: '默认 QQ 正在切换或等待恢复，暂不能更改旧版连接' }
     }
     if (!legacy.configured && !cfg.botQQ) return { ok: false, code: 'LEGACY_QQ_UNCONFIGURED', message: '请先在 QQ 详细设置配置旧版连接' }
+    if (enabled && legacy.needsPairReview && !legacy.configured) {
+      return { ok: false, code: 'LEGACY_QQ_UNCONFIGURED', message: '请先核对旧版 QQ 设置并保存连接参数' }
+    }
     if (enabled && (!/^\d{5,11}$/.test(cfg.botQQ) || (cfg.gateway === 'onebot' && !/^wss?:\/\//i.test(cfg.snowluma.wsUrl || '')))) {
       return { ok: false, code: 'LEGACY_QQ_UNCONFIGURED', message: '请先填写机器人 QQ 号及所需的 OneBot WebSocket 地址' }
     }

@@ -36,14 +36,17 @@ async function waitFor(predicate, message) {
     if (await predicate()) return
     await delay(20)
   }
-  assert.fail(message)
+  assert.fail(typeof message === 'function' ? message() : message)
 }
 
 async function waitForLegacyLogin(fake) {
+  let stage = ''
   await waitFor(async () => {
-    const { onebot } = (await fake.call('/state')).json()
-    return onebot.state === 'connected' && !onebot.problem
-  }, '旧版直连应完成 QQ 登录核对')
+    const { legacyQq } = (await fake.call('/panel/pulse')).json()
+    stage = legacyQq?.stage || ''
+    return legacyQq?.owned && stage === 'connected'
+  }, () => `旧版直连应完成 QQ 登录核对，最后阶段：${stage}；${fake.logs.filter(line =>
+    /QQ 网关|核对登录/.test(line)).slice(-4).join('；')}`)
 }
 
 function makeMemoryPersistenceHub(t, { mode = 'telemetry-only', closeLog = [] } = {}) {

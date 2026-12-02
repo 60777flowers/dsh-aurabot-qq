@@ -6,6 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { createFakeDsh } from './helpers/fake-dsh.js'
 import { startMockOneBot } from './helpers/mock-onebot.js'
+import { createIdentity } from '../src/gateway/identity.js'
+import { makeFakeAdapter } from './helpers/fake-adapter.js'
 
 // 全量并跑时两个 mock OneBot 的握手和群消息排队会被明显拉长；这个用例本身
 // 等的是状态推进，不是固定时延，所以给足超时，避免把资源竞争误报成功能回归。
@@ -18,7 +20,7 @@ async function waitFor(predicate, message, timeoutMs = 20000) {
   assert.fail(message)
 }
 
-async function startHost(t, { legacyQqEnabled = false, groups = [], legacySelf, config = {} } = {}) {
+async function startHost(t, { legacyQqEnabled = false, groups = [], legacySelf, config = {}, beforeApply, hostOptions } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'aurabot-qq-owner-'))
   const oldDir = process.env.AURABOT_DATA_DIR
   const oldWorkspace = process.env.AURABOT_WORKSPACE
@@ -64,14 +66,112 @@ async function startHost(t, { legacyQqEnabled = false, groups = [], legacySelf, 
       wsToken: legacy.token,
     },
     platforms: { qq: platform },
-    ...config,
+    ...(typeof config === 'function' ? config(platform) : config),
   }))
 
   const { apply } = await import('../src/host.js')
-  host = apply(fake.ctx)
+  beforeApply?.(dataDir)
+  host = apply(fake.ctx, hostOptions)
   await host.ready
   return { host, fake, legacy, managed, botQQ, ownerQQ, platform, dataDir }
 }
+
+test('升级后仅启用辅助 QQ 时不显示或启动默认 QQ，添加接口保留旧版归属', async (t) => {
+  const { host, fake, legacy } = await startHost(t, {
+    legacyQqEnabled: true,
+    config: (platform) => ({ botQQ: '', snowluma: {}, platforms: { 'qq#2': platform } }),
+  })
+  const bootstrap = (await fake.call('/panel/bootstrap')).json()
+  assert.equal(bootstrap.legacyQq.userEnabled, false)
+  assert.equal(bootstrap.snowluma, null)
+  assert.deepEqual(bootstrap.connections.map(({ instanceId }) => instanceId), ['qq#2'])
+  const before = host.getConfig().platforms.qq
+  const add = (await fake.call('/platforms/add', { platform: 'qq' })).json()
+  assert.equal(add.code, 'LEGACY_QQ_OWNS_DEFAULT')
+  assert.deepEqual(host.getConfig().platforms.qq, before)
+  assert.equal(host.getConfig().legacyQqConnectionEnabled, undefined)
+  const platforms = (await fake.call('/platforms')).json()
+  assert.equal(platforms.instances.some(({ legacy: direct }) => direct), false)
+  assert.equal((await fake.call('/onebot/reconnect')).json().ok, false)
+  assert.equal(legacy.calls.length, 0)
+})
+
+test('旧版 QQ 配对仅保留核对入口，重启后仍不产生 QQ 主人绑定', async (t) => {
+  for (const boundElsewhere of [false, true]) {
+    await t.test(boundElsewhere ? '旧 QQ 已绑定其他人' : '旧 QQ 尚未绑定', async (subtest) => {
+      let identity
+      let owner
+      let holder
+      const hostOptions = { adapters: [() => makeFakeAdapter({ id: 'feishu', name: '测试飞书' })] }
+      const { host, fake, legacy, ownerQQ } = await startHost(subtest, {
+        legacyQqEnabled: true, hostOptions,
+        config: { gateway: 'snowluma', snowluma: { autoStart: false, autoAttach: false }, platforms: { feishu: { enabled: true } } },
+        beforeApply(dataDir) {
+          identity = createIdentity({ dataDir: join(dataDir, 'gateway'), log: { info() {}, warn() {}, error() {} } })
+          owner = identity.claimOwner('feishu', 'ou_owner')
+          if (boundElsewhere) holder = identity.resolve('qq', '10000001')
+        },
+      })
+      const check = async (plugin, dsh) => {
+        const bootstrap = (await dsh.call('/panel/bootstrap')).json()
+        assert.equal(bootstrap.legacyQq.needsPairReview, true)
+        assert.equal(bootstrap.legacyQq.configured, false)
+        assert.equal(bootstrap.legacyQq.userEnabled, false)
+        assert.equal(bootstrap.legacyQq.active, false)
+        assert.equal(bootstrap.snowluma, null)
+        assert.deepEqual(bootstrap.connections.map(({ instanceId }) => instanceId), ['feishu'])
+        const view = (await dsh.call('/platforms')).json()
+        const legacyCard = view.instances.find(({ legacy: direct }) => direct)
+        assert.match(legacyCard?.detail || '', /核对旧版 QQ/)
+        assert.equal((await dsh.call('/platforms/legacy-qq/toggle', { enabled: true })).json().ok, false)
+        assert.equal((await dsh.call('/onebot/reconnect')).json().ok, false)
+        assert.equal(plugin.getConfig().ownerQQ, '')
+        assert.equal(plugin.getConfig().ownerPersonId, owner)
+        assert.equal(plugin.getConfig().legacyQqConnectionEnabled, undefined)
+        assert.equal(Boolean(identity.accountOn(owner, 'qq')), false)
+        assert.equal(identity.lookup('qq', ownerQQ) || null, holder || null)
+        assert.equal(legacy.calls.length, 0)
+      }
+      await check(host, fake)
+      assert.equal((await fake.call('/save', { ownerName: '现有主人', legacyQqPairReviewBot: null })).json().ok, true)
+      await host.gateway?.stopAll()
+      fake.dispose()
+      const restarted = createFakeDsh({ brain: async () => '收到' })
+      const { apply } = await import('../src/host.js')
+      const restored = apply(restarted.ctx, hostOptions)
+      try {
+        await restored.ready
+        await check(restored, restarted)
+      } finally {
+        await restored.gateway?.stopAll()
+        restarted.dispose()
+      }
+    })
+  }
+})
+
+test('清除旧版连接地址后保留的机器人号不能沿用旧验号结果', async (t) => {
+  const { fake, legacy } = await startHost(t, {
+    legacyQqEnabled: true,
+    config: (platform) => ({ ownerQQ: '', platforms: { 'qq#2': platform } }),
+    hostOptions: { adapters: [() => makeFakeAdapter({ id: 'feishu', name: '测试飞书' })] },
+    beforeApply(dataDir) {
+      const identity = createIdentity({ dataDir: join(dataDir, 'gateway'), log: { info() {}, warn() {}, error() {} } })
+      identity.claimOwner('feishu', 'ou_owner')
+    },
+  })
+  assert.equal((await fake.call('/onebot/reconnect')).json().ok, true)
+  const addresses = { wsUrl: '', httpUrl: '' }
+  const saved = (await fake.call('/save', {
+    snowluma: addresses, platforms: { qq: addresses, feishu: { enabled: true } },
+  })).json()
+  assert.equal(saved.ok, true, saved.message)
+  const view = (await fake.call('/platforms')).json()
+  assert.equal(view.legacyQq.configured, false)
+  assert.equal(view.legacyQq.userEnabled, false)
+  assert.equal(view.instances.some(({ legacy: direct }) => direct), false)
+  await waitFor(() => legacy.connected() === 0, '清除配置后旧版连接仍在线')
+})
 
 test('网关 QQ 本号群消息只补进对应群上下文，不触发回复', async (t) => {
   const { host, fake, managed, botQQ, ownerQQ } = await startHost(t, { groups: ['555', '556'] })
