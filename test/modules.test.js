@@ -284,6 +284,22 @@ test('联动：开放接口要密钥，只能发给白名单，能调模块', as
   assert.equal(api.getConfig().bridge.token, token)
 })
 
+test('联动：发送的 HTTP 连接被重置时返回未确认送达，且不会自动重发', async () => {
+  await fake.call('/save', { bridge: { http: true } })
+  const token = (await fake.call('/bridge/token')).json().token
+  const header = { authorization: 'Bearer ' + token }
+  const count = () => sentTo(OWNER).filter((text) => text === '回执测试').length
+  mock.state.resetNextHttpAction = 'send_private_msg'
+  const receipt = (await fake.call('/open/send', { text: '回执测试' }, header)).json()
+  assert.equal(receipt.ok, false)
+  assert.equal(receipt.sentCount, 0)
+  assert.equal(receipt.queued, false)
+  assert.match(receipt.message, /未确认送达/)
+  assert.equal(count(), 1, '发送结果未确认时不能自动改走 WS 或重新发送')
+  assert.equal((await fake.call('/open/send', { text: '后续联动消息' }, header)).json().ok, true)
+  assert.equal(sentTo(OWNER).filter((text) => text === '后续联动消息').length, 1)
+})
+
 test('联动：别的 DSH 插件能 ctx.get(aurabot)；打开后 DSH 会话有全局工具，她自己的 QQ 会话屏蔽掉', async () => {
   const svc = fake.ctx.get('aurabot')
   assert.ok(svc && typeof svc.send === 'function')

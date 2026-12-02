@@ -135,6 +135,11 @@ export async function startMockOneBot({ selfId = '20000002', token = 'mock-token
     res.setHeader('content-type', 'application/json')
     try {
       calls.push({ action, params, t: Date.now() }) // 记「收到请求」的时间，不是延迟之后
+      if (state.resetNextHttpAction === action) {
+        state.resetNextHttpAction = ''
+        req.socket.destroy()
+        return
+      }
       await waitLogin(action)
       const data = handle(action, params)
       res.end(JSON.stringify({ status: 'ok', retcode: 0, data }))

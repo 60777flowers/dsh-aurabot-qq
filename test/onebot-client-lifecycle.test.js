@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { test } from 'node:test'
 import { createOneBotClient } from '../src/onebot/client.js'
 
@@ -55,6 +56,27 @@ function createHarness(t, { httpUrl = '' } = {}) {
   sockets[0].open()
   return { client, endpoint, events, sockets, states }
 }
+
+test('OneBot HTTP 不把查询或发送留在可复用的空闲连接上', async (t) => {
+  const requests = []
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* 读完本次请求体 */ }
+    requests.push({ path: req.url, connection: req.headers.connection, socket: req.socket })
+    res.end(JSON.stringify({ retcode: 0, data: {} }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    return new Promise(resolve => server.close(resolve))
+  })
+  const { client } = createHarness(t, { httpUrl: `http://127.0.0.1:${server.address().port}` })
+  await client.call('get_login_info')
+  await client.call('send_private_msg', { user_id: 10000001, message: '测试' })
+  assert.deepEqual(requests.map(({ path, connection }) => [path, connection]), [
+    ['/get_login_info', 'close'], ['/send_private_msg', 'close'],
+  ])
+  assert.notEqual(requests[0].socket, requests[1].socket)
+})
 
 test('stopAndWait 等到旧 WS 实际关闭，停止后丢弃旧事件和在途回执', async (t) => {
   const { client, events, sockets } = createHarness(t)
