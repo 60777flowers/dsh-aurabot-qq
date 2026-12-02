@@ -20,8 +20,10 @@ import {
   readDataEpoch,
   readMigrationTxn,
   readRecoveryGuard,
+  sha256Json,
   updateMigrationTxn,
   verifyPersistedInboxMessage,
+  verifyRawQqSnapshot,
   writeRecoveryGuard,
 } from '../src/core/qq-gateway-migration.js'
 import { makeFakeAdapter } from './helpers/fake-adapter.js'
@@ -34,14 +36,17 @@ async function waitFor(predicate, message) {
     if (await predicate()) return
     await delay(20)
   }
-  assert.fail(message)
+  assert.fail(typeof message === 'function' ? message() : message)
 }
 
 async function waitForLegacyLogin(fake) {
+  let stage = ''
   await waitFor(async () => {
-    const { onebot } = (await fake.call('/state')).json()
-    return onebot.state === 'connected' && !onebot.problem
-  }, '旧版直连应完成 QQ 登录核对')
+    const { legacyQq } = (await fake.call('/panel/pulse')).json()
+    stage = legacyQq?.stage || ''
+    return legacyQq?.owned && stage === 'connected'
+  }, () => `旧版直连应完成 QQ 登录核对，最后阶段：${stage}；${fake.logs.filter(line =>
+    /QQ 网关|核对登录/.test(line)).slice(-4).join('；')}`)
 }
 
 function makeMemoryPersistenceHub(t, { mode = 'telemetry-only', closeLog = [] } = {}) {
@@ -252,6 +257,24 @@ test('held 期间有界缓冲磁盘落盘、崩溃状态收敛（dispatching -> 
     ])
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('旧版 QQ 启停快照区分历史缺项、明确缺省和显式布尔值', () => {
+  const key = 'legacyQqConnectionEnabled'
+  const fresh = captureRawQqSnapshot({})
+  const { hash, ...oldBody } = structuredClone(fresh)
+  delete oldBody.scalars[key]
+  const old = { ...oldBody, hash: sha256Json(oldBody) }
+  assert.equal(verifyRawQqSnapshot(old), true)
+  assert.equal(applyRawQqSnapshot({ [key]: false }, old)[key], false)
+
+  assert.deepEqual(fresh.scalars[key], { present: false })
+  assert.equal(Object.hasOwn(applyRawQqSnapshot({ [key]: true }, fresh), key), false)
+  for (const value of [true, false]) {
+    const snapshot = captureRawQqSnapshot({ [key]: value })
+    assert.deepEqual(snapshot.scalars[key], { present: true, value })
+    assert.equal(applyRawQqSnapshot({ [key]: !value }, snapshot)[key], value)
   }
 })
 

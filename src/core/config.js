@@ -684,11 +684,14 @@ function normalizeOwnerPrimary(raw) {
 export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   c.enabled = bool(c.enabled, false)
   c.legacyQqEnabled = bool(c.legacyQqEnabled, true)
+  if (typeof c.legacyQqConnectionEnabled !== 'boolean') delete c.legacyQqConnectionEnabled
   c.dryRun = bool(c.dryRun, true)
   c.debug = bool(c.debug, false)
   if (c.debug) c.dryRun = true
   c.conversationContext = { enabled: bool(c.conversationContext?.enabled, false) }
   c.botQQ = qq(c.botQQ)
+  // 仅用于提示旧版设置待核对。显式启停或更换机器人后不再沿用。
+  if (!c.botQQ || c.legacyQqPairReviewBot !== c.botQQ || typeof c.legacyQqConnectionEnabled === 'boolean') delete c.legacyQqPairReviewBot
   c.ownerQQ = qq(c.ownerQQ)
   c.ownerPersonId = typeof c.ownerPersonId === 'string' || typeof c.ownerPersonId === 'number' ? String(c.ownerPersonId).trim() : ''
   c.approvalNotify = bool(c.approvalNotify, true)
@@ -1599,6 +1602,7 @@ export function publicConfig(cfg) {
   // 旧配置里从派生值过来的情形，不额外造字段。
   if (c.memory?.vector && cfg?.memory?.vector?.mode) c.memory.vector.mode = cfg.memory.vector.mode
   delete c.ownerAuthorization
+  delete c.legacyQqPairReviewBot
   // 面板上的「试运行」只表示「试运行但不调试」：调试开着时它显示为关
   c.dryRun = Boolean(c.dryRun && !c.debug)
   // 面板要能显示/修改「单个聊天的思考档位」（chatEfforts），所以回传这份配置；
@@ -1678,6 +1682,9 @@ export function mergeFromPanel(current, incoming) {
   next.bridge.token = current.bridge?.token || ''
   // 默认 QQ 的托管状态由迁移流程切换。
   next.legacyQqEnabled = bool(current.legacyQqEnabled, true)
+  if (typeof current.legacyQqConnectionEnabled === 'boolean') next.legacyQqConnectionEnabled = current.legacyQqConnectionEnabled
+  else delete next.legacyQqConnectionEnabled
+  next.legacyQqPairReviewBot = current.legacyQqPairReviewBot
   // 共享会话由通讯平台专用接口校验宿主能力后写入。
   next.multiPlatformPrivateSession = current.multiPlatformPrivateSession === true
   next.sharedSteerEnabled = current.sharedSteerEnabled
@@ -1766,6 +1773,7 @@ export const QQ_SNAPSHOT_SCALAR_KEYS = Object.freeze([
   'ownerQQ',
   'ownerPersonId',
   'multiPlatformPrivateSession',
+  'legacyQqConnectionEnabled',
 ])
 export const QQ_SNAPSHOT_OBJECT_KEYS = Object.freeze(['gateway', 'snowluma', 'ownerPrimary'])
 
@@ -1782,6 +1790,9 @@ export function qqOwnershipConfigSnapshot(c) {
     c?.ownerPrimary,
     c?.snowluma,
     c?.multiPlatformPrivateSession,
+    typeof c?.legacyQqConnectionEnabled === 'boolean'
+      ? { present: true, value: c.legacyQqConnectionEnabled }
+      : { present: false },
   ]
 }
 

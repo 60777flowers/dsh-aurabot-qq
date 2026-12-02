@@ -64,7 +64,7 @@ function loadPanel() {
   const source = CLIENT()
   const marker = '    exports.apply = apply'
   assert.ok(source.includes(marker), 'client.js 的导出锚点变了，测试要跟着改')
-  const inject = '    exports.panelTest = { AurabotPage, Overview, MoreSettings, RecentLogs, TABS, pollPanel, ReplyDraftStatus, DisconnectNotice, Connect }\n' + marker
+  const inject = '    exports.panelTest = { AurabotPage, Overview, MoreSettings, RecentLogs, TABS, pollPanel, ReplyDraftStatus, DisconnectNotice, Connect, Platforms, Wizard }\n' + marker
   const script = new Script(source.replace(marker, inject), { filename: 'client/client.js' })
   const store = new Map()
   const calls = []
@@ -1690,6 +1690,92 @@ test('轻量页签显示已知 SnowLuma 缓存状态，缓存失效时隐藏', a
   await new Promise(setImmediate)
   assert.doesNotMatch(text(p.render().tree), /SnowLuma (运行中|未安装|没启动)/)
   assert.ok(!requests.some(url => url.endsWith('/state')))
+})
+
+test('外部平台上线且旧版停用时，迟到的旧快照不能恢复 QQ 提示', async t => {
+  const snow = { installed: true, running: true, compat: { status: 'outdated', message: '旧版状态' } }
+  const { p } = await panelWithPendingDetails(true, true, snow)
+  t.after(() => p.React.unmount())
+  p.state[3] = 'logs'
+  assert.match(text(p.render().tree), /SnowLuma 运行中/)
+  await flush()
+  const fetch = p.env.fetch
+  let pulse = {
+    ...minimalBoot, configRevision: 2, snowluma: null,
+    legacyQq: { owned: true, enabled: false, userEnabled: false, active: false, stage: 'stopped' },
+    connections: [{ platform: 'feishu', instanceId: 'feishu', enabled: true, stage: 'connected', verified: true }],
+  }
+  p.env.fetch = async (url, opts) => url.endsWith('/panel/pulse') ? reply(pulse) : fetch(url, opts)
+  p.refreshVisible()
+  await flush()
+  assert.equal(p.state[0].onebot.state, 'stopped')
+  pulse = { ...minimalBoot, snowluma: snow }
+  p.refreshVisible()
+  await flush()
+  const display = text(p.render().tree)
+  assert.match(display, /在线 · 试运行/)
+  assert.doesNotMatch(display, /SnowLuma (运行中|未安装|没启动)|建议升级 SnowLuma|QQ 没连上/)
+})
+
+test('通讯页按根面板的版本拒绝旧实例快照，也接受新宿主较小的版本号', async t => {
+  const p = loadPanel()
+  t.after(() => p.React.unmount())
+  const bootId = minimalBoot.bootId
+  const nextBootId = '00000000-0000-4000-8000-000000000001'
+  const base = { ...minimalSt, bootId, configRevision: 1 }
+  const legacyQq = { owned: true, configured: true, userEnabled: true }
+  const instance = { instance: 'qq', platform: 'qq', legacy: true, enabled: true, state: 'connected', name: '旧实例快照' }
+  let view = { ok: true, bootId, configRevision: 1, legacyQq, instances: [instance] }
+  p.env.fetch = async (url) => reply(url.endsWith('/platforms') ? view : {})
+  const render = (st) => text(p.render('Platforms', { st, draft: minimalDraft, setDraft() {}, reload() {}, go() {} }).tree)
+  render(base)
+  await flush()
+  assert.match(render(base), /旧实例快照/)
+
+  const stopped = { ...base, configRevision: 2, legacyQq: { ...legacyQq, userEnabled: false } }
+  assert.doesNotMatch(render(stopped), /旧实例快照/)
+  await flush()
+  assert.doesNotMatch(render(stopped), /旧实例快照/)
+
+  view = { ...view, bootId: nextBootId, configRevision: 0, instances: [{ ...instance, name: '新宿主实例' }] }
+  const restarted = { ...base, bootId: nextBootId, configRevision: 0 }
+  render(restarted)
+  await flush()
+  assert.match(render(restarted), /新宿主实例/)
+})
+
+test('网关迁移成功但完成请求失败，重试只提交严格的网关完成请求', async t => {
+  const p = loadPanel()
+  t.after(() => p.React.unmount())
+  p.store.set('aurabot.wiz.mode', 'qq-gateway')
+  p.store.set('aurabot.wiz.v2', '1')
+  p.store.set('aurabot.wiz', '5')
+  const posts = []
+  let ownerMode = 'legacy'
+  let finishCount = 0
+  let closed = 0
+  p.env.fetch = async (url, opts = {}) => {
+    const endpoint = url.replace('/aurabot/api', '')
+    if (opts.method === 'POST') posts.push([endpoint, JSON.parse(opts.body)])
+    if (endpoint === '/platforms/qq-migration') return reply({ ok: true, ownerMode, phase: 'idle' })
+    if (endpoint === '/platforms/qq-migration/start') {
+      ownerMode = 'gateway'
+      return reply({ ok: true, platforms: { qqMigration: { ownerMode } } })
+    }
+    if (endpoint === '/setup/done') return reply({ ok: ++finishCount > 1 })
+    if (endpoint === '/backup/state') return reply({ ok: true, list: [] })
+    return reply({ ok: true })
+  }
+  const props = { st: { ...minimalSt, backup: { list: [] }, config: { ...minimalSt.config, setupDone: false } },
+    draft: { ...minimalDraft, botQQ: '20000002', gateway: 'onebot', snowluma: { wsUrl: 'ws://127.0.0.1:3001' } },
+    setDraft() {}, save: async () => true, toast() {}, reload() {}, onClose: () => closed++ }
+  const render = () => p.render('Wizard', props).tree
+  await findButton(render(), '完成并切换到网关托管').props.onClick()
+  assert.equal(closed, 0)
+  await findButton(render(), '完成设置').props.onClick()
+  assert.equal(closed, 1)
+  assert.deepEqual(posts.map(([path]) => path), ['/platforms/qq-migration/preflight', '/platforms/qq-migration/start', '/setup/done', '/setup/done'])
+  assert.deepEqual(posts.at(-1)[1], { platformOnly: true, completion: 'qq-gateway', platform: 'qq', instance: 'qq' })
 })
 
 test('首次安装从中性骨架经合并首屏进入向导，期间不显示概览统计卡', async t => {

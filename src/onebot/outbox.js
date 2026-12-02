@@ -111,13 +111,15 @@ export function createOutbox ({ file = dataDir('outbox', 'queue.json'), log, now
   /**
    * 连接后按顺序补发。call(action, params, { retries: 0 }) 由调用方提供。
    * maySend(item) 返回 false 的条目丢弃（beta 的模式切换规则）；onFlushed(item, result) 在补发成功后回调送达回执。
+   * shouldContinue() 在发送下一条前重新核对连接资格，暂停时保留尚未处理的条目。
    * 仅 transport 失败保留；uncertain / 业务错误丢弃，避免重复发或永远堵住队列。
    */
-  async function flush (call, maySend = () => true, onFlushed) {
+  async function flush (call, maySend = () => true, onFlushed, shouldContinue = () => true) {
     load()
     let sent = 0
     let dropped = 0
     for (const item of list()) {
+      if (!shouldContinue()) break
       const at = now()
       if (item.expiresAt <= at) {
         remove(item.id)

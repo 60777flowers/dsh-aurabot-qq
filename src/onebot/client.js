@@ -118,7 +118,8 @@ export function createOneBotClient({ endpoint, onEvent, onState, log, retryDelay
       httpRequests.add(ctrl)
       const t = setTimeout(() => ctrl.abort(), timeoutMs)
       try {
-        const headers = { 'content-type': 'application/json' }
+        // 网关可能已关闭空闲连接。发送请求使用短连接，避免复用旧连接后结果无法确认。
+        const headers = { 'content-type': 'application/json', connection: 'close' }
         if (ep.httpToken) headers.authorization = `Bearer ${ep.httpToken}`
         const r = await fetch(`${ep.httpUrl.replace(/\/+$/, '')}/${action}`, {
           method: 'POST', headers, body: JSON.stringify(params), signal: ctrl.signal,

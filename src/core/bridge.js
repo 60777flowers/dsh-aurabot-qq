@@ -76,9 +76,19 @@ export function createBridge({ ctx, getConfig, setConfig, hub, mods, identity, r
       const why = canSend(t)
       if (why) return { ok: false, message: why }
       if (!String(text || '').trim()) return { ok: false, message: '要说点什么' }
-      await hub.deliver(t, String(text))
       const cfg = getConfig()
-      return { ok: true, message: !cfg.enabled ? '总开关关着，没真发' : cfg.dryRun ? '试运行，只进了日志' : '发出去了' }
+      const receipt = await hub.deliver(t, String(text))
+      if (!cfg.enabled || cfg.dryRun) return { ok: true, message: !cfg.enabled ? '总开关关着，没真发' : '试运行，只进了日志' }
+      const sentCount = receipt?.sentCount || 0
+      const queued = Boolean(receipt?.queuedTypes?.length)
+      const failed = receipt?.failed || 0
+      if (!sentCount || queued || failed) {
+        const message = sentCount
+          ? '部分消息已发送，其余消息等待补发或尚未确认送达'
+          : queued ? '消息已排队，尚未送达' : '消息未确认送达，请查看发送日志'
+        return { ok: false, sentCount, queued, failed, message }
+      }
+      return { ok: true, message: '发出去了' }
     },
     /** 让她自己想一想再说（走她的人格和记忆）。to 填了就把她的回答发过去。 */
     think: async ({ prompt, to } = {}) => {
