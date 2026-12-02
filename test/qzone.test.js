@@ -12,6 +12,8 @@ const { dataDir, readJson, writeJson } = await import('../src/core/store.js')
 const noopLog = { info() {}, warn() {} }
 const hub = { chatLogOf: () => [] }
 const config = { enabled: true, dryRun: false, diary: { visibility: 'all', minChars: 60, maxChars: 140 } }
+const FIXED_NOW = new Date(2026, 11, 3, 12, 0, 0)
+const fixedNow = () => new Date(FIXED_NOW.getTime())
 
 /** 一个记录调用的假 OneBot：responses 按顺序回给每次 call。 */
 function mockOnebot(responses = [], { fail = null } = {}) {
@@ -32,8 +34,8 @@ function seed(history) {
   writeJson(dataDir('diary.json'), { plan: { day: '', times: [], done: [] }, history })
 }
 
-function qzoneWith(onebot) {
-  return createQzone({ getConfig: () => config, onebot, hub, log: noopLog })
+function qzoneWith(onebot, { now = fixedNow, h = hub, cfg = config } = {}) {
+  return createQzone({ getConfig: () => cfg, onebot, hub: h, log: noopLog, now })
 }
 
 function entry(tid, extra = {}) {
@@ -215,7 +217,7 @@ test('syncHistory：并发调用共用同一次对账', async () => {
 })
 
 test('tick：日记失败不吞档，先重试、成功后才记 done', async () => {
-  const d = new Date()
+  const d = FIXED_NOW
   const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
   writeJson(dataDir('diary.json'), { plan: { day, times: [0], done: [] }, history: [] })
   let calls = 0
@@ -229,7 +231,7 @@ test('tick：日记失败不吞档，先重试、成功后才记 done', async ()
   }
   const cfg = { enabled: true, dryRun: false, diary: { enabled: true, visibility: 'all', minChars: 8, maxChars: 60, attachImage: false } }
   const onebot = mockOnebot([{ tid: 't1' }])
-  const qzone = createQzone({ getConfig: () => cfg, onebot, hub, log: noopLog })
+  const qzone = createQzone({ getConfig: () => cfg, onebot, hub, log: noopLog, now: fixedNow })
 
   await qzone.tick()
   let saved = readJson(dataDir('diary.json'), () => ({}))
@@ -251,7 +253,7 @@ test('tick：日记失败不吞档，先重试、成功后才记 done', async ()
 })
 
 test('tick：定时写完的日记要留在 history 里，不被旧快照覆盖', async () => {
-  const d = new Date()
+  const d = FIXED_NOW
   const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
   writeJson(dataDir('diary.json'), { plan: { day, times: [0], done: [] }, history: [] })
   const hub = {
@@ -260,7 +262,7 @@ test('tick：定时写完的日记要留在 history 里，不被旧快照覆盖'
   }
   const cfg = { enabled: true, dryRun: false, diary: { enabled: true, visibility: 'all', minChars: 8, maxChars: 60, attachImage: false } }
   const onebot = mockOnebot([{ tid: 't-tick' }])
-  const qzone = createQzone({ getConfig: () => cfg, onebot, hub, log: noopLog })
+  const qzone = createQzone({ getConfig: () => cfg, onebot, hub, log: noopLog, now: fixedNow })
 
   await qzone.tick()
 

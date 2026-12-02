@@ -247,6 +247,7 @@ export const DEFAULTS = {
     timesPerDay: 2,
     windowStart: '10:00',
     windowEnd: '23:30',
+    dayStart: '04:00', // 凌晨 4 点前的聊天算前一天；00:00 = 自然日
     minGapMinutes: 180,
     attachImage: true, // 写日记时配一张图（优先今天她画的，其次今天收的表情包）
     // 可选图文日记：关着时沿用原来的聊天摘录和配图流程；本地目录必须由主人填写。
@@ -947,6 +948,9 @@ export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   c.diary.timesPerDay = num(c.diary.timesPerDay, 2, 0, 48)
   c.diary.windowStart = hhmm(c.diary.windowStart, '10:00')
   c.diary.windowEnd = hhmm(c.diary.windowEnd, '23:30')
+  // 日记换日：只接受 00:00–06:00，避免“下午才算新的一天”的歧义。
+  const diaryDayStart = String(c.diary.dayStart || '').trim()
+  c.diary.dayStart = /^(?:0[0-5]:[0-5]\d|06:00)$/.test(diaryDayStart) ? diaryDayStart : '04:00'
   c.diary.minGapMinutes = num(c.diary.minGapMinutes, 180, 0, 1440)
   c.diary.attachImage = bool(c.diary.attachImage, true)
   if (!isObj(c.diary.rich)) c.diary.rich = { ...DEFAULTS.diary.rich }

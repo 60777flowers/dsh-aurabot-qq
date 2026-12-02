@@ -12,11 +12,54 @@ const toMin = (hhmm) => {
   return h * 60 + m
 }
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+const CLOCK_RE = /^(?:0[0-5]:[0-5]\d|06:00)$/
+const clockMin = (hhmm, fallback = 0) => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || ''))
+  if (!m) return fallback
+  const value = Number(m[1]) * 60 + Number(m[2])
+  return value >= 0 && value <= 1440 ? value : fallback
+}
+const safeDayStart = (value) => CLOCK_RE.test(String(value || '')) ? String(value) : '04:00'
 
-/** 给某一天排日记时间：窗口内随机 n 个时刻，两两间隔 ≥ gap 分钟。纯函数（rand 可注入）。 */
-export function planDiaryTimes({ timesPerDay, windowStart, windowEnd, minGapMinutes }, rand = Math.random) {
-  const a = toMin(windowStart)
-  const b = toMin(windowEnd)
+/** 日记日：凌晨 dayStart 前仍属于前一天。 */
+export function diaryDayKey(at = new Date(), dayStart = '04:00') {
+  const d = new Date(at)
+  const start = clockMin(safeDayStart(dayStart))
+  if (d.getHours() * 60 + d.getMinutes() < start) d.setDate(d.getDate() - 1)
+  return dayKey(d)
+}
+
+/** 当前日记日的起止（本地时间）。 */
+export function diaryDayRange(at = new Date(), dayStart = '04:00') {
+  const d = new Date(at)
+  const start = clockMin(safeDayStart(dayStart))
+  const begin = new Date(d)
+  begin.setHours(0, 0, 0, 0)
+  if (d.getHours() * 60 + d.getMinutes() < start) begin.setDate(begin.getDate() - 1)
+  begin.setMinutes(start)
+  const end = new Date(begin)
+  end.setDate(end.getDate() + 1)
+  return { begin, end, key: dayKey(begin) }
+}
+
+/** 在日记日内的逻辑分钟：04:00 -> 0，次日 03:59 -> 1439。 */
+const logicalMinute = (at, dayStart) => {
+  const d = new Date(at)
+  return (d.getHours() * 60 + d.getMinutes() - clockMin(safeDayStart(dayStart)) + 1440) % 1440
+}
+
+const clockLabel = (logical, dayStart) => {
+  const minute = (logical + clockMin(safeDayStart(dayStart))) % 1440
+  return `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
+}
+
+/** 给某一天排日记时间：窗口内随机 n 个时刻，两两间隔 ≥ gap 分钟。纯函数（rand 可注入）。
+ * 返回值按日记日起点换算成逻辑分钟；dayStart 省略时与旧版自然日一致。 */
+export function planDiaryTimes({ timesPerDay, windowStart, windowEnd, minGapMinutes, dayStart = '00:00' }, rand = Math.random) {
+  const base = clockMin(safeDayStart(dayStart))
+  const toLogical = (hhmm) => (clockMin(hhmm) - base + 1440) % 1440
+  const a = toLogical(windowStart)
+  const b = toLogical(windowEnd)
   const n = Math.max(0, Math.round(timesPerDay))
   // 跨天窗口（如 22:00–02:00）按绕回后的跨度排；from === to 与 proactive-policy 口径一致，视为全天。
   const span = windowMinutes(a, b)
@@ -58,11 +101,16 @@ export function stripPromptLeak(text, parts = []) {
   return blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
-export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, pickImage, composeDiary }) {
+export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, pickImage, composeDiary, now = () => new Date() }) {
   const onebot = createQzoneOneBot({ onebot: rawOnebot, getConfig, log })
   const file = () => dataDir('diary.json')
   const state = () => readJson(file(), () => ({ plan: { day: '', times: [], done: [] }, history: [] }))
   const save = (s) => writeJson(file(), s)
+  const currentDate = () => {
+    const d = now()
+    return d instanceof Date ? new Date(d.getTime()) : new Date(d)
+  }
+  const dayStartOf = () => safeDayStart(getConfig().diary?.dayStart)
   let busy = false
 
   async function post(content, { images = [], visibility, beforeSend } = {}) {
@@ -179,11 +227,34 @@ export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, p
     return syncingHistory
   }
 
-  function todayExcerpt(maxLines = 60) {
-    const lines = hub.chatLogOf(dayKey())
-      .filter((l) => !l.forgottenAt && !String(l.chatId).startsWith('system:'))
-      .slice(-maxLines)
-      .map((l) => `${new Date(l.t).toTimeString().slice(0, 5)} ${l.who === 'bot' ? '我' : l.who}：${l.text}`)
+  function diaryExcerpt(at = currentDate(), maxLines = 60, maxChars = 6000) {
+    const range = diaryDayRange(at, dayStartOf())
+    const end = at.getTime()
+    const days = [...new Set([dayKey(range.begin), dayKey(at)])]
+    const rows = []
+    for (const day of days) {
+      for (const row of hub.chatLogOf(day)) {
+        if (row.forgottenAt || String(row.chatId || '').startsWith('system:')) continue
+        const t = Number(row.t) || 0
+        if (t < range.begin.getTime() || t > end) continue
+        rows.push(row)
+      }
+    }
+    rows.sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0))
+    const lines = []
+    let chars = 0
+    for (let i = rows.length - 1; i >= 0 && lines.length < maxLines; i--) {
+      const row = rows[i]
+      const rowAt = new Date(Number(row.t) || 0)
+      const sameDay = dayKey(rowAt) === dayKey(at)
+      const label = sameDay
+        ? rowAt.toTimeString().slice(0, 5)
+        : `${String(rowAt.getMonth() + 1).padStart(2, '0')}-${String(rowAt.getDate()).padStart(2, '0')} ${rowAt.toTimeString().slice(0, 5)}`
+      const line = `${label} ${row.who === 'bot' ? '我' : row.who}：${row.text}`
+      if (chars + line.length > maxChars) break
+      lines.unshift(line)
+      chars += line.length + 1
+    }
     return lines.join('\n')
   }
 
@@ -216,8 +287,8 @@ export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, p
         }
         return { ...details, ...r, images: r.imageCount || 0 }
       }
-      const now = new Date()
-      const excerpt = todayExcerpt()
+      const now = currentDate()
+      const excerpt = diaryExcerpt(now)
       const promptParts = [
         `【写空间日记】现在是 ${now.getMonth() + 1} 月 ${now.getDate()} 日 ${now.toTimeString().slice(0, 5)}。`,
         excerpt ? `今天你在 QQ 上的聊天片段（「我」是你自己）：\n${excerpt}` : '今天还没怎么聊天。',
@@ -268,23 +339,56 @@ export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, p
   // 日记没写成（网络抖动 / 模型报错）不能把这一档直接吞掉：2/5/15 分钟后各重试一次，连续 3 次才放弃
   const RETRY_DELAY_MIN = [2, 5, 15]
 
+  /** 把旧 plan 或换日配置变化迁移到当前日记日；返回是否改写了 plan。 */
+  function ensurePlan(s, cfg, at) {
+    const dayStart = dayStartOf()
+    const diaryDay = diaryDayKey(at, dayStart)
+    const plan = s.plan && typeof s.plan === 'object' ? s.plan : {}
+    const current = plan.version === 2 && plan.dayStart === dayStart && plan.day === diaryDay
+      && Array.isArray(plan.times) && Array.isArray(plan.done)
+    if (current) return false
+
+    const oldStart = clockMin(safeDayStart(plan.dayStart || '00:00'))
+    const hadOldPlan = Boolean(plan.day || plan.version)
+    const canConvert = plan.day === diaryDay && Array.isArray(plan.times) && plan.times.length > 0
+    let times
+    let done = []
+    let retry = {}
+    if (canConvert) {
+      // 旧 plan 的 times 是自然日分钟；换日只改解释方式，不丢当天已完成档。
+      const convert = (m) => (clockMin('00:00') + Number(m) - oldStart + 1440) % 1440
+      times = [...new Set(plan.times.map(convert))].sort((a, b) => a - b)
+      done = [...new Set((plan.done || []).map(convert))]
+      for (const [key, value] of Object.entries(plan.retry || {})) retry[convert(key)] = value
+    } else {
+      times = planDiaryTimes({ ...cfg.diary, dayStart })
+      // 从旧版 plan 升级到日记日、或首次在换日点前生成 plan 时，不要把“过去档”当成待补写。
+      const beforeDayStart = at.getHours() * 60 + at.getMinutes() < clockMin(dayStart)
+      if ((hadOldPlan && plan.version !== 2) || (!hadOldPlan && beforeDayStart)) {
+        const nowLogical = logicalMinute(at, dayStart)
+        done = times.filter((m) => m < nowLogical)
+      }
+    }
+    s.plan = { version: 2, day: diaryDay, dayStart, times, done, retry }
+    return true
+  }
+
   /** 每分钟调一次。 */
   async function tick() {
     const cfg = getConfig()
     if (!cfg.enabled || !cfg.diary.enabled) return
+    const at = currentDate()
+    const dayStart = dayStartOf()
     const s = state()
-    const today = dayKey()
-    if (s.plan.day !== today) {
-      s.plan = { day: today, times: planDiaryTimes(cfg.diary), done: [], retry: {} }
+    if (ensurePlan(s, cfg, at)) {
       save(s)
-      log.info(`今天的日记时间：${s.plan.times.map((m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`).join('、') || '（不写）'}`)
+      log.info(`这个日记日的日记时间：${s.plan.times.map((m) => clockLabel(m, dayStart)).join('、') || '（不写）'}`)
     }
-    const now = new Date()
-    const nowMin = now.getHours() * 60 + now.getMinutes()
-    const due = s.plan.times.find((m) => m <= nowMin && !s.plan.done.includes(m))
+    const nowLogical = logicalMinute(at, dayStart)
+    const due = s.plan.times.find((m) => m <= nowLogical && !s.plan.done.includes(m))
     if (due === undefined) return
     const retry = s.plan.retry && s.plan.retry[due]
-    if (retry && retry.at > Date.now()) return
+    if (retry && retry.at > at.getTime()) return
     log.info(retry ? `写日记没成功，再试一次（第 ${retry.count + 1} 次）` : '到点了，写一篇空间日记')
     const r = await writeDiary()
     // writeDiary() 自己会读改写 diary.json（发布成功后把这一篇 unshift 进 history），
@@ -303,19 +407,23 @@ export function createQzone({ getConfig, onebot: rawOnebot, hub, log, onDiary, p
       latest.plan.done.push(due)
       if (latest.plan.retry) delete latest.plan.retry[due]
       save(latest)
-      log.warn(`写日记连续失败 ${count} 次，今天这一篇先跳过`)
+      log.warn(`写日记连续失败 ${count} 次，这个日记日这一篇先跳过`)
       return
     }
-    latest.plan.retry = { ...(latest.plan.retry || {}), [due]: { at: Date.now() + delayMin * 60_000, count } }
+    latest.plan.retry = { ...(latest.plan.retry || {}), [due]: { at: at.getTime() + delayMin * 60_000, count } }
     save(latest)
     log.warn(`写日记失败，${delayMin} 分钟后再试（${r && r.message ? r.message : '未知错误'}）`)
   }
 
   function nextTime() {
+    const at = currentDate()
+    const dayStart = dayStartOf()
     const s = state()
-    const nowMin = new Date().getHours() * 60 + new Date().getMinutes()
-    const m = s.plan.day === dayKey() ? s.plan.times.find((x) => !s.plan.done.includes(x) && x >= nowMin) : undefined
-    return m === undefined ? '' : `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+    if (s.plan?.version !== 2 || s.plan.day !== diaryDayKey(at, dayStart)
+      || !Array.isArray(s.plan.times) || !Array.isArray(s.plan.done)) return ''
+    const nowLogical = logicalMinute(at, dayStart)
+    const m = s.plan.times.find((x) => !s.plan.done.includes(x) && x >= nowLogical)
+    return m === undefined ? '' : clockLabel(m, dayStart)
   }
 
   return { post, remove, writeDiary, tick, syncHistory, history: () => state().history, nextTime }
