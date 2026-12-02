@@ -684,6 +684,7 @@ function normalizeOwnerPrimary(raw) {
 export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   c.enabled = bool(c.enabled, false)
   c.legacyQqEnabled = bool(c.legacyQqEnabled, true)
+  if (typeof c.legacyQqConnectionEnabled !== 'boolean') delete c.legacyQqConnectionEnabled
   c.dryRun = bool(c.dryRun, true)
   c.debug = bool(c.debug, false)
   if (c.debug) c.dryRun = true
@@ -1678,6 +1679,8 @@ export function mergeFromPanel(current, incoming) {
   next.bridge.token = current.bridge?.token || ''
   // 默认 QQ 的托管状态由迁移流程切换。
   next.legacyQqEnabled = bool(current.legacyQqEnabled, true)
+  if (typeof current.legacyQqConnectionEnabled === 'boolean') next.legacyQqConnectionEnabled = current.legacyQqConnectionEnabled
+  else delete next.legacyQqConnectionEnabled
   // 共享会话由通讯平台专用接口校验宿主能力后写入。
   next.multiPlatformPrivateSession = current.multiPlatformPrivateSession === true
   next.sharedSteerEnabled = current.sharedSteerEnabled
@@ -1766,6 +1769,7 @@ export const QQ_SNAPSHOT_SCALAR_KEYS = Object.freeze([
   'ownerQQ',
   'ownerPersonId',
   'multiPlatformPrivateSession',
+  'legacyQqConnectionEnabled',
 ])
 export const QQ_SNAPSHOT_OBJECT_KEYS = Object.freeze(['gateway', 'snowluma', 'ownerPrimary'])
 
@@ -1782,6 +1786,9 @@ export function qqOwnershipConfigSnapshot(c) {
     c?.ownerPrimary,
     c?.snowluma,
     c?.multiPlatformPrivateSession,
+    typeof c?.legacyQqConnectionEnabled === 'boolean'
+      ? { present: true, value: c.legacyQqConnectionEnabled }
+      : { present: false },
   ]
 }
 

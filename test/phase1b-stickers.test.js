@@ -503,6 +503,14 @@ test('Step 1B 面板 client/client.js#Stickers：纯飞书隐藏 QQ 专属按钮
   assert.doesNotMatch(staleOnebotText, /从 QQ 收藏导入/, 'QQ 禁用时不得仅凭 onebot.state 露出 QQ 收藏导入')
   assert.doesNotMatch(staleOnebotText, /夹 QQ 小黄脸/)
 
+  const emptySnapshotText = renderStickers({
+    config: { ...baseCfg, enabled: true, botQQ: '20000002', platforms: { qq: { enabled: true } } },
+    legacyQq: { owned: true, userEnabled: false, active: false, stage: 'stopped' },
+    onebot: { state: 'connected' },
+    platforms: [],
+  })
+  assert.doesNotMatch(emptySnapshotText, /从 QQ 收藏导入|夹 QQ 小黄脸/)
+
   // P2-4 & P2-5：多 QQ 实例部分可用 + QQ stripped 实例 sticker=false 提示图片降级
   const multiQqPartialSyncText = renderStickers({
     config: { ...baseCfg, platforms: { qq: { enabled: true }, 'qq#2': { enabled: true } } },

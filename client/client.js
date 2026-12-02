@@ -1508,6 +1508,23 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const state = { connected: 'connected', verifying: 'connecting', connecting: 'connecting', disconnected: 'disconnected', disabled: 'stopped', stopped: 'stopped', unconfigured: 'unconfigured' }[qq.stage]
       return state ? { ...fallback, state, ...(qq.login !== undefined ? { login: qq.login } : {}) } : null
     }
+    const stoppedOnebot = () => ({ state: 'stopped', login: null, endpoint: { httpUrl: '', wsUrl: '' }, problem: '', warmup: null })
+    const staleConfigRevision = (next, current) => Number.isInteger(next) && Number.isInteger(current) && next < current
+    const samePanelBoot = (next, current) => !next?.bootId || !current?.bootId || next.bootId === current.bootId
+    const currentPlatformView = (next, current) => next && samePanelBoot(next, current)
+      && !staleConfigRevision(next.configRevision, current?.configRevision)
+
+    function useLegacyQqDiagnostics(st, needed = true) {
+      const [view, setView] = useState(null)
+      useEffect(() => {
+        if (!needed || !st.legacyQq) return
+        return pollPanel(signal => get('/platforms/legacy-qq/diagnostics', { signal }).then(r => {
+          if (r.ok && !signal?.aborted) setView(r)
+        }), 5000)
+      }, [needed, Boolean(st.legacyQq), st.bootId, st.configRevision])
+      return needed && view && (!st.bootId || view.bootId === st.bootId)
+        && !staleConfigRevision(view.configRevision, st.configRevision) ? view : null
+    }
 
     function NavBar({ tabs, cur, go, mark, dirtyOf, subRef }) {
       const [last, setLast] = useState(() => { try { return JSON.parse(localStorage.getItem('aurabot.navlast') || '{}') || {} } catch (e) { return {} } })
@@ -1599,7 +1616,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     function SnowLumaCompatBanner({ st, go }) {
       const compat = st && st.snowluma && st.snowluma.compat
       const [dismissed, setDismissed] = useState(() => { try { return localStorage.getItem(SNOWLUMA_WARN_KEY) === '1' } catch (e) { return false } })
-      if (!compat || compat.status !== 'outdated' || dismissed) return null
+      const { qqDirectEnabled, qqBackend } = platformConnectionSummary(st)
+      if (!qqDirectEnabled || qqBackend !== 'snowluma' || !compat || compat.status !== 'outdated' || dismissed) return null
       const dismiss = () => { try { localStorage.setItem(SNOWLUMA_WARN_KEY, '1') } catch (e) {} setDismissed(true) }
       return h('div', { className: 'ab-note warn', style: { marginTop: 12 } },
         h('div', { className: 'ab-flex', style: { alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -2407,34 +2425,32 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     const platformConnectionSummary = (st) => {
       const cfg = (st && st.config) || {}
       const conn = Boolean(st && st.onebot && st.onebot.state === 'connected')
-      const rawInsts = Array.isArray(st && st.platforms) && st.platforms.length
+      const rawInsts = Array.isArray(st && st.platforms)
         ? st.platforms
         : Object.entries(cfg.platforms || {}).map(([k, p]) => ({
           instance: k,
           platform: (p && p.platform) || String(k).split('#')[0] || k,
-          enabled: Boolean(p && p.enabled !== false),
-          legacy: k === 'qq' && Boolean(cfg.enabled),
+          enabled: p?.enabled === true && (k !== 'qq' || cfg.legacyQqEnabled === false || cfg.legacyQqConnectionEnabled === true
+            || Boolean(cfg.botQQ && (cfg.ownerQQ || cfg.snowluma?.wsUrl || cfg.snowluma?.httpUrl))),
+          legacy: k === 'qq' && cfg.legacyQqEnabled !== false,
           state: 'stopped',
         }))
-      const extEnabled = rawInsts.filter((x) => !x.legacy && x.platform !== 'qq' && x.enabled !== false)
-      const hasExternalPlatform = extEnabled.length > 0
-      const anyExternalConnected = extEnabled.some((x) => x.state === 'connected')
-      const qqRequired = Boolean(cfg.botQQ) || !hasExternalPlatform
+      const extEnabled = rawInsts.filter((x) => !x.legacy && x.instance !== 'qq' && x.enabled !== false)
       const qqInsts = rawInsts.filter((x) => x.instance === 'qq')
-      // 默认 QQ 的“直连”包括旧版 legacy onebot 和迁移后的网关 qq；qq#2 不算主 QQ。
-      const qqDirectEnabled = qqInsts.some((x) => x.legacy || x.enabled !== false)
-        || Boolean(cfg.platforms && cfg.platforms.qq && cfg.platforms.qq.enabled !== false)
-      const qqConnected = Boolean((st && st.onebot && st.onebot.state === 'connected')
-        || qqInsts.some((x) => x.enabled !== false && x.state === 'connected'))
-      const qqInstance = qqInsts.find((x) => x.legacy) || qqInsts.find((x) => x.enabled !== false) || null
+      const qq = st?.legacyQq
+      const qqInstance = qqInsts.find((x) => x.enabled !== false)
+      const qqDirectEnabled = qq ? qq.enabled : Boolean(qqInstance)
+      const qqConnected = qqDirectEnabled && (qq ? qq.stage === 'connected'
+        : Boolean(qqInstance?.state === 'connected' || (qqInstance?.legacy && conn)))
       const qqBackend = qqDirectEnabled
-        ? String((qqInstance && qqInstance.legacy ? cfg.gateway : (cfg.platforms && cfg.platforms.qq && cfg.platforms.qq.backend)) || (cfg.gateway === 'onebot' ? 'onebot' : 'snowluma'))
+        ? String(qq?.backend || (qqInstance?.legacy ? cfg.gateway : cfg.platforms?.qq?.backend) || (cfg.gateway === 'onebot' ? 'onebot' : 'snowluma'))
         : ''
       const ownerPlatform = cfg.ownerPrimary && cfg.ownerPrimary.platform
-      const preferredExternal = extEnabled.find((x) => x.platform === ownerPlatform) || extEnabled[0] || null
+      const preferredExternal = extEnabled.find((x) => x.instance === cfg.ownerPrimary?.instance)
+        || extEnabled.find((x) => x.platform === ownerPlatform) || extEnabled[0] || null
       const mainPlatform = qqDirectEnabled ? 'qq' : (preferredExternal && preferredExternal.platform) || ''
       const mainConnected = qqDirectEnabled ? qqConnected : Boolean(preferredExternal && preferredExternal.state === 'connected')
-      return { conn, hasExternalPlatform, anyExternalConnected, qqRequired, qqDirectEnabled, qqConnected, qqBackend, mainPlatform, mainConnected }
+      return { qqDirectEnabled, qqConnected, qqBackend, mainPlatform, mainConnected }
     }
 
     const TOOL_STATUS = { ready: '已就绪', missing: '未找到', invalid: '不可用' }
@@ -3061,19 +3077,28 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     }
 
     /** U1：平台页。平台端声明的 settings 自动生成表单；开关即时生效，不需要重启。 */
-    function Platforms({ st, draft, setDraft, toast, reload, go, openWizard }) {
+    function Platforms({ st, draft, setDraft, toast, reload, go, openWizard, acceptPlatformState }) {
       const f = useField(draft, setDraft)
-      const [data, setData] = useState(null)
+      const [view, setData] = useState(null)
       const [busy, setBusy] = useState('')
       const [addPlatform, setAddPlatform] = useState('')
       const [legacyReview, setLegacyReview] = useState(null)
       const [recoveryCheck, setRecoveryCheck] = useState(null)
       const [recoveryRetry, setRecoveryRetry] = useState(0)
       const [steerLimitDraft, setSteerLimitDraft] = useState(null)
+      const liveState = useRef(st)
+      liveState.current = st
+      const acceptData = (next) => {
+        if (!currentPlatformView(next, liveState.current)) return
+        if (!next.bootId && (st.bootId !== liveState.current.bootId || st.configRevision !== liveState.current.configRevision)) return
+        setData(prev => samePanelBoot(next, prev) && staleConfigRevision(next.configRevision, prev?.configRevision) ? prev : next)
+      }
+      const data = currentPlatformView(view, st) ? view : null
       useEffect(() => pollPanel(signal => get('/platforms', { signal }).then(r => {
-        if (!signal?.aborted && r.ok !== false) setData(r)
-      }), 5000), [])
+        if (!signal?.aborted && r.ok !== false) acceptData(r)
+      }), 5000), [st.bootId, st.configRevision])
       const list = (data && data.instances) || []
+      const legacyQq = data?.legacyQq || st.legacyQq
       const owner = data && data.owner
       const multiPrivate = data?.multiPrivate
       const lastProactiveDelivery = multiPrivate?.lastProactiveDelivery
@@ -3153,14 +3178,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setLegacyReview({ ...result, mode })
         } finally { setBusy('') }
       }
-      const available = (data?.catalog || []).filter((c) => !list.some((x) => x.platform === c.id || x.instance === c.id))
+      const available = (data?.catalog || []).filter((c) => !(legacyQq?.owned && c.id === 'qq')
+        && !list.some((x) => x.platform === c.id || x.instance === c.id))
+      const canAddLegacy = go && legacyQq?.owned && !legacyQq.blocked && !list.some(x => x.legacy)
       const add = async () => {
         if (!addPlatform) return
         setBusy('add')
         try {
           const r = await post('/platforms/add', { platform: addPlatform })
           toast(r.message || (r.ok ? '已添加' : '没成功'), r.ok === false ? 'err' : 'ok')
-          if (r.instances) setData(r)
+          if (r.instances) acceptData(r)
           setAddPlatform('')
           reload()
         } finally { setBusy('') }
@@ -3168,9 +3195,14 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const toggle = async (inst) => {
         setBusy(inst.instance)
         try {
-          const r = await post('/platforms/toggle', { instance: inst.instance, enabled: !inst.enabled })
+          const r = inst.legacy
+            ? await post('/platforms/legacy-qq/toggle', { enabled: !inst.enabled })
+            : await post('/platforms/toggle', { instance: inst.instance, enabled: !inst.enabled })
           toast(r.message || (r.ok ? '已切换' : '没成功'), r.ok === false ? 'err' : 'ok')
-          if (r.instances) setData(r)
+          if (r.instances) {
+            acceptData(r)
+            acceptPlatformState?.(r)
+          }
           reload()
         } finally { setBusy('') }
       }
@@ -3186,7 +3218,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         try {
           const r = await post('/platforms/settings', { instance: inst.instance, patch })
           toast(r.message || (r.ok ? '已保存' : '没成功'), r.ok === false ? 'err' : 'ok')
-          if (r.instances) setData(r)
+          if (r.instances) acceptData(r)
           reload()
         } finally { setBusy('') }
       }
@@ -3199,7 +3231,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         try {
           const r = await post('/platforms/remove', { instance: inst.instance })
           toast(r.message || (r.ok ? '平台已移除' : '没成功'), r.ok === false ? 'err' : 'ok')
-          if (r.instances) setData(r)
+          if (r.instances) acceptData(r)
           reload()
         } finally { setBusy('') }
       }
@@ -3227,7 +3259,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         try {
           const r = await post('/platforms/claim', { platform: candidate.platform, account: candidate.account })
           toast(r.message || (r.ok ? '好了' : '没成功'), r.ok === false ? 'err' : 'ok')
-          if (r.instances) setData(r)
+          if (r.instances) acceptData(r)
           reload()
         } finally { setBusy('') }
       }
@@ -3253,7 +3285,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         let active = true
         get('/platforms/qq-migration').then((status) => {
           if (!active || !status.platforms) return
-          setData(status.platforms)
+          acceptData(status.platforms)
           if (!status.pausePending && !status.recoveryWaitingForStop) setQqMigNote(null)
         })
         return () => { active = false }
@@ -3281,9 +3313,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setQqStopCheckIn(r.code === 'INSTANCE_STOP_PENDING' ? 2 : 0)
           setQqMigNote(r)
           toast(r.message || (r.ok ? '操作已完成' : '操作未成功'), r.ok ? 'ok' : 'err')
-          if (r.platforms) setData(r.platforms)
+          if (r.platforms) acceptData(r.platforms)
           else if (r.view) setData((cur) => (cur ? { ...cur, qqMigration: r.view } : cur))
-          else get('/platforms').then(setData).catch(() => {})
+          else get('/platforms').then(acceptData).catch(() => {})
           reload()
         } finally { setQqMigBusy('') }
       }
@@ -3295,7 +3327,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setQqMigNote(result)
           toast(result.message, result.ok ? 'ok' : 'err')
           const status = await get('/platforms/qq-migration')
-          if (status.platforms) setData(status.platforms)
+          if (status.platforms) acceptData(status.platforms)
           reload()
         } finally { setQqMigBusy('') }
       }
@@ -3368,11 +3400,13 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h(Card, { title: '通讯平台', desc: '这里列出所有已注册的平台实例。开关即时生效；填错凭证时看卡片上的状态和原因，密钥不会回显。', right: openWizard ? h(Btn, { small: true, kind: 'ghost', onClick: openWizard }, '重新走一遍设置向导') : null },
           !owner ? h('div', { className: 'ab-note warn', style: { marginBottom: 10 } }, '还没有主人。先连上一个平台，用那个账号给她发一句话，再点下面的「确认这是我」。') : null,
           h('div', { className: 'ab-small ab-muted' }, owner ? '当前主人：' + owner : '当前主人：未设置')),
-        qqMigration ? h(Card, {
+        qqMigration && (!legacyQq || legacyQq.configured || legacyQq.enabled || legacyQq.blocked || qqMigration.phase !== 'idle') ? h(Card, {
           title: '默认 QQ 托管与迁移恢复',
           desc: '管理默认 QQ 在「旧版直连（SnowLuma / OneBot）」与「多平台网关托管（qq）」之间的切换，及异常中断时的缓冲与恢复动作。',
           right: h('span', { className: 'ab-badge' }, qqMigration.legacyQqEnabled ? '当前：旧版直连 QQ' : '当前：网关托管 QQ'),
         },
+          legacyQq && !legacyQq.owned && !legacyQq.userEnabled && !legacyQq.blocked
+            ? h(Btn, { small: true, disabled: busy === 'qq', onClick: () => toggle({ instance: 'qq', legacy: true, enabled: false }) }, '允许旧版连接') : null,
           h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
             '阶段：' + (qqMigration.phaseLabel || qqMigration.phase)
             + (qqMigration.txnId ? ' · 事务 ' + qqMigration.txnId : '')),
@@ -3684,12 +3718,13 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               h(Btn, { small: true, onClick: () => setLegacyReview(null) }, '取消')),
           ) : null,
         ) : null,
-        available.length ? h(Card, { title: '添加平台', desc: '还没有配置的平台可以在这里加。添加后再填 App ID / Secret 等凭证。' },
-          h('div', { className: 'ab-flex', style: { flexWrap: 'wrap' } },
+        available.length || canAddLegacy ? h(Card, { title: '添加平台', desc: '还没有配置的平台可以在这里加。添加后再填 App ID / Secret 等凭证。' },
+          available.length ? h('div', { className: 'ab-flex', style: { flexWrap: 'wrap' } },
             h('select', { className: 'ab-select', value: addPlatform, onChange: (e) => setAddPlatform(e.target.value) },
               h('option', { value: '' }, '选择平台'),
               available.map((c) => h('option', { key: c.id, value: c.id }, platformLabel(c.id) + (c.name && c.name !== c.id ? ' · ' + c.name : '')))),
-            h(Btn, { kind: 'primary', small: true, disabled: busy === 'add' || !addPlatform, onClick: add }, '添加平台'))) : null,
+            h(Btn, { kind: 'primary', small: true, disabled: busy === 'add' || !addPlatform, onClick: add }, '添加平台')) : null,
+          canAddLegacy ? h(Btn, { small: true, onClick: () => go('connect') }, 'QQ（旧版直连）') : null) : null,
         !owner ? h(Card, { title: '确认主人', desc: '用要当主人的账号给机器人发一条私聊，下面会出现这个账号；确认后它就是这个实例的主人。' },
           (data && data.candidates || []).length
             ? (data.candidates).map((c) => h('div', { key: c.platform + ':' + c.account, className: 'ab-flex', style: { alignItems: 'center', gap: 8, padding: '6px 0', borderBottom: '1px solid var(--ab-line)' } },
@@ -3706,12 +3741,13 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           right: h('span', { className: 'ab-flex' },
             h('i', { className: cx('ab-dot', inst.state === 'connected' ? 'ok' : inst.state === 'connecting' ? 'warn' : inst.enabled ? 'err' : '') }),
             h('span', { className: 'ab-small ab-muted' }, inst.migration?.pausePending ? '等待停止确认'
-              : inst.migration?.pauseHeld ? '迁移挂起' : inst.enabled ? inst.state : '已停用')),
+              : inst.migration?.paused ? '恢复暂停' : inst.legacy && legacyQq?.blocked ? '切换中'
+                : inst.legacy && inst.enabled && !st.config.enabled ? '总开关关闭' : inst.enabled ? inst.state : '已停用')),
         },
-          h(Row, { label: '启用这个实例' }, inst.legacy
+          h(Row, { label: '启用这个实例' }, inst.legacy && !legacyQq
             ? h('span', { className: 'ab-small ab-muted' }, '旧版直连模式：请到「QQ 网关」页启停')
-            : h(Switch, { on: Boolean(inst.enabled), disabled: busy === inst.instance, onChange: () => toggle(inst) })),
-          inst.self ? h(Row, { label: '登录账号' }, h('span', null, inst.self.name ? inst.self.name + '（' + inst.self.account + '）' : inst.self.account)) : null,
+            : h(Switch, { on: Boolean(inst.enabled), disabled: busy === inst.instance || (inst.legacy && legacyQq?.blocked), onChange: () => toggle(inst) })),
+          inst.self ? h(Row, { label: inst.legacy && inst.state !== 'connected' ? '配置的账号' : '登录账号' }, h('span', null, inst.self.name ? inst.self.name + '（' + inst.self.account + '）' : inst.self.account)) : null,
           inst.detail ? h('div', { className: cx('ab-small', inst.state === 'connected' ? 'ab-muted' : 'ab-note warn'), style: { marginBottom: 8 } }, inst.detail) : null,
           inst.instance === 'qq' && inst.migration && (inst.migration.paused || inst.migration.phase !== 'idle' || inst.migration.bufferTotal > 0 || inst.migration.overflowCount > 0 || inst.migration.corruptCount > 0)
             ? h('div', { className: 'ab-small ab-muted', style: { marginBottom: 8 } },
@@ -3732,7 +3768,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               hasToken: Boolean(getPath(draft, 'platforms.' + inst.instance + '.botTokenSet') || data?.configs?.[inst.instance]?.botTokenSet),
               toast,
               onConfirmed: (r) => {
-                setData(r)
+                acceptData(r)
                 let nextDraft = setPath(draft, 'platforms.' + inst.instance + '.botTokenSet', true)
                 if (r.botId) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.botId', r.botId)
                 if (r.baseUrl) nextDraft = setPath(nextDraft, 'platforms.' + inst.instance + '.baseUrl', r.baseUrl)
@@ -3875,7 +3911,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           ) : h('div', { className: 'ab-small ab-muted' }, '这个平台端没有可填的设置。'),
           h('div', { className: 'ab-small ab-muted', style: { marginTop: 8 } }, '能力：' + (inst.legacy ? '旧版直连（由 QQ 网关页管理）' : capsText(inst.caps))),
           h('div', { className: 'ab-flex', style: { marginTop: 8, flexWrap: 'wrap', gap: 8 } },
-            inst.platform === 'qq' && go ? h(Btn, { small: true, onClick: () => go('connect') }, '打开 QQ 详细设置') : null,
+            inst.platform === 'qq' && go && (!legacyQq || inst.legacy) ? h(Btn, { small: true, onClick: () => go('connect') }, '打开 QQ 详细设置') : null,
             !inst.legacy ? h(Btn, {
               small: true,
               kind: 'danger',
@@ -3965,9 +4001,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
-    function Connect({ st, draft, setDraft, toast, reload, saveChannel, testChannel }) {
+    function Connect({ st, draft, setDraft, toast, reload, saveChannel, testChannel, acceptPlatformState }) {
       const f = useField(draft, setDraft)
-      const sl = st.snowluma
+      const diagnostics = useLegacyQqDiagnostics(st)
+      const sl = diagnostics ? diagnostics.snowluma || {} : st.snowluma || {}
+      const onebot = diagnostics?.onebot || st.onebot || stoppedOnebot()
+      const legacyQq = st.legacyQq
       const [procs, setProcs] = useState(null)
       const [otherProcs, setOtherProcs] = useState([])
       const [noticeOpen, setNoticeOpen] = useState(false)
@@ -4003,10 +4042,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           setSlCmdBusy(false)
         }
       }
-      const conn = st.onebot.state === 'connected'
+      const conn = onebot.state === 'connected'
       const loadProcs = async () => { const r = await get('/snowluma/processes'); setProcs(r.list || []); setOtherProcs(r.others || []); if (!r.ok) toast(r.message) }
       const act = (p) => async () => { const r = await post(p); toast(r.message || (r.ok ? '好了' : '没成功')); reload() }
-      const login = st.onebot.login
+      const login = onebot.login
       const external = draft.gateway === 'onebot'
       const testBtns = h('div', { className: 'ab-flex', style: { marginTop: 8 } },
         h(Btn, { small: true, onClick: async () => { const r = await get('/onebot/test'); toast(r.message) } }, '测试连接'),
@@ -4065,13 +4104,19 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             otherProcs.length ? h('div', { className: 'ab-note warn', style: { marginTop: 8 } }, '另外看到 ' + otherProcs.length + ' 个老版 QQ（' + otherProcs.map((p) => (p.qqVersion || '版本未知') + '，pid ' + p.pid).join('；') + '）：SnowLuma 接不了，别用它登录机器人号。') : null) : null,
         ),
         h(Card, { title: '连接状态' },
+          legacyQq?.owned ? h(Row, { label: '启用旧版直连', hint: '先保存机器人号和连接设置，再启用并核对登录账号' },
+            h(Btn, { small: true, disabled: legacyQq.blocked, onClick: async () => {
+              const r = await post('/platforms/legacy-qq/toggle', { enabled: !legacyQq.userEnabled })
+              toast(r.message, r.ok ? 'ok' : 'err')
+              if (r.ok) { acceptPlatformState?.(r); reload() }
+            } }, legacyQq.userEnabled ? '停用旧版直连' : '启用旧版直连')) : null,
           h('div', { className: 'ab-kv' },
-            h('span', null, 'QQ 网关'), h('span', null, h('span', { className: 'ab-flex' }, h('i', { className: cx('ab-dot', conn ? 'ok' : st.onebot.state === 'connecting' ? 'warn' : 'err') }), { connected: '已连上', connecting: '连接中', disconnected: '断开了，正在重连', stopped: '未连接', unconfigured: '还没配置' }[st.onebot.state] || st.onebot.state)),
+            h('span', null, 'QQ 网关'), h('span', null, h('span', { className: 'ab-flex' }, h('i', { className: cx('ab-dot', conn ? 'ok' : onebot.state === 'connecting' ? 'warn' : 'err') }), legacyQq && !legacyQq.userEnabled ? '已停用' : ({ connected: '已连上', connecting: '连接中', verifying: '等待验号', disconnected: '已断开', stopped: '未连接', unconfigured: '还没配置' }[onebot.state] || onebot.state))),
             h('span', null, '登录的号'), h('span', null, login ? login.nickname + '（' + login.uin + '）' + (login.uin !== draft.botQQ ? ' ⚠ 不是机器人号！' : '') : '—'),
-            h('span', null, 'HTTP'), h('span', null, st.onebot.endpoint.httpUrl || '—'),
-            h('span', null, 'WebSocket'), h('span', null, st.onebot.endpoint.wsUrl || '—'),
+            h('span', null, 'HTTP'), h('span', null, onebot.endpoint?.httpUrl || '—'),
+            h('span', null, 'WebSocket'), h('span', null, onebot.endpoint?.wsUrl || '—'),
           ),
-          !conn && st.onebot.problem ? h('div', { className: 'ab-note warn', style: { marginTop: 10 } }, st.onebot.problem) : null,
+          !conn && onebot.problem ? h('div', { className: 'ab-note warn', style: { marginTop: 10 } }, onebot.problem) : null,
           h('div', { className: 'ab-flex', style: { marginTop: 10, flexWrap: 'wrap' } },
             h(Btn, { small: true, kind: 'primary', onClick: () => setNoticeOpen(true) }, '断联通知渠道'),
             h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接')),
@@ -6433,7 +6478,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const [stickerTotal, setStickerTotal] = useState(0)
       const [moreBusy, setMoreBusy] = useState(false)
       const fileRef = useRef(null)
-      const platRows = Array.isArray(st && st.platforms) && st.platforms.length
+      const hasPlatformSnapshot = Array.isArray(st?.platforms)
+      const platRows = hasPlatformSnapshot
         ? st.platforms
         : Object.entries((draft && draft.platforms) || {}).map(([k, p]) => ({
           instance: k,
@@ -6441,10 +6487,12 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           enabled: Boolean(p && p.enabled !== false),
           legacy: k === 'qq' && Boolean(draft && draft.enabled),
         }))
-      const activePlats = platRows.filter((x) => x && (x.legacy || x.enabled !== false))
+      const activePlats = platRows.filter((x) => x && x.enabled !== false && (!x.legacy || !st?.legacyQq || st.legacyQq.active))
       const qqPlats = activePlats.filter((x) => x.platform === 'qq')
       const cfgPlatforms = (draft && draft.platforms && typeof draft.platforms === 'object') ? draft.platforms : {}
-      const legacyQqConfigured = Boolean(draft && draft.enabled && draft.botQQ && (!cfgPlatforms.qq || cfgPlatforms.qq.enabled !== false))
+      const legacyQqConfigured = !hasPlatformSnapshot && !st?.legacyQq
+        && Boolean(draft && draft.enabled && draft.legacyQqConnectionEnabled !== false && draft.botQQ
+          && (!cfgPlatforms.qq || cfgPlatforms.qq.enabled !== false))
       const hasActiveQq = Boolean(qqPlats.length || legacyQqConfigured)
       const hasServerSync = Boolean(st && st.stickers && typeof st.stickers.canQqSync === 'boolean')
       const qqProbed = qqPlats.filter((x) => x && x.caps)
@@ -13118,9 +13166,11 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         : WIZ_PLATFORM_STEPS
       const go = (i) => { setStep(i); try { localStorage.setItem('aurabot.wiz', String(i)) } catch (e) {} }
       const f = useField(draft, setDraft)
-      const sl = st.snowluma
-      const conn = st.onebot.state === 'connected'
-      const login = st.onebot.login
+      const diagnostics = useLegacyQqDiagnostics(st, isQqMode && st.legacyQq?.owned !== false)
+      const sl = diagnostics ? diagnostics.snowluma || {} : st.snowluma || {}
+      const onebot = diagnostics?.onebot || st.onebot || stoppedOnebot()
+      const conn = onebot.state === 'connected'
+      const login = onebot.login
       const [procs, setProcs] = useState(null)
       const [live, setLive] = useState('dry')
       // 接入机器人号：按钮 busy、45 秒还没连上就提示、以及一键诊断结果
@@ -13143,6 +13193,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const platformInst = (pdata?.instances || []).find((x) => !x.legacy && (x.platform === mode ||
         (mode === 'bridge' && (pdata?.configs?.[x.instance]?.adapter === 'bridge' || pdata?.configs?.[x.instance]?.platform === 'bridge'))))
       const platformConfig = platformInst ? ((pdata?.configs || {})[platformInst.instance] || {}) : {}
+      const gatewayAlreadyManaged = gatewayQq && (pdata?.qqMigration?.ownerMode === 'gateway' || st.legacyQq?.owned === false)
+      useEffect(() => {
+        if (gatewayAlreadyManaged && !st.config.setupDone) go(steps.length - 1)
+      }, [gatewayAlreadyManaged, st.config.setupDone, steps.length])
       const candidatePlatform = platformInst?.platform || mode
       const platformReady = Boolean(entry)
       const valueOf = (s) => {
@@ -13169,7 +13223,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (r.ok) { setPdata(r); await loadOwner(); reload() }
       }
       const finishPlatform = async () => {
-        const r = await post('/setup/done', { platformOnly: true })
+        const r = await post('/setup/done', {
+          platformOnly: true, completion: 'external-platform', platform: platformInst?.platform, instance: platformInst?.instance,
+        })
         toast(r.message || (r.ok ? '完成' : '没成功'), r.ok === false ? 'err' : 'ok')
         if (r.ok) {
           try {
@@ -13182,7 +13238,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       }
       const qqOk = /^\d{5,11}$/.test(draft.botQQ || '') && /^\d{5,11}$/.test(draft.ownerQQ || '') && draft.botQQ !== draft.ownerQQ
       const external = draft.gateway === 'onebot'
-      const verified = conn && login && String(login.uin) === String(st.config.botQQ) && !st.onebot.problem
+      const verified = conn && login && String(login.uin) === String(st.config.botQQ) && !onebot.problem
 
       useEffect(() => {
         if (step >= steps.length) go(steps.length - 1)
@@ -13274,18 +13330,25 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
 
       const qqCanNext = [true, qqOk, external ? Boolean(draft.snowluma.wsUrl || st.config.snowluma.wsUrl) : sl.installed, external || (sl.running && sl.consented), verified, true]
       const selectedCandidate = (pdata?.candidates || [])
-        .filter((c) => c.platform === candidatePlatform)
+        .filter((c) => c.platform === candidatePlatform && (mode !== 'bridge' || c.instance === platformInst?.instance))
         .sort((a, b) => Number(b.at || 0) - Number(a.at || 0))[0] || null
       const ownerPerson = (peopleData?.list || []).find((p) => p.owner)
       const ownerAccounts = ownerPerson?.accounts || []
       const ownerAccountOnMode = ownerAccounts.find((a) => a.platform === candidatePlatform)
       const candidateBound = Boolean(selectedCandidate && ownerAccounts.some((a) => a.platform === selectedCandidate.platform && a.account === selectedCandidate.account))
-      const canFinishExternal = Boolean(pdata?.owner && (ownerAccountOnMode || candidateBound))
+      const bridgeOwnerSeen = mode === 'bridge' && (pdata?.candidates || []).some(c =>
+        c.instance === platformInst?.instance && c.platform === candidatePlatform
+        && ownerAccounts.some(a => a.platform === c.platform && a.account === c.account))
+      const canFinishExternal = Boolean(pdata?.owner && (mode === 'bridge' ? bridgeOwnerSeen : (ownerAccountOnMode || candidateBound)))
       const externalCanNext = [platformReady, platformReady, platformInst?.state === 'connected', canFinishExternal]
       const canNext = isQqMode ? qqCanNext[step] : externalCanNext[step]
       const next = async () => {
         if (isQqMode) {
           if ((step === 1 || step === 2) && !(await save({ ...draft, enabled: true }))) return
+          if (step === 2 && st.legacyQq?.owned && !st.legacyQq.userEnabled) {
+            const enabled = await post('/platforms/legacy-qq/toggle', { enabled: true })
+            if (!enabled.ok) { toast(enabled.message || '启用旧版直连失败', 'err'); return }
+          }
           go(Math.min(step + 1, steps.length - 1))
           reload()
           return
@@ -13320,35 +13383,46 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (gatewayQqBusy) return
         setGatewayQqBusy(true)
         try {
-          if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
-          const wsUrl = String(draft.snowluma?.wsUrl || st.config?.snowluma?.wsUrl || '').trim()
-          const httpUrl = String(draft.snowluma?.httpUrl || st.config?.snowluma?.httpUrl || '').trim()
-          if (!wsUrl) {
-            toast('网关托管 QQ 需要 OneBot WebSocket 地址，请先在上一页填写并连接', 'err')
+          const mig = await get('/platforms/qq-migration')
+          if (!mig.ok || mig.busy || mig.paused || mig.phase !== 'idle') {
+            toast(mig.message || '请先检查默认 QQ 的迁移或恢复状态', 'err')
             return
           }
-          const target = {
-            enabled: true,
-            selfId: String(draft.botQQ || '').trim(),
-            backend: draft.gateway === 'onebot' ? 'onebot' : 'snowluma',
-            wsUrl,
-            ...(httpUrl ? { httpUrl } : {}),
-            ...(draft.snowluma?.wsToken ? { wsToken: String(draft.snowluma.wsToken).trim() } : {}),
-            ...(draft.snowluma?.httpToken ? { httpToken: String(draft.snowluma.httpToken).trim() } : {}),
-          }
-          const pre = await post('/platforms/qq-migration/preflight', { platform: target })
-          if (!pre.ok) {
-            toast(pre.message || '迁移前置检查未通过', 'err')
+          if (mig.platforms) setPdata(mig.platforms)
+          if (mig.ownerMode === 'legacy') {
+            if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
+            const wsUrl = String(draft.snowluma?.wsUrl || st.config?.snowluma?.wsUrl || '').trim()
+            const httpUrl = String(draft.snowluma?.httpUrl || st.config?.snowluma?.httpUrl || '').trim()
+            if (!wsUrl) {
+              toast('网关托管 QQ 需要 OneBot WebSocket 地址，请先在上一页填写并连接', 'err')
+              return
+            }
+            const target = {
+              enabled: true,
+              selfId: String(draft.botQQ || '').trim(),
+              backend: draft.gateway === 'onebot' ? 'onebot' : 'snowluma',
+              wsUrl,
+              ...(httpUrl ? { httpUrl } : {}),
+              ...(draft.snowluma?.wsToken ? { wsToken: String(draft.snowluma.wsToken).trim() } : {}),
+              ...(draft.snowluma?.httpToken ? { httpToken: String(draft.snowluma.httpToken).trim() } : {}),
+            }
+            const pre = await post('/platforms/qq-migration/preflight', { platform: target })
+            if (!pre.ok) {
+              toast(pre.message || '迁移前置检查未通过', 'err')
+              return
+            }
+            const switched = await post('/platforms/qq-migration/start', { targetLegacyQqEnabled: false, platform: target })
+            if (switched.platforms) setPdata(switched.platforms)
+            if (!switched.ok) {
+              toast(switched.message || '切换到网关托管 QQ 失败', 'err')
+              return
+            }
+          } else if (mig.ownerMode !== 'gateway') {
+            toast('暂时无法确认默认 QQ 的托管状态', 'err')
             return
           }
-          const switched = await post('/platforms/qq-migration/start', { targetLegacyQqEnabled: false, platform: target })
-          if (switched.platforms) setPdata(switched.platforms)
-          if (!switched.ok) {
-            toast(switched.message || '切换到网关托管 QQ 失败', 'err')
-            return
-          }
-          const done = await post('/setup/done', { platformOnly: true })
-          toast(done.message || switched.message, done.ok ? 'ok' : 'err')
+          const done = await post('/setup/done', { platformOnly: true, completion: 'qq-gateway', platform: 'qq', instance: 'qq' })
+          toast(done.message || '设置完成', done.ok ? 'ok' : 'err')
           if (!done.ok) return
           try {
             localStorage.removeItem('aurabot.wiz')
@@ -13437,7 +13511,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           conn && login
             ? h('div', { className: 'ab-note', style: { marginTop: 10 } }, login.uin === st.config.botQQ ? '✓ 连上了：' + login.nickname + '（' + login.uin + '）' : '⚠ 连上的是 ' + login.uin + '，不是机器人号')
             : h('div', null,
-              st.onebot.problem ? h('div', { className: 'ab-note warn', style: { marginTop: 10 } }, h('b', null, '还连不上的原因：'), st.onebot.problem,
+              onebot.problem ? h('div', { className: 'ab-note warn', style: { marginTop: 10 } }, h('b', null, '还连不上的原因：'), onebot.problem,
                 slowAttach ? h('div', { className: 'ab-small', style: { marginTop: 6 } }, '已经等了 45 秒还没连上：先按上面的原因排查，或者点「一键诊断」。') : null) : null,
               h('div', { className: 'ab-muted ab-small', style: { marginTop: 8 } }, '接入后一般十几秒内会连上；连不上时这里会直接写出卡在哪一步。')),
           diag ? h('div', { className: 'ab-note', style: { marginTop: 10 } },
@@ -13716,7 +13790,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         h('p', { className: 'ab-desc' }, '用要当主人的账号，给机器人发一条私聊。'),
         pdata?.owner
           ? h('div', null,
-            ownerAccountOnMode || candidateBound
+            canFinishExternal
               ? h('div', { className: 'ab-note', style: { marginBottom: 10 } }, '当前平台账号已经绑定到主人，可以完成向导。')
               : h('div', { className: 'ab-note warn' },
                 '当前平台账号还没有绑定到主人。先让主人账号发 /bind，再用这个账号发 /bind-code <口令>；绑定完成后这里会自动更新。'),
@@ -13752,7 +13826,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             ? h(Btn, { kind: 'primary', disabled: !canNext, onClick: next }, !isQqMode && step === 1 ? '保存并连接' : '下一步')
             : isQqMode
               ? gatewayQq
-                ? h(Btn, { kind: 'primary', disabled: !canNext || gatewayQqBusy, onClick: finishGatewayQq }, gatewayQqBusy ? '正在切换…' : '完成并切换到网关托管')
+                ? h(Btn, { kind: 'primary', disabled: (!canNext && !gatewayAlreadyManaged) || gatewayQqBusy, onClick: finishGatewayQq }, gatewayQqBusy ? '正在处理…' : gatewayAlreadyManaged ? '完成设置' : '完成并切换到网关托管')
                 : h(Btn, { kind: 'primary', onClick: async () => {
                   if (!(await save({ ...draft, enabled: true, dryRun: live === 'dry' }))) return
                   const r = await post('/setup/done'); toast(r.message, r.ok ? 'ok' : 'err')
@@ -13937,9 +14011,11 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (epoch !== readEpoch.current || startBoot !== bootRef.current?.bootId) return r
         if (r?.code === 'AUTH') { denyPanelAccess(r); return r }
         if (!r || r.ok === false) { setErr(r?.message || '读不到插件状态'); return r }
+        if ((startBoot && r.bootId && r.bootId !== startBoot) || staleConfigRevision(r.configRevision, configRevRef.current)) return r
         if (Number(r.startedAt)) pluginStartRef.current = Number(r.startedAt)
         setErr('')
-        setSt(draftSnapRef.current ? { ...r, config: clone(draftSnapRef.current) } : r)
+        setSt(prev => staleConfigRevision(r.configRevision, prev?.configRevision)
+          ? prev : draftSnapRef.current ? { ...r, config: clone(draftSnapRef.current) } : r)
         return r
       }, [reads, denyPanelAccess])
       // 正在编辑时保留草稿和群设置基线。接收顺位单独对齐，避免覆盖平台绑定自动追加的账号。
@@ -14072,10 +14148,13 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             const overviewStats = setupDone ? bootstrapOverviewStats(cr.overviewStats) : null
             setSt({
               partial: true,
+              bootId: r.bootId,
+              configRevision: r.configRevision,
+              legacyQq: r.legacyQq,
               config: clone(draftSnapRef.current || cr.config),
               version: r.version,
               connections: summary,
-              onebot: connectionsToOnebot(summary, {}) || {},
+              onebot: connectionsToOnebot(summary, {}) || stoppedOnebot(),
               platforms: panelPlatforms(summary),
               snowluma: r.snowluma,
               overviewStats,
@@ -14179,7 +14258,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           // 轻量合并：controls（总开关/试运行/调试）与 connections 快照就地更新到 st；草稿一律不动
           if (r.controls) {
             if (bootRef.current) bootRef.current = { ...bootRef.current, controls: r.controls }
-            setSt((prev) => (prev ? { ...prev, config: {
+            setSt((prev) => (prev && !staleConfigRevision(r.configRevision, prev.configRevision) ? { ...prev, config: {
               ...prev.config,
               enabled: r.controls.enabled != null ? Boolean(r.controls.enabled) : prev.config.enabled,
               dryRun: r.controls.dryRun != null ? Boolean(r.controls.dryRun) : prev.config.dryRun,
@@ -14188,9 +14267,14 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           }
           if (r.connections) {
             setSt((prev) => {
-              if (!prev) return prev
+              if (!prev || staleConfigRevision(r.configRevision, prev.configRevision)) return prev
               const onebot = connectionsToOnebot(r.connections, prev.onebot)
-              if (prev.partial) return { ...prev, platforms: panelPlatforms(r.connections), connections: r.connections, onebot: onebot || {}, snowluma: r.snowluma }
+              const authority = {
+                ...(r.legacyQq ? { legacyQq: r.legacyQq, onebot: onebot || stoppedOnebot() } : {}),
+                ...(Object.hasOwn(r, 'snowluma') ? { snowluma: r.snowluma } : {}),
+                ...(r.configRevision != null ? { configRevision: r.configRevision } : {}),
+              }
+              if (prev.partial) return { ...prev, platforms: panelPlatforms(r.connections), connections: r.connections, onebot: onebot || {}, ...authority }
               const platforms = (prev.platforms || []).map((item) => {
                 const live = r.connections.find((row) => row.platform === item.platform
                   && (row.instanceId === (item.instanceId || item.instance) || (item.legacy && isLegacyConnection(row))))
@@ -14198,7 +14282,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
                 const state = connectionStage(live.stage)
                 return { ...item, ...(state ? { state } : {}), ...(live.enabled != null ? { enabled: live.enabled } : {}) }
               })
-              return { ...prev, platforms, connections: r.connections, ...(onebot ? { onebot } : {}) }
+              return { ...prev, platforms, connections: r.connections, ...(onebot ? { onebot } : {}), ...authority }
             })
           }
           if (r.setupDone != null && bootRef.current) bootRef.current = { ...bootRef.current, setupDone: Boolean(r.setupDone) }
@@ -14541,7 +14625,17 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             : null
       const persona = (st.personas || []).find((p) => p.id === cfg.persona?.current)
       const waitingForAvatar = tab === 'overview' && st.partial && boot?.overviewSummary && !wantsWizard && !st.overviewReady
-      const props = { st, boot, draft, setDraft: setD, toast, reload, saveChannel, testChannel, go, openWizard: () => setWizardOpen(true),
+      const acceptPlatformState = (r) => {
+        if (!r.ok || !r.legacyQq || (r.bootId && bootRef.current?.bootId && r.bootId !== bootRef.current.bootId)) return
+        setSt(prev => {
+          if (!prev || staleConfigRevision(r.configRevision, prev.configRevision)) return prev
+          const clearLegacy = !r.legacyQq.active
+          return { ...prev, legacyQq: r.legacyQq, configRevision: r.configRevision, platforms: r.instances || prev.platforms,
+            ...(clearLegacy ? { onebot: stoppedOnebot() } : {}),
+            ...(!r.legacyQq.enabled ? { snowluma: null } : {}) }
+        })
+      }
+      const props = { st, boot, draft, setDraft: setD, toast, reload, saveChannel, testChannel, go, acceptPlatformState, openWizard: () => setWizardOpen(true),
         overviewError: boot?.overviewSummary ? overviewError : err, retryOverview: boot?.overviewSummary ? retryOverview : loadState,
         voiceView, setVoiceView: pickVoiceView, memoryView, setMemoryView: pickMemoryView, contentView, setContentView: pickContentView }
       const showWizard = wantsWizard
@@ -14616,8 +14710,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
                 : h('img', { className: 'ab-avatar', src: avatarSrc(st), alt: '头像' }),
               h('span', { className: 'ab-avatar-tip' }, '换头像')),
             h('div', { className: 'ab-hero-main' },
-              h('h1', null, (st.onebot.login && st.onebot.login.nickname) || '大肥鱼'),
-              h('div', { className: 'ab-sub' }, (cfg.botQQ ? 'QQ ' + cfg.botQQ + ' · ' : '') + (persona ? persona.name : '默认人格') + ' · ' + st.mood.label),
+              h('h1', null, (qqConnected && st.onebot?.login?.nickname) || '大肥鱼'),
+              h('div', { className: 'ab-sub' }, (qqDirectEnabled && cfg.botQQ ? 'QQ ' + cfg.botQQ + ' · ' : '') + (persona ? persona.name : '默认人格') + ' · ' + st.mood.label),
               h('div', { className: 'ab-pills' },
                 h('span', { className: 'ab-pill' }, h('i', { className: cx('ab-dot', status.cls) }), status.text),
                 backendPill,

@@ -456,7 +456,12 @@ test('P4-3: 宿主启动平滑升级、无 ownerQQ 纯非 QQ 认主向导完成�
     const toggled = (await fake.call('/platforms/toggle', { instance: 'bridge', enabled: true })).json()
     assert.equal(toggled.ok, true)
 
-    // 推送一条非 QQ 私聊消息产生候选人，并显式通过 /platforms/claim 认主
+    const claimed = (await fake.call('/platforms/claim', { platform: 'bridge', account: 'b_nonqq_owner' })).json()
+    assert.equal(claimed.ok, true)
+    assert.equal((await fake.call('/setup/done', { platformOnly: true })).json().ok, false)
+    assert.equal(applied.getConfig().setupDone, false)
+    assert.equal(applied.getConfig().legacyQqConnectionEnabled, undefined)
+    // Bridge 完成须有同一实例的私聊来源，身份表中的主人账号不能单独完成。
     bridgeAdapter.pushInbound({
       chat: { kind: 'private', id: 'b_nonqq_owner' },
       sender: { account: 'b_nonqq_owner', name: '纯Bridge主人' },
@@ -464,19 +469,23 @@ test('P4-3: 宿主启动平滑升级、无 ownerQQ 纯非 QQ 认主向导完成�
     })
     await new Promise((r) => setTimeout(r, 30))
 
-    const claimed = (await fake.call('/platforms/claim', { platform: 'bridge', account: 'b_nonqq_owner' })).json()
-    assert.equal(claimed.ok, true)
     assert.ok(claimed.person)
     assert.equal(applied.getConfig().ownerPersonId, claimed.person, 'claim 后宿主必须立即同步 ownerPersonId')
     const claimedRev = ownerAuthorizationRevision(applied.getConfig())
     assert.ok(claimedRev, '纯非 QQ 认主后必须立即签发有效 UUID ownerAuthorization')
 
     // 无 ownerQQ 也能完成非 QQ 向导
-    const doneRes = (await fake.call('/setup/done', { platformOnly: true })).json()
+    const doneRes = (await fake.call('/setup/done', { platformOnly: true, completion: 'external-platform', platform: 'bridge', instance: 'bridge' })).json()
     assert.equal(doneRes.ok, true, doneRes.message)
     assert.equal(doneRes.config.setupDone, true)
     assert.equal(doneRes.config.ownerQQ, '')
     assert.equal(doneRes.config.ownerPersonId, claimed.person)
+    assert.equal(doneRes.config.legacyQqConnectionEnabled, false)
+    assert.equal(doneRes.legacyQq.enabled, false)
+    assert.equal(doneRes.platforms.some(row => row.legacy), false)
+    assert.equal(doneRes.onebot.state, 'stopped')
+    assert.equal(doneRes.snowluma, null)
+    assert.equal((await fake.call('/setup/done', { platformOnly: true })).json().ok, true)
 
     // 通过 /save 保存正常设置时尝试篡改 ownerPersonId，必须被拒之门外且保留原 revision
     const saveRes = (await fake.call('/save', { ownerName: '飞书小主人', ownerPersonId: 'p-hacker' })).json()

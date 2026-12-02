@@ -41,5 +41,6 @@ test('多平台向导：已有主人时先校验当前账号绑定，不直接�
 test('多平台向导：首次认主显式传 platform/account，完成后校验 owner', () => {
   assert.ok(client.includes("post('/platforms/claim', { platform: c.platform, account: c.account })"), '认主未显式传平台账号')
   assert.ok(client.includes('owner === person') || client.includes('canFinishExternal'), '缺主人结果校验')
-  assert.ok(client.includes("post('/setup/done', { platformOnly: true })"), '缺平台完成调用')
+  assert.match(client, /post\('\/setup\/done', \{\s*platformOnly: true, completion: 'external-platform', platform: platformInst\?\.platform, instance: platformInst\?\.instance/, '缺外部平台完成协议')
+  assert.ok(client.includes("post('/setup/done', { platformOnly: true, completion: 'qq-gateway', platform: 'qq', instance: 'qq' })"), '缺网关 QQ 完成协议')
 })

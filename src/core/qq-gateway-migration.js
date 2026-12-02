@@ -279,6 +279,8 @@ export function applyRawQqSnapshot(currentRaw, snapshot) {
 
   for (const k of QQ_SNAPSHOT_SCALAR_KEYS) {
     const entry = snapshot.scalars?.[k]
+    // 早期 v1 快照没有这一项。新快照的 present:false 才表示应删除。
+    if (k === 'legacyQqConnectionEnabled' && !entry) continue
     if (entry?.present) next[k] = structuredClone(entry.value)
     else delete next[k]
   }

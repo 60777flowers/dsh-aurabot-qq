@@ -38,6 +38,18 @@ test('确定没发出去的消息入队，连上后补发并删除', async () =>
   assert.deepEqual(deliveries, [['private:1', 9]])
 })
 
+test('正在补发时停用连接，下一条消息留队', async () => {
+  const q = make()
+  for (const id of [1, 2]) q.add({ action: 'send_private_msg', params: { user_id: id }, chatId: `private:${id}` })
+  let active = true
+  const r = await q.flush(async () => {
+    active = false
+    return { message_id: 9 }
+  }, undefined, undefined, () => active)
+  assert.deepEqual(r, { sent: 1, dropped: 0, left: 1 })
+  assert.equal(q.list()[0].params.user_id, 2)
+})
+
 test('超时/不确定的发送直接丢弃，避免重复', async () => {
   const q = make()
   q.add({ action: 'send_private_msg', params: { user_id: 1 }, note: '可能已发出' })

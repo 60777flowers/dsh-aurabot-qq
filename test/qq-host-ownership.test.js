@@ -18,7 +18,7 @@ async function waitFor(predicate, message, timeoutMs = 20000) {
   assert.fail(message)
 }
 
-async function startHost(t, { legacyQqEnabled = false, groups = [] } = {}) {
+async function startHost(t, { legacyQqEnabled = false, groups = [], legacySelf, config = {} } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'aurabot-qq-owner-'))
   const oldDir = process.env.AURABOT_DATA_DIR
   const oldWorkspace = process.env.AURABOT_WORKSPACE
@@ -44,7 +44,7 @@ async function startHost(t, { legacyQqEnabled = false, groups = [] } = {}) {
 
   const botQQ = '20000002'
   const ownerQQ = '10000001'
-  legacy = await startMockOneBot({ selfId: botQQ })
+  legacy = await startMockOneBot({ selfId: legacySelf ?? botQQ })
   managed = await startMockOneBot({ selfId: botQQ })
   fake = createFakeDsh({ brain: async () => '收到' })
   const platform = { enabled: true, backend: 'onebot', selfId: botQQ, httpUrl: managed.httpUrl, wsUrl: managed.wsUrl, token: managed.token }
@@ -64,6 +64,7 @@ async function startHost(t, { legacyQqEnabled = false, groups = [] } = {}) {
       wsToken: legacy.token,
     },
     platforms: { qq: platform },
+    ...config,
   }))
 
   const { apply } = await import('../src/host.js')
@@ -126,6 +127,10 @@ test('默认 QQ 由网关托管时，旧入口和总开关均不会启动直连'
   assert.equal(managed.sent('send_private_msg').length, 1)
   assert.equal(legacy.calls.length, 0)
 
+  const complete = (await fake.call('/setup/done', { platformOnly: true, completion: 'qq-gateway', platform: 'qq', instance: 'qq' })).json()
+  assert.equal(complete.ok, true, complete.message)
+  assert.equal(host.getConfig().legacyQqConnectionEnabled, undefined)
+
   assert.equal((await fake.call('/save', { enabled: false, legacyQqEnabled: true })).json().ok, true)
   assert.equal(host.getConfig().legacyQqEnabled, false)
   await waitFor(() => managed.connected() === 0, '关闭总开关后网关 QQ 未退出')
@@ -136,6 +141,60 @@ test('默认 QQ 由网关托管时，旧入口和总开关均不会启动直连'
   await delay(3100) // 等启动看门狗运行一次，再确认没有拉起直连。
   assert.equal(legacy.connected(), 0)
   assert.equal(legacy.calls.length, 0)
+})
+
+test('旧版 QQ 专用开关持久化选择，停用清理快照，错号不回滚选择', async (t) => {
+  const { host, fake, legacy } = await startHost(t, { legacyQqEnabled: true, legacySelf: '20000003' })
+  const toggle = '/platforms/legacy-qq/toggle'
+  const initialRevision = host.qqOwnership.status().revision
+  assert.equal((await fake.call('/save', { legacyQqConnectionEnabled: true })).json().ok, true)
+  assert.equal(host.getConfig().legacyQqConnectionEnabled, undefined)
+  assert.equal((await fake.call('/platforms/toggle', { instance: 'qq', enabled: false })).json().ok, false)
+  assert.equal((await fake.call(toggle, { enabled: 'false' })).json().ok, false)
+  const disabled = (await fake.call(toggle, { enabled: false })).json()
+  assert.equal(disabled.ok, true)
+  assert.equal(disabled.legacyQq.userEnabled, false)
+  assert.ok(disabled.qqOwnershipRevision > initialRevision)
+  assert.equal((await fake.call(toggle, { enabled: false })).json().qqOwnershipRevision, disabled.qqOwnershipRevision)
+  const state = (await fake.call('/state')).json()
+  assert.deepEqual(state.onebot, { state: 'stopped', login: null, endpoint: { httpUrl: '', wsUrl: '' }, problem: '', warmup: null })
+  assert.equal(state.snowluma, null)
+  assert.equal((await fake.call('/panel/pulse')).json().connections.some(row => row.instanceId === 'onebot'), false)
+  const calls = legacy.calls.length
+  const diag = (await fake.call('/platforms/legacy-qq/diagnostics')).json()
+  assert.equal(diag.ok, true)
+  assert.equal(diag.configRevision, disabled.configRevision)
+  assert.equal(legacy.calls.length, calls)
+
+  const enabled = (await fake.call(toggle, { enabled: true })).json()
+  assert.equal(enabled.ok, true)
+  assert.equal(enabled.legacyQq.userEnabled, true)
+  await waitFor(() => legacy.sent('get_login_info').length > 0 && legacy.connected() === 0, '旧版未进行错号核对')
+  assert.equal(host.getConfig().legacyQqConnectionEnabled, true)
+  assert.equal((await fake.call('/panel/pulse')).json().connections.some(row => row.verified), false)
+  const verificationCount = legacy.sent('get_login_info').length
+  await fake.call('/onebot/reconnect', {})
+  assert.ok(legacy.sent('get_login_info').length > verificationCount, '应可显式重试验号')
+  assert.equal((await fake.call(toggle, { enabled: false })).json().ok, true)
+  assert.equal(host.getConfig().legacyQqConnectionEnabled, false)
+  assert.equal(legacy.connected(), 0)
+})
+
+test('旧版 QQ 从停用启动，验号后重新绑定到消息中枢', async (t) => {
+  const { host, fake, legacy, ownerQQ } = await startHost(t, { legacyQqEnabled: true, config: { legacyQqConnectionEnabled: false } })
+  assert.equal(host.onebot, null)
+  const off = (await fake.call('/platforms')).json().instances.find(row => row.legacy)
+  assert.equal(off.enabled, false)
+  assert.equal(off.state, 'stopped')
+  assert.equal((await fake.call('/platforms/legacy-qq/toggle', { enabled: true })).json().ok, true)
+  await waitFor(() => host.onebot !== null && legacy.connected() === 1, '重新启用后未验号')
+  await host.hub.sendText(`private:${ownerQQ}`, '重新启用后可发送')
+  assert.equal(legacy.sent('send_private_msg').length, 1)
+  assert.equal((await fake.call('/save', { enabled: false })).json().ok, true)
+  const stopped = (await fake.call('/platforms')).json().instances.find(row => row.legacy)
+  assert.equal(stopped.enabled, true)
+  assert.equal(stopped.state, 'stopped')
+  assert.equal(host.getConfig().legacyQqConnectionEnabled, true)
 })
 
 test('热切换事务核对 revision，提交时一次写入托管和实例，反向切换恢复直连', async (t) => {

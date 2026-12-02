@@ -11,17 +11,17 @@ test('平台页接上了 TABS、组件表和系统分组', () => {
   assert.ok(client.includes("{ id: 'platforms', label: '通讯平台' }"), 'TABS 缺通讯平台页')
   assert.ok(client.includes('platforms: Platforms'), '组件表缺 platforms → Platforms')
   assert.ok(client.includes("tabs: ['platforms', 'model'"), '系统分组缺 platforms')
-  assert.ok(client.includes('function Platforms({ st, draft, setDraft, toast, reload, go, openWizard })'), '缺 Platforms 组件')
+  assert.match(client, /function Platforms\(\{ st, draft, setDraft, toast, reload, go, openWizard[, }]/, '缺 Platforms 组件')
 })
 
-test('QQ详细设置只从 QQ 卡片进入，更多设置紧跟安全防护', () => {
+test('QQ详细设置从 QQ 卡片或独立添加入口进入，更多设置紧跟安全防护', () => {
   assert.ok(!client.includes("{ id: 'connect', label: '连接QQ' }"), '连接页仍是常驻标签')
   assert.ok(client.includes("label: 'QQ详细设置'"), '临时页未改名为 QQ详细设置')
   assert.ok(client.includes("if (tab === 'connect')"), '详细设置页没有临时插入逻辑')
   assert.ok(client.includes("go('connect')"), 'QQ 卡片没有打开详细设置的入口')
   assert.ok(client.includes("if (id === 'connect') localStorage.removeItem('aurabot.tab')"), '详细设置页不应写入持久 tab')
   assert.ok(client.includes("if (saved === 'connect')"), '刷新时没有把临时详细设置页降级')
-  assert.equal((client.match(/go\('connect'\)/g) || []).length, 1, '详细设置页只能从 QQ 卡片进入')
+  assert.ok(client.includes("onClick: () => go('connect') }, 'QQ（旧版直连）'"), '未配置时仍有旧版设置入口')
   assert.ok(client.includes("cur.id === 'connect' || last[curGroup.id]"), '导航分组不应记住临时详细设置页')
   assert.ok(client.includes("t.id !== 'connect'"), '重新点系统分组不应自动打开详细设置页')
   assert.ok(client.includes("if (t.id === 'connect') return 0.5"), '详细设置页应排在通讯平台后面')
