@@ -46,8 +46,9 @@ export function takeInterim(st, { turn, step, text }) {
  * 于是这一轮什么都发不出去。只认「行数标记」后面那段——那是过完自检的版本；没有这个标记就返回空，
  * 宁可不发，也不把草稿或内心独白当话发出去。
  */
-const FINAL_MARK_RE = /(?:^|\n)[ \t]*(?:最终(?:回复)?|定稿|Final|(?:[0-9０-９]+|[一二三四五六七八九十两]+)[ \t]*(?:lines?|行))[ \t]*[:：]/gi
+const FINAL_MARK_RE = /(?:^|\n)[ \t]*(?:最终(?:回复)?|定稿|Final|正文|(?:直接|就)?写|(?:直接|就)(?:回|发)|(?:[0-9０-９]+|[一二三四五六七八九十两]+)[ \t]*(?:lines?|行))[ \t]*[:：]/gi
 const TRAILING_RE = /\n[ \t]*(?:Careful|Note|Watch|Beware|自检|注意|注意点)[ \t]*[:：]/i
+const OUTLINE_RE = /^[-*•]\s/
 
 export function rescueFromThinking(thinking) {
   const s = String(thinking || '').trim()
@@ -59,7 +60,10 @@ export function rescueFromThinking(thinking) {
   const body = s.slice(last.index + last[0].length)
   // 定稿后面还跟着新一段自检/旁白时截掉——那不是要说的话
   const cut = body.search(TRAILING_RE)
-  return (cut >= 0 ? body.slice(0, cut) : body).trim()
+  const out = (cut >= 0 ? body.slice(0, cut) : body).trim()
+  // 列表式提纲（如「写：」后跟「- 要点1」）是思考草稿，不当成正文发出去
+  if (!out || OUTLINE_RE.test(out)) return ''
+  return out
 }
 
 /**

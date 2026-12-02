@@ -112,6 +112,36 @@ test('捞回定稿：多个定稿标记时取最后一个', () => {
   assert.equal(rescueFromThinking(thinking), '新的一版上\n新的一版下')
 })
 
+test('捞回定稿：中文「写：」定稿头也能捞出（并跳过前面的提纲）', () => {
+  const thinking = [
+    '回应：',
+    '- 认：我又把它当成逗乐了。打 call 是应援、捧场。',
+    '- 简短、带点可爱。',
+    '',
+    '不解释太多。',
+    '',
+    '写：',
+    '',
+    '打 call 是应援，我又读成逗乐。',
+    '',
+    '那这声我收下——谢谢打 call。被这样举着荧光棒捧场，比被逗笑受用。',
+  ].join('\n')
+  assert.equal(
+    rescueFromThinking(thinking),
+    '打 call 是应援，我又读成逗乐。\n\n那这声我收下——谢谢打 call。被这样举着荧光棒捧场，比被逗笑受用。'
+  )
+})
+
+test('捞回定稿：直接写 / 直接回 / 就发 / 正文 等中文定稿头都认，并截掉尾部自检', () => {
+  assert.equal(rescueFromThinking('思路：先认错\n\n直接回：\n嗯，我记住了。'), '嗯，我记住了。')
+  assert.equal(rescueFromThinking('正文：\n好的呀\n\n自检：别太长'), '好的呀')
+  assert.equal(rescueFromThinking('就发：晚安'), '晚安')
+})
+
+test('捞回定稿：定稿头后面如果是列表式提纲，不误发', () => {
+  assert.equal(rescueFromThinking('写：\n- 第一点先认错\n- 第二点简短'), '')
+})
+
 test("每段都发='auto'：纯对话轮照常分条（本轮没有工具调用）", () => {
   assert.equal(everyStepMode('auto', { sawToolCall: false }), true)
 })
