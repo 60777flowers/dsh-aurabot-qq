@@ -1,5 +1,5 @@
 // 外置工具探测：把 FFmpeg / Python / uv / Git / edge-tts 的位置和版本
-// 汇总给「系统 → 外置工具」页。只读探测时不执行用户内容；手动路径会先测试再保存。
+// 汇总给「系统 → 更多设置 → 外置工具」页。只读探测时不执行用户内容；手动路径会先测试再保存。
 import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'

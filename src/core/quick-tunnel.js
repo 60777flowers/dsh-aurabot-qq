@@ -1,5 +1,5 @@
 // Cloudflare Quick Tunnel（临时公网 HTTPS）：给 QQ 官方机器人 Webhook 回调用。
-// 只由「系统 → 外置工具」页显式启停，不做后台自动重连；关闭后 URL 会失效。
+// 只由「系统 → 更多设置 → 外置工具」页显式启停，不做后台自动重连；关闭后 URL 会失效。
 import { spawn } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
