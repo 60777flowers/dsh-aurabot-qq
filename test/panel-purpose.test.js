@@ -206,4 +206,19 @@ test('面板源码契约：目的引擎启用行 hint 对齐默认开实际行�
   assert.doesNotMatch(src, /默认关闭。启用后按上面设定的节奏/, '不得再出现「默认关闭」旧口径')
 })
 
+test('面板源码契约：目的引擎卡位于「什么时候来找你」卡上方，方位文案同步指向下方', () => {
+  const src = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
+  const start = src.indexOf('function SpeakUp(')
+  const end = src.indexOf('function Autotelic(', start)
+  assert.ok(start > 0 && end > start, 'SpeakUp 组件位置异常')
+  const body = src.slice(start, end)
+  const purposeIdx = body.indexOf('h(PurposeStatus,')
+  const whenIdx = body.indexOf("title: '什么时候来找你'")
+  assert.ok(purposeIdx > 0 && whenIdx > 0, 'SpeakUp 应同时包含 PurposeStatus 与「什么时候来找你」卡')
+  assert.ok(purposeIdx < whenIdx, '「目的引擎」卡应排在「什么时候来找你」卡上方')
+  assert.match(src, /按下面设定的时间和频率来找你/)
+  assert.match(src, /按下面设定的节奏来找你/)
+  assert.match(src, /醒着时间在下方「什么时候来找你」里改/)
+})
+
 // ---------- 桌宠（pet 模块与面板代理） ----------
