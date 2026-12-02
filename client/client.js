@@ -5813,6 +5813,30 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
+    /** 会话压缩线：DSH 的 compaction-basic 只在加载 patch 时读一次阈值，所以这里改的是插件自己的 patch，
+     *  存完要重启 DSH 才生效。服务端 /compaction 报告「刚写进去没 / 有没有写失败」。 */
+    function CompactionCard({ draft, setDraft }) {
+      const f = useField(draft, setDraft)
+      const [state, setState] = useState(null)
+      useEffect(() => { get('/compaction').then((r) => setState(r && r.ok === false ? { ok: false, error: r.message || r.error || '' } : r)).catch(() => setState({ ok: false, error: '没查到压缩配置状态' })) }, [])
+      const threshold = getPath(draft, 'model.compactionThresholdRatio')
+      const retain = getPath(draft, 'model.compactionRetainRatio')
+      const bad = Number(retain) >= Number(threshold)
+      const changed = state && state.ok !== false && state.changed
+      return h(Card, {
+        title: '会话压缩（长聊天自动摘要）',
+        desc: '上下文涨到窗口的这个比例，DSH 就把最旧的历史压成摘要、留下最近的原文，免得越聊越慢越贵。DSH 默认 80%，Aurabot 默认 25%：100 万窗口的模型约 26 万 token 压一次。改完要重启 DSH 才生效。',
+      },
+        h(Row, { label: '压缩线', hint: '到上下文窗口的这个比例就压缩一次；调低更省 token，但历史切得更勤' }, f.percent('model.compactionThresholdRatio')),
+        h(Row, { label: '保留原文', hint: bad ? '要小于压缩线，否则 DSH 会拒绝这份配置' : '压缩后最近这部分原文原样留着，其余变摘要' }, f.percent('model.compactionRetainRatio')),
+        state === null ? null : state.ok === false
+          ? h(Row, { label: '写入情况', hint: state.error || '写不进插件的 patch 文件' }, h('span', { className: 'ab-small', style: { color: 'var(--ab-warn)' } }, '没法自动写入，得手动改 cordis.patch.yml'))
+          : h(Row, { label: '写入情况', hint: 'patch 在 DSH 启动时读一次，改完存下来、下次启动才生效' },
+            h('span', { className: 'ab-small', style: { color: changed ? 'var(--ab-warn)' : 'var(--ab-ok)' } },
+              changed ? '已写进 patch，重启 DSH 后生效' : 'patch 里已是这个值')),
+      )
+    }
+
     function Model({ draft, setDraft, toast }) {
       const [list, setList] = useState(null)
       const [ping, setPing] = useState({})
@@ -5883,6 +5907,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         ),
         h(ChatModels, { draft, setDraft, list }),
         h(CostCard, { draft, setDraft }),
+        h(CompactionCard, { draft, setDraft }),
         h(Card, { title: '可用的模型', desc: '点「测速」会真的问一次模型（花一点点额度），看它回一句话要多久。' },
           list === null ? h(Empty, { icon: '⏳', text: '加载中…' }) : list.length === 0 ? h(Empty, { text: 'DSH 没有列出模型' }) :
             h('table', { className: 'ab-table' }, h('tbody', null, list.map((m) => h('tr', { key: key(m) },
