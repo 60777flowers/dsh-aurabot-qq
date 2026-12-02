@@ -3448,7 +3448,7 @@ export function createMemoryStore({ dsh, getConfig, hub, log, fetchImpl, setConf
       return { ok: true, added: n, insights: ins }
     } catch (error) {
       log.warn('提炼记忆失败：', error.message)
-      return { ok: false, formatError: error instanceof ExtractionFormatError, contentRejected: /\bSensitiveContentDetected\b|\bcontent_filter\b/i.test(String(error.code || '') + ' ' + String(error.message || '')), message: error.message, added: 0, insights: 0 }
+      return { ok: false, formatError: error instanceof ExtractionFormatError, contentRejected: /\bSensitiveContentDetected\b|\bcontent_filter\b|\bHTTP\s+400\s*,\s*sensitive\b|\bsafety filter:\s*sensitive\b/i.test(String(error.code || '') + ' ' + String(error.message || '')), message: error.message, added: 0, insights: 0 }
     }
   }
 
