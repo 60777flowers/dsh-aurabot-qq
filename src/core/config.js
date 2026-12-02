@@ -891,6 +891,7 @@ export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   c.diary.maxChars = num(c.diary.maxChars, 140, 1, BIG)
   c.diary.visibility = DIARY_AUDIENCES.includes(c.diary.visibility) ? c.diary.visibility : 'all'
   c.diary.audienceQQs = qqList(c.diary.audienceQQs).slice(0, 200).join('\n')
+  c.speakUp.enabled = bool(c.speakUp.enabled, true)
   c.speakUp.idleMinutes = num(c.speakUp.idleMinutes, 40, 1, BIG)
   c.speakUp.nudge = bool(c.speakUp.nudge, true)
   c.speakUp.minIntervalMinutes = num(c.speakUp.minIntervalMinutes, 90, 1, BIG)
