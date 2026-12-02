@@ -1,4 +1,4 @@
-// 浏览器页源码契约：页签、组件、路由、全局配置 browser.useDshSidebar 的默认值与归一化都不能丢。
+// 浏览器卡片及全局配置 browser.useDshSidebar。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -6,13 +6,11 @@ import { readFileSync } from 'node:fs'
 const client = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
 const config = readFileSync(new URL('../src/core/config.js', import.meta.url), 'utf8')
 
-test('浏览器页接上了页签、导航、组件、路由和脏检查', () => {
-  assert.ok(client.includes("{ id: 'browser', label: '浏览器' }"), '缺浏览器页签')
-  assert.ok(client.includes("tabs: ['platforms', 'model', 'access', 'browser', 'tools', 'security'"), '浏览器页要注册在系统组（排在工具和安全防护前）')
-  assert.ok(client.includes('local: LocalApi, browser: Browser,'), '组件表缺 browser → Browser')
-  assert.ok(client.includes('function Browser({ st, draft, setDraft })'), '缺 Browser 组件')
-  assert.ok(client.includes("browser: '浏览器 侧边"), '搜索索引缺浏览器关键词')
-  assert.ok(client.includes("browser: ['browser']"), '浏览器页的未保存改动没接上')
+test('更多设置接入浏览器卡片、关键词和未保存标记', () => {
+  assert.ok(client.includes("'more-settings': MoreSettings"), '组件表缺更多设置')
+  assert.ok(client.includes('h(Browser, { draft, setDraft })'), '更多设置缺浏览器卡片')
+  assert.match(client, /'more-settings': '[^']*浏览器 侧边/, '搜索索引缺浏览器关键词')
+  assert.ok(client.includes("'more-settings': ['workspaceDir', 'browser']"), '浏览器的未保存改动没接上')
 })
 
 test('全局开关落在 browser 段：默认关 + 归一化补默认值', () => {

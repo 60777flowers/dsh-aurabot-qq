@@ -1455,9 +1455,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       { id: 'song', label: '翻唱', flag: 'song.enabled' },
       { id: 'content', label: '内容平台' },
       { id: 'local', label: '本地接口' },
-      { id: 'browser', label: '浏览器' },
-      { id: 'tools', label: '外置工具' },
       { id: 'security', label: '安全防护' },
+      { id: 'more-settings', label: '更多设置' },
       { id: 'market', label: '模块市场' },
       { id: 'modules', label: '已安装' },
       { id: 'backup', label: '备份' },
@@ -1475,7 +1474,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       { id: 'self', label: '人设', icon: 'M12 12.5a4.25 4.25 0 1 0 0-8.5 4.25 4.25 0 0 0 0 8.5zM4.5 20.5c.9-3.6 3.9-5.5 7.5-5.5s6.6 1.9 7.5 5.5', tabs: ['character', 'group', 'speakup', 'autotelic', 'mood', 'memory'] },
       { id: 'express', label: '表达', icon: 'M20.5 11.5a8 8 0 0 1-11.7 7.1L4 20l1.4-4.4A8 8 0 1 1 20.5 11.5zM9 13.2s1.1 1.5 3 1.5 3-1.5 3-1.5M9.5 9.6h.01M14.5 9.6h.01', tabs: ['voice', 'stickers', 'imagegen', 'video', 'song', 'pet'] },
       { id: 'platform', label: '平台', icon: 'M3.5 6.5h17v11h-17zM10.5 9.8v4.4l3.8-2.2z', tabs: ['diary', 'content'] },
-      { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['platforms', 'model', 'access', 'browser', 'tools', 'security', 'backup', 'about', 'logs'] },
+      { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['platforms', 'model', 'access', 'security', 'more-settings', 'backup', 'about', 'logs'] },
       { id: 'market', label: '模块', icon: 'M4 9.5 5.5 4h13L20 9.5M4 9.5a2.7 2.7 0 0 0 5.3 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.3 0M5.5 12.5V20h13v-7.5M10 20v-4.5h4V20', tabs: ['market', 'modules', 'local'] },
     ]
     // 自己写的模块：名字像逛平台的放「平台」，其余放「系统」（排在「日志」前面）
@@ -1485,16 +1484,18 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       (t.ext && PLATFORM_EXT.test(t.label) ? NAV_GROUPS[3] : NAV_GROUPS[4])
     const navOrder = (g, t) => { if (t.id === 'connect') return 0.5; const i = g.tabs.indexOf(t.id); return i >= 0 ? i : g.tabs.length - (g.tabs.includes('logs') ? 1.5 : 0) }
     const NAV_ALIAS = {
-      overview: '首页 状态', manage: '管理功能 开关 启用 停用 可选功能', platforms: '通讯平台 平台 QQ 飞书 微信 企业微信 钉钉 桥接 登录 扫码 共享会话', connect: 'qq 网关 snowluma onebot 登录 工作区', tools: '外置工具 ffmpeg python uv git edge-tts', character: '人设 性格 设定 头像', access: '主人 白名单 权限 群管 改资料',
+      overview: '首页 状态', manage: '管理功能 开关 启用 停用 可选功能', platforms: '通讯平台 平台 QQ 飞书 微信 企业微信 钉钉 桥接 登录 扫码 共享会话', connect: 'qq 网关 snowluma onebot 登录', character: '人设 性格 设定 头像', access: '主人 白名单 权限 群管 改资料',
       group: '群聊 发言 白名单 仅模块 主动 窗口 插话 旁听 静默 合并 不回应 不理 屏蔽 黑名单 通用设置 继续回应 回复方式 权限与限制', model: 'ai 大模型 视觉 思考强度', voice: '语音 tts 说话 音色 edge 语音识别 听语音 转文字 asr 语音转文本', stickers: '表情 小黄脸 gif 商城表情',
       imagegen: '画图 图片', video: '视频 生视频 拍视频', diary: '空间 说说 日记', speakup: '搭话 主动 目的引擎 目的 素材 立目标 小闹钟 追问', autotelic: '自驱 自主 后台 账本 审计 做梦 立项', mood: '心情', memory: '记忆 星图 联想 翻一翻 向量 重排 人物 画像 小档案 群印象 梗概 时间轴 相处经验 说话方式', song: '唱歌 翻唱 rvc 点歌',
-      content: '内容平台 抖音 b站 bilibili 小黑盒 短视频 私信 刷视频', pet: '桌宠 宠物 悬浮窗 气泡 electron', local: '本地 接口 sd sovits', browser: '浏览器 侧边 侧边栏 ego 共享 独立窗口', security: '安全 防护 ssrf 内网 图片 下载', modules: '扩展 自己写 模板 安全模式', market: '模块 市场 插件 社区 下载 安装 桌宠 抖音 小黑盒 群管', logs: '日志 报错', about: '关于 关于我们 版本 许可 鸣谢 开源', backup: '备份 恢复 换电脑 迁移 导入 导出',
+      content: '内容平台 抖音 b站 bilibili 小黑盒 短视频 私信 刷视频', pet: '桌宠 宠物 悬浮窗 气泡 electron', local: '本地 接口 sd sovits', security: '安全 防护 ssrf 内网 图片 下载', modules: '扩展 自己写 模板 安全模式', market: '模块 市场 插件 社区 下载 安装 桌宠 抖音 小黑盒 群管', logs: '日志 报错', about: '关于 关于我们 版本 许可 鸣谢 开源', backup: '备份 恢复 换电脑 迁移 导入 导出',
+      'more-settings': 'Aurabot 会话放在哪 QQ 会话放在哪 工作区 文件夹 浏览器 侧边 侧边栏 ego 共享 独立窗口 远端桌宠直连 外置工具 ffmpeg python uv git edge-tts cloudflared',
     }
     const navIcon = (d) => h('svg', { viewBox: '0 0 24 24', 'aria-hidden': true }, h('path', { d }))
     // connections 是平台连接快照数组（平台/实例/连接阶段）；推不出 QQ 网关状态时返回 null、保留旧值不动。
     // 字段按契约语义取 platform/stage；契约未细化的字段形状不猜，推不出来就不改界面状态。
     const isLegacyConnection = (row) => row?.platform === 'qq' && row.instanceId === 'onebot'
-    const LIGHT_PANEL_TABS = new Set(['overview', 'manage', 'platforms', 'tools', 'group', 'model', 'logs', 'market'])
+    const LIGHT_PANEL_TABS = new Set(['overview', 'manage', 'platforms', 'group', 'model', 'logs', 'market'])
+    const isLegacyMoreSettingsTab = (id) => id === 'browser' || id === 'tools'
     const connectionStage = (stage) => stage === 'verifying' ? 'connecting' : stage === 'disabled' ? 'stopped' : stage
     const panelPlatforms = (rows) => rows.map(row => {
       const legacy = isLegacyConnection(row)
@@ -2439,7 +2440,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     const TOOL_STATUS = { ready: '已就绪', missing: '未找到', invalid: '不可用' }
     const TOOL_SOURCE = { auto: '自动检测', legacy: '旧 B 站设置', config: '手动指定', managed: '托管安装' }
 
-    /** U1：外置工具页。检测 + 手动路径 + 测试 + 恢复自动；下载/修复在下一阶段接。 */
+    /** 外置工具检测、路径设置、安装和临时隧道。 */
     function Tools({ toast }) {
       const [data, setData] = useState(null)
       const [busy, setBusy] = useState(false)
@@ -2530,7 +2531,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         if (!tunnel.callback) return
         try { await navigator.clipboard.writeText(tunnel.callback); toast('回调地址已复制', 'ok') } catch (error) { toast('复制失败，请手动复制', 'err') }
       }
-      return h('div', { className: 'ab-grid' },
+      return h(Fragment, null,
         h(Card, { title: '外置工具', desc: '工具被多个功能共用。手动路径会先测试，通过后才保存；FFmpeg/Python/uv 可以后台下载或一键修复。', right: h(Btn, { small: true, disabled: busy, onClick: () => load(true) }, busy ? '检测中…' : '重新检测') },
           h('div', { className: 'ab-small ab-muted' }, '可以填 exe 完整路径，也可以填安装目录。工具缺失时对应功能会给出明确提示；不影响其他功能。')),
         h(Card, { title: 'Cloudflare Quick Tunnel', desc: '给 QQ 官方机器人 Webhook 临时生成公网 HTTPS 地址。关闭窗口或停止后地址失效；只建议测试时使用。', right: h('span', { className: cx('ab-badge', tunnel.status === 'running' ? 'ok' : tunnel.status === 'error' ? 'err' : 'warn') }, tunnel.status === 'running' ? '运行中' : tunnel.status === 'starting' ? '启动中' : tunnel.status === 'error' ? '失败' : '未启动') },
@@ -3969,9 +3970,6 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const sl = st.snowluma
       const [procs, setProcs] = useState(null)
       const [otherProcs, setOtherProcs] = useState([])
-      const [moveTo, setMoveTo] = useState('')
-      // 远端桌宠直连：对外地址的本地编辑态（null = 跟着服务端当前值显示）
-      const [pubBase, setPubBase] = useState(null)
       const [noticeOpen, setNoticeOpen] = useState(false)
       // SnowLuma 原生 statusCommand；不在 DSH 配置里重造一份。
       const [slCmd, setSlCmd] = useState(null)
@@ -4066,17 +4064,6 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h('div', { className: 'ab-muted ab-small', style: { marginTop: 6 } }, '注：SnowLuma 2.4 只能注入 QQ NT 9.9.33 及以上；低于这个版本的 NT 会卡在「等待登录」，老版 QQ 则根本不会出现在这里。'),
             otherProcs.length ? h('div', { className: 'ab-note warn', style: { marginTop: 8 } }, '另外看到 ' + otherProcs.length + ' 个老版 QQ（' + otherProcs.map((p) => (p.qqVersion || '版本未知') + '，pid ' + p.pid).join('；') + '）：SnowLuma 接不了，别用它登录机器人号。') : null) : null,
         ),
-        h(Card, { title: 'QQ 会话放在哪', desc: '每个 QQ 私聊 / 群都是 DSH 里「Aurabot · QQ」工作区下的一个会话，ta在会话里读写文件也在这个文件夹。改了以后新开的会话放到新位置；已有的会话还在原来的地方，想全部挪过去就在「概览」点「重新开始所有 QQ 会话」。' },
-          h(Row, { label: '工作区文件夹', hint: '填完整路径（比如 D:\\Aurabot\\qq-chats）；留空 = 默认位置' }, f.text('workspaceDir', { size: 'wide', placeholder: st.workspaceDir || '' })),
-          h('div', { className: 'ab-muted ab-small' }, '现在用的：' + (st.workspaceDir || '—') + (st.workspaceReal && st.workspaceReal !== st.workspaceDir ? '（文件实际在 ' + st.workspaceReal + '）' : '')),
-          h(Row, { label: '把现有文件搬过去', hint: '填一个空文件夹的完整路径。已有会话照常接着聊，原路径留一个联接指过去；聊天记录和记忆在用户目录的 .dsh 里，不跟着搬。她正在跑命令时搬不了' },
-            h('div', { className: 'ab-flex' },
-              h('input', { className: 'ab-input', value: moveTo, placeholder: 'D:\\Aurabot\\qq-chats', onChange: (e) => setMoveTo(e.target.value) }),
-              h(Btn, { small: true, disabled: !moveTo.trim(), onClick: async () => {
-                const r = await post('/workspace/move', { to: moveTo.trim() })
-                toast(r.message, r.ok ? 'ok' : 'err')
-                if (r.ok) { setMoveTo(''); reload() }
-              } }, '搬过去')))),
         h(Card, { title: '连接状态' },
           h('div', { className: 'ab-kv' },
             h('span', null, 'QQ 网关'), h('span', null, h('span', { className: 'ab-flex' }, h('i', { className: cx('ab-dot', conn ? 'ok' : st.onebot.state === 'connecting' ? 'warn' : 'err') }), { connected: '已连上', connecting: '连接中', disconnected: '断开了，正在重连', stopped: '未连接', unconfigured: '还没配置' }[st.onebot.state] || st.onebot.state)),
@@ -4089,34 +4076,6 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             h(Btn, { small: true, kind: 'primary', onClick: () => setNoticeOpen(true) }, '断联通知渠道'),
             h(Btn, { small: true, onClick: async () => { const r = await post('/onebot/reconnect'); toast(r.message, r.ok ? 'ok' : 'err'); reload() } }, '重新连接')),
         ),
-        // 远端桌宠直连（2026-11-02）：插件跑在服务器（无桌面）时，桌宠在你自己电脑上运行、直连这里。
-        (() => {
-          const savedPubBase = ((st.config && st.config.ext && st.config.ext.pet) || {}).publicBaseUrl || ''
-          const curPubBase = pubBase == null ? savedPubBase : pubBase
-          return h(Card, { title: '远端桌宠直连（可选）', desc: '插件跑在服务器（无桌面）上时，桌宠可以在你自己的电脑上运行、直连这里的插件。填插件对外的完整地址（含 https://，通常是反代域名），点「验证并保存」——插件会请求该地址下自己的一个只读接口，回 200 才算通。保存后「桌宠」页会出现「下载客户端包」，服务器上的 Electron 安装/启动按钮自动隐藏。留空并保存 = 回到同机模式。⚠ 跨机必须用 https：明文 http 的跨机访问会被直接阻断（安全只靠桌宠令牌一道闸）。' },
-            h(Row, { label: '插件对外地址', hint: savedPubBase ? '当前已配置：' + savedPubBase + '。清空并保存 = 关闭远端直连' : '留空 = 同机模式（桌宠和插件在同一台电脑，不用动这里）' },
-              h('div', { className: 'ab-flex' },
-                h('input', { className: 'ab-input', style: { width: 'min(320px, 100%)' }, placeholder: 'https://bot.example.com', value: curPubBase, onChange: (e) => setPubBase(e.target.value) }),
-                h(Btn, { small: true, disabled: !String(curPubBase).trim(), onClick: async () => {
-                  const r = await post('/panel/pet/public-base', { publicBaseUrl: String(curPubBase).trim() })
-                  toast(r.message || (r.ok ? '已保存' : '没成功'), r.ok ? 'ok' : 'err')
-                  if (r.ok) { setPubBase(null); reload() }
-                } }, '验证并保存'),
-                h(Btn, { small: true, kind: 'ghost', disabled: !String(curPubBase).trim(), title: '服务器自己打不通自己的公网地址（hairpin NAT）时用：不验证直接保存', onClick: async () => {
-                  // 【复审 2·P1-3】内网/本机地址需要 force + confirm 显式二次确认（后端审计要求）。
-                  // 公网地址不用 confirm（后端只对内网地址要它），但带上也无害——统一带，简单可靠。
-                  const addr = String(curPubBase).trim()
-                  if (!window.confirm(`确定跳过验证保存「${addr}」吗？\n\n若该地址指向本机/内网（局域网自测），保存会记入审计日志；公网部署请务必用 https 公网域名。`)) return
-                  const r = await post('/panel/pet/public-base', { publicBaseUrl: addr, force: true, confirm: true })
-                  toast(r.message || (r.ok ? '已保存' : '没成功'), r.ok ? 'ok' : 'err')
-                  if (r.ok) { setPubBase(null); reload() }
-                } }, '跳过验证保存'),
-                savedPubBase ? h(Btn, { small: true, kind: 'ghost', onClick: async () => {
-                  const r = await post('/panel/pet/public-base', { publicBaseUrl: '' })
-                  toast(r.message || (r.ok ? '已清空' : '没成功'), r.ok ? 'ok' : 'err')
-                  if (r.ok) { setPubBase(null); reload() }
-                } }, '关闭远端直连') : null)))
-        })(),
         external ? null : h(Card, { title: '高级', desc: '一般不用动：地址和令牌会自动从 SnowLuma 的配置里读。' },
           h(Row, { label: '机器人 QQ 号' }, f.text('botQQ')),
           h(Row, { label: '控制台端口' }, f.num('snowluma.webuiPort', { min: 1, max: 65535 })),
@@ -11589,8 +11548,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '每个视频抽几帧' }, f.range('bili.visionFrames', 2, 12, 1, (v) => v + ' 帧')),
           h(Row, { label: '刷完顺手发张截图', hint: '概率；跟发一张表情包一样默认 35%，0 = 从不。截图都存在本机，你让ta发ta也能挑' }, f.range('bili.shotChance', 0, 1, 0.05, (v) => Math.round(v * 100) + '%')),
           h(Row, { label: '截图库最多存', hint: '超过就自动删最旧的；下面的截图库里也能一张张手动删' }, f.num('bili.shotLibrary', { min: 20, max: 2000 }), h('span', { className: 'ab-muted' }, '张')),
-          h('div', { className: 'ab-muted ab-small', style: { marginTop: 4 } }, 'ffmpeg 路径统一在「系统 → 外置工具」里配置；这里不再单独填写。'),
-          s && s.vision ? h('div', { className: 'ab-small', style: { marginTop: 4, color: s.vision.ffmpeg ? 'var(--ab-ok)' : 'var(--ab-warn)' } }, (s.vision.ffmpeg ? '✓ 已找到 ffmpeg：' + s.vision.ffmpeg : '✗ 没找到 ffmpeg：抽帧会被跳过，请到「系统 → 外置工具」配置') + (s.shots ? '　·　手上存了 ' + s.shots.count + ' 张截图' : '')) : null,
+          h('div', { className: 'ab-muted ab-small', style: { marginTop: 4 } }, 'ffmpeg 路径统一在「系统 → 更多设置」的「外置工具」中配置。'),
+          s && s.vision ? h('div', { className: 'ab-small', style: { marginTop: 4, color: s.vision.ffmpeg ? 'var(--ab-ok)' : 'var(--ab-warn)' } }, (s.vision.ffmpeg ? '✓ 已找到 ffmpeg：' + s.vision.ffmpeg : '✗ 没找到 ffmpeg：抽帧会被跳过，请到「系统 → 更多设置」的「外置工具」中配置') + (s.shots ? '　·　手上存了 ' + s.shots.count + ' 张截图' : '')) : null,
         ),
         h(Card, { title: '截图库' + (shots ? '（' + shots.length + (shotsTotal > shots.length ? '/' + shotsTotal : '') + '，上限 ' + ((draft.bili && draft.bili.shotLibrary) || 300) + '）' : ''), right: h('div', { className: 'ab-flex' },
           h(Btn, { small: true, kind: 'ghost', onClick: () => { bustCache(); loadShots(false, true) } }, '刷新')) },
@@ -12866,16 +12825,69 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
     }
 
     /** 浏览器：需要浏览器的功能（逛网页 / 刷抖音 / 小红书 / 小黑盒验证）走哪个浏览器。 */
-    function Browser({ st, draft, setDraft }) {
-      const on = (draft.browser && draft.browser.useDshSidebar) === true
+    function MoreSettings({ st, draft, setDraft, toast, reload }) {
       return h('div', { className: 'ab-grid' },
-        h(Card, { title: '使用 DSH 侧边浏览器', desc: '打开后，ta 需要浏览器的功能都连 DSH 的共享浏览器（侧边浏览器）：画面在 DSH 右侧「Agent 浏览器」里实时可见、可直接接手点按；不再为逛网页 / 刷抖音 / 小红书 / 小黑盒验证各开一个独立窗口。关掉则回到原来的专用浏览器（每模块独立窗口、独立登录资料）。' },
-          h(Row, { label: '使用 DSH 侧边浏览器', hint: '共享一个浏览器实例；切换过去后各平台要在共享浏览器里重新登录一次' },
-            h(Switch, { on, onChange: (v) => setDraft(setPath(draft, 'browser.useDshSidebar', v)) })),
-          on
-            ? h('div', { className: 'ab-note' }, '已启用：共享浏览器没在跑时会自动拉起；这些功能「关闭浏览器」只断开连接，不会关掉 DSH 的共享窗口。')
-            : h('div', { className: 'ab-note' }, '当前走各模块的专用浏览器：每个模块一个独立窗口、独立登录资料。'),
-        ),
+        h(SessionWorkspace, { st, draft, setDraft, toast, reload }),
+        h(Browser, { draft, setDraft }),
+        h(RemotePetConnection, { st, toast, reload }),
+        h(Tools, { toast }),
+      )
+    }
+
+    function SessionWorkspace({ st, draft, setDraft, toast, reload }) {
+      const f = useField(draft, setDraft)
+      const [moveTo, setMoveTo] = useState('')
+      return h(Card, { title: 'Aurabot 会话放在哪', desc: 'Aurabot 会话在工作区文件夹里读写文件。保存新路径后，新建会话会使用新位置，已有会话继续使用原路径。' },
+        h(Row, { label: '工作区文件夹', hint: '填完整路径（比如 D:\\Aurabot\\qq-chats），留空使用默认位置' }, f.text('workspaceDir', { size: 'wide', placeholder: st.workspaceDir || '' })),
+        h('div', { className: 'ab-muted ab-small' }, '现在用的：' + (st.workspaceDir || '—') + (st.workspaceReal && st.workspaceReal !== st.workspaceDir ? '（文件实际在 ' + st.workspaceReal + '）' : '')),
+        h(Row, { label: '把现有文件搬过去', hint: '填一个空文件夹的完整路径。已有会话照常接着聊，原路径留一个联接指过去；聊天记录和记忆在用户目录的 .dsh 里，不跟着搬。她正在跑命令时搬不了' },
+          h('div', { className: 'ab-flex' },
+            h('input', { className: 'ab-input', value: moveTo, placeholder: 'D:\\Aurabot\\qq-chats', onChange: (e) => setMoveTo(e.target.value) }),
+            h(Btn, { small: true, disabled: !moveTo.trim(), onClick: async () => {
+              const r = await post('/workspace/move', { to: moveTo.trim() })
+              toast(r.message, r.ok ? 'ok' : 'err')
+              if (r.ok) { setMoveTo(''); reload() }
+            } }, '搬过去'))))
+    }
+
+    function RemotePetConnection({ st, toast, reload }) {
+      // null 表示显示服务端当前地址。
+      const [pubBase, setPubBase] = useState(null)
+      const savedPubBase = ((st.config && st.config.ext && st.config.ext.pet) || {}).publicBaseUrl || ''
+      const curPubBase = pubBase == null ? savedPubBase : pubBase
+      return h(Card, { title: '远端桌宠直连（可选）', desc: '插件跑在服务器（无桌面）上时，桌宠可以在你自己的电脑上运行、直连这里的插件。填插件对外的完整地址（含 https://，通常是反代域名），点「验证并保存」——插件会请求该地址下自己的一个只读接口，回 200 才算通。保存后「桌宠」页会出现「下载客户端包」，服务器上的 Electron 安装/启动按钮自动隐藏。留空并保存 = 回到同机模式。⚠ 跨机必须用 https：明文 http 的跨机访问会被直接阻断（安全只靠桌宠令牌一道闸）。' },
+        h(Row, { label: '插件对外地址', hint: savedPubBase ? '当前已配置：' + savedPubBase + '。清空并保存 = 关闭远端直连' : '留空 = 同机模式（桌宠和插件在同一台电脑，不用动这里）' },
+          h('div', { className: 'ab-flex' },
+            h('input', { className: 'ab-input', style: { width: 'min(320px, 100%)' }, placeholder: 'https://bot.example.com', value: curPubBase, onChange: (e) => setPubBase(e.target.value) }),
+            h(Btn, { small: true, disabled: !String(curPubBase).trim(), onClick: async () => {
+              const r = await post('/panel/pet/public-base', { publicBaseUrl: String(curPubBase).trim() })
+              toast(r.message || (r.ok ? '已保存' : '没成功'), r.ok ? 'ok' : 'err')
+              if (r.ok) { setPubBase(null); reload() }
+            } }, '验证并保存'),
+            h(Btn, { small: true, kind: 'ghost', disabled: !String(curPubBase).trim(), title: '服务器自己打不通自己的公网地址（hairpin NAT）时用：不验证直接保存', onClick: async () => {
+              // 【复审 2·P1-3】内网/本机地址需要 force + confirm 显式二次确认（后端审计要求）。
+              // 公网地址不用 confirm（后端只对内网地址要它），但带上也无害——统一带，简单可靠。
+              const addr = String(curPubBase).trim()
+              if (!window.confirm(`确定跳过验证保存「${addr}」吗？\n\n若该地址指向本机/内网（局域网自测），保存会记入审计日志；公网部署请务必用 https 公网域名。`)) return
+              const r = await post('/panel/pet/public-base', { publicBaseUrl: addr, force: true, confirm: true })
+              toast(r.message || (r.ok ? '已保存' : '没成功'), r.ok ? 'ok' : 'err')
+              if (r.ok) { setPubBase(null); reload() }
+            } }, '跳过验证保存'),
+            savedPubBase ? h(Btn, { small: true, kind: 'ghost', onClick: async () => {
+              const r = await post('/panel/pet/public-base', { publicBaseUrl: '' })
+              toast(r.message || (r.ok ? '已清空' : '没成功'), r.ok ? 'ok' : 'err')
+              if (r.ok) { setPubBase(null); reload() }
+            } }, '关闭远端直连') : null)))
+    }
+
+    function Browser({ draft, setDraft }) {
+      const on = (draft.browser && draft.browser.useDshSidebar) === true
+      return h(Card, { title: '使用 DSH 侧边浏览器', desc: '打开后，ta 需要浏览器的功能都连 DSH 的共享浏览器（侧边浏览器）：画面在 DSH 右侧「Agent 浏览器」里实时可见、可直接接手点按；不再为逛网页 / 刷抖音 / 小红书 / 小黑盒验证各开一个独立窗口。关掉则回到原来的专用浏览器（每模块独立窗口、独立登录资料）。' },
+        h(Row, { label: '使用 DSH 侧边浏览器', hint: '共享一个浏览器实例；切换过去后各平台要在共享浏览器里重新登录一次' },
+          h(Switch, { on, onChange: (v) => setDraft(setPath(draft, 'browser.useDshSidebar', v)) })),
+        on
+          ? h('div', { className: 'ab-note' }, '已启用：共享浏览器没在跑时会自动拉起；这些功能「关闭浏览器」只断开连接，不会关掉 DSH 的共享窗口。')
+          : h('div', { className: 'ab-note' }, '当前走各模块的专用浏览器：每个模块一个独立窗口、独立登录资料。'),
       )
     }
 
@@ -12899,7 +12911,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         },
           h(Row, { label: '退出 DSH 后自动清理 dsh-auth Cookie', hint: dshCookieCleanupManaged
             ? '当前由 DSH Desktop 管理。插件暂停退出清理，并保留你原来的开关设置。'
-            : '默认关闭。需要 Python（可在「外置工具」检查）；清理前会备份，保留最近 5 份。DSH 还在托盘里时不会动 Cookie。' },
+            : '默认关闭。需要 Python，可在「系统 → 更多设置」的「外置工具」中检查。清理前会备份，保留最近 5 份。DSH 还在托盘里时不会动 Cookie。' },
             h(Switch, {
               on: cleanCookiesOnExit,
               disabled: dshCookieCleanupManaged,
@@ -13326,7 +13338,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '机器人 QQ 号', hint: '强烈建议用小号：非官方 QQ 工具有被限制的风险' }, f.text('botQQ', { placeholder: '例如 123456789' })),
           h(Row, { label: '你的 QQ 号（主人）', hint: '群管、操作电脑这些只听主人的' }, f.text('ownerQQ', { placeholder: '你的大号' })),
           h(Row, { label: 'ta怎么称呼你' }, f.text('ownerName', { placeholder: '主人' })),
-          h(Row, { label: '工作区文件夹', hint: 'ta在 QQ 会话里读写文件的地方，C 盘空间紧就放到别的盘，比如 D:\\Aurabot\\qq-chats。填完整路径，留空用默认位置。以后想换，在「连接」页能搬。聊天记录和记忆在用户目录的 .dsh 里，不在这个文件夹' }, f.text('workspaceDir', { size: 'wide', placeholder: st.workspaceDir || '' })),
+          h(Row, { label: '工作区文件夹', hint: 'Aurabot 在会话里读写文件的地方。填完整路径（比如 D:\\Aurabot\\qq-chats），留空用默认位置。之后可以在「系统 → 更多设置」修改路径或搬迁工作区文件。聊天记录和记忆保存在用户目录的 .dsh 中。' }, f.text('workspaceDir', { size: 'wide', placeholder: st.workspaceDir || '' })),
           draft.botQQ && draft.ownerQQ && draft.botQQ === draft.ownerQQ ? h('div', { className: 'ab-note err' }, '机器人号和主人号不能是同一个。') : null),
         // 1. SnowLuma，或接已有的 OneBot 机器人
         external ? h('div', null,
@@ -13754,7 +13766,16 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
             localStorage.setItem('aurabot.navlast', JSON.stringify(last))
             localStorage.setItem('aurabot.content-tab-v1', '1')
           }
+          let last
+          try { last = JSON.parse(localStorage.getItem('aurabot.navlast') || '{}') } catch (e) {}
+          if (isLegacyMoreSettingsTab(last?.system)) {
+            localStorage.setItem('aurabot.navlast', JSON.stringify({ ...last, system: 'more-settings' }))
+          }
           const saved = localStorage.getItem('aurabot.tab')
+          if (isLegacyMoreSettingsTab(saved)) {
+            localStorage.setItem('aurabot.tab', 'more-settings')
+            return 'more-settings'
+          }
           // 详细设置是临时页，不能从 localStorage 恢复；否则刷新后标签栏又冒出来。
           if (saved === 'connect') { localStorage.removeItem('aurabot.tab'); return 'platforms' }
           return saved || 'overview'
@@ -14479,9 +14500,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         ? Boolean(m.hasSettings || (m.settings || []).length || m.hasPanel || m.panel)
         : m.running === 'builtin' && Boolean(m.hasPanel || m.panel))
       // 写了 tab 的模块嵌进那个内置标签页；没写（或写的页不存在）的单独一页
-      // 旧模块的 tab: 'persona' 原本嵌在「人格」，继续放回原页。
+      // 已合并的旧页签继续承接模块面板。
       const tabOf = (m) => {
         if (navGroupById(m.navGroup) || NAV_GROUPS.some((group) => group.tabs.includes('ext:' + m.id))) return ''
+        if (isLegacyMoreSettingsTab(m.tab)) return 'more-settings'
         return m.tab === 'persona' ? 'character' : m.tab
       }
       const intoTab = (m) => Boolean(tabOf(m) && TABS.some((t) => t.id === tabOf(m)))
@@ -14503,8 +14525,8 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const curTab = tabs.find((t) => t.id === tab) || tabs[0]
       const voiceExtensions = curTab.id === 'voice' ? mods.filter(m => hasUi(m) && tabOf(m) === 'voice') : []
       const body = curTab.ext ? ExtPage : {
-        overview: Overview, manage: Manage, platforms: Platforms, tools: Tools, connect: Connect, character: Persona, access: Access, group: Group, model: Model, voice: VoiceTab,
-        stickers: Stickers, imagegen: ImageGen, video: Video, diary: Diary, speakup: SpeakUp, autotelic: Autotelic, pet: PetPanel, mood: Mood, memory: MemoryTab, song: Song, content: ContentTab, local: LocalApi, browser: Browser, security: Security, market: Market, modules: Modules, logs: Logs, about: About, backup: Backup,
+        overview: Overview, manage: Manage, platforms: Platforms, connect: Connect, character: Persona, access: Access, group: Group, model: Model, voice: VoiceTab,
+        stickers: Stickers, imagegen: ImageGen, video: Video, diary: Diary, speakup: SpeakUp, autotelic: Autotelic, pet: PetPanel, mood: Mood, memory: MemoryTab, song: Song, content: ContentTab, local: LocalApi, 'more-settings': MoreSettings, security: Security, market: Market, modules: Modules, logs: Logs, about: About, backup: Backup,
       }[curTab.id] || Overview
       // 依赖完整状态的页面独立显示等待提示，导航与配置型页面保持可用。
       const needsDetails = st.partial && !LIGHT_PANEL_TABS.has(curTab.id)
@@ -14514,7 +14536,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
         onClose ? h(Btn, { small: true, kind: 'ghost', onClick: onClose }, '关闭向导') : null)
       // 哪些标签有没保存的改动
       // group 键补上 files/forward：整理合并转发/发文件是聊天页的独立配置域，不补则改动不显示未保存标记
-      const TAB_KEYS = { platforms: ['platforms'], tools: [], character: ['personaLook'], connect: ['snowluma', 'botQQ'], access: ['ownerQQ', 'ownerName', 'ownerLevel', 'ownerPrimary', 'approvalNotify', 'approvalViaQQ', 'qqApi', 'longTasks', 'profilePerms', 'subagentBackground'], group: ['group', 'merge', 'titleFilter', 'memberFilter', 'chat', 'files', 'forward'], model: ['model', 'chatModels'], voice: ['voice'], stickers: ['stickers'], imagegen: ['imageGen'], video: ['video', 'local'], diary: ['diary', 'qzoneSocial'], speakup: ['speakUp', 'ext'], autotelic: [], pet: [], mood: ['mood', 'memory'], song: ['song'], content: ['bili', 'douyin', 'heybox'], local: ['local'], browser: ['browser'], security: ['security', 'update'] }
+      const TAB_KEYS = { platforms: ['platforms'], character: ['personaLook'], connect: ['snowluma', 'botQQ'], access: ['ownerQQ', 'ownerName', 'ownerLevel', 'ownerPrimary', 'approvalNotify', 'approvalViaQQ', 'qqApi', 'longTasks', 'profilePerms', 'subagentBackground'], group: ['group', 'merge', 'titleFilter', 'memberFilter', 'chat', 'files', 'forward'], model: ['model', 'chatModels'], voice: ['voice'], stickers: ['stickers'], imagegen: ['imageGen'], video: ['video', 'local'], diary: ['diary', 'qzoneSocial'], speakup: ['speakUp', 'ext'], autotelic: [], pet: [], mood: ['mood', 'memory'], song: ['song'], content: ['bili', 'douyin', 'heybox'], local: ['local'], 'more-settings': ['workspaceDir', 'browser'], security: ['security', 'update'] }
       const tabDirty = (id) => {
         if (!dirty) return false
         // 对基线（/panel/config 快照）比对，不对比 st.config——pulse 只更新展示，不代表草稿基线

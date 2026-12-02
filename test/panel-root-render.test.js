@@ -64,7 +64,7 @@ function loadPanel() {
   const source = CLIENT()
   const marker = '    exports.apply = apply'
   assert.ok(source.includes(marker), 'client.js 的导出锚点变了，测试要跟着改')
-  const inject = '    exports.panelTest = { AurabotPage, Overview, RecentLogs, TABS, pollPanel, ReplyDraftStatus, DisconnectNotice, Connect }\n' + marker
+  const inject = '    exports.panelTest = { AurabotPage, Overview, MoreSettings, RecentLogs, TABS, pollPanel, ReplyDraftStatus, DisconnectNotice, Connect }\n' + marker
   const script = new Script(source.replace(marker, inject), { filename: 'client/client.js' })
   const store = new Map()
   const calls = []
@@ -382,7 +382,7 @@ test('TABS 每个 id 都在 body 映射里有落点（防「映射到不存在�
   assert.ok(m, 'body 映射对象结构变了，测试要跟着改')
   const mapBody = m[0]
   for (const t of p.panelTest.TABS) {
-    assert.match(mapBody, new RegExp(`\\b${t.id}: [A-Za-z]+`), `TABS 里的 ${t.id} 在 body 映射里没有落点`)
+    assert.match(mapBody, new RegExp(`(?:\\b${t.id}|'${t.id}'): [A-Za-z]+`), `TABS 里的 ${t.id} 在 body 映射里没有落点`)
   }
 })
 
@@ -1555,9 +1555,71 @@ test('宿主切换时保留脏草稿，旧保存按钮和 Ctrl 或 Cmd 加 S 都
   p.React.unmount()
 })
 
+test('旧浏览器和外置工具的页签记忆迁到更多设置', t => {
+  for (const saved of ['browser', 'tools', 'overview']) {
+    const p = loadPanel()
+    t.after(() => p.React.unmount())
+    p.store.set('aurabot.tab', saved)
+    p.store.set('aurabot.navlast', JSON.stringify({ home: 'overview', system: saved === 'browser' ? 'tools' : 'browser' }))
+    const expected = saved === 'overview' ? saved : 'more-settings'
+    p.render()
+    assert.equal(p.state[3], expected)
+    assert.equal(p.store.get('aurabot.tab'), expected)
+    assert.deepEqual(JSON.parse(p.store.get('aurabot.navlast')), { home: 'overview', system: 'more-settings' })
+  }
+})
+
+test('更多设置按顺序显示四个入口，工作区路径和浏览器开关走面板统一保存', async t => {
+  const { p, finishDetails } = await panelWithPendingDetails()
+  const page = loadPanel()
+  t.after(() => { p.React.unmount(); page.React.unmount() })
+  p.state[3] = 'more-settings'
+  assert.match(text(p.render().tree), /正在读取详情/)
+  finishDetails()
+  await flush()
+  const getPage = () => findNode(p.render().raw, p.panelTest.MoreSettings)
+  assert.ok(getPage(), '系统导航应挂载更多设置')
+  assert.equal(findButton(p.render().tree, '浏览器'), undefined)
+  assert.equal(findButton(p.render().tree, '外置工具'), undefined)
+  const renderPage = () => page.render('MoreSettings', getPage().props).tree
+  const view = renderPage()
+  const content = text(view)
+  let previous = -1
+  for (const label of ['Aurabot 会话放在哪', '使用 DSH 侧边浏览器', '远端桌宠直连（可选）', '外置工具']) {
+    const heading = findMatchingNode(view, n => n.type === 'h3' && text(n) === label)
+    assert.ok(heading, label + '卡片应显示')
+    const index = content.indexOf(label)
+    assert.ok(index > previous, label + '卡片顺序不正确')
+    previous = index
+  }
+  await flush()
+  assert.ok(page.calls.some(call => call.url.endsWith('/tools')), '外置工具应读取检测结果')
+
+  const workspaceDir = '/isolated/aurabot-test'
+  findMatchingNode(view, n => n.type === 'input' && n.props.name === 'workspaceDir').props.onChange({ target: { value: workspaceDir } })
+  const edited = p.render().tree
+  const tab = findButton(edited, '更多设置')
+  assert.ok(findMatchingNode(tab, n => n.props?.title === '有没保存的改动'))
+  findMatchingNode(renderPage(), n => n.props?.role === 'switch').props.onClick()
+
+  const writes = []
+  const fetch = p.env.fetch
+  p.env.fetch = async (url, opts) => {
+    if (opts?.method !== 'POST') return fetch(url, opts)
+    const body = JSON.parse(opts.body)
+    writes.push({ url, body })
+    return reply({ ok: true, bootId: minimalBoot.bootId, configRevision: 2,
+      committedPaths: ['/workspaceDir', '/browser/useDshSidebar'], config: { ...minimalSt.config, ...body } })
+  }
+  await findButton(p.render().tree, '保存设置').props.onClick()
+  assert.deepEqual(writes, [{ url: '/aurabot/api/save', body: { workspaceDir, browser: { useDshSidebar: true } } }])
+  assert.equal(page.calls.some(call => call.method === 'POST'), false, '改路径和开关时不发起搬迁或其它写操作')
+  assert.equal(findButton(p.render().tree, '保存设置'), undefined)
+})
+
 test('其它轻量页签无需读取完整状态或概览摘要', async () => {
   const { p, requests } = await panelWithPendingDetails()
-  for (const tab of ['manage', 'platforms', 'tools', 'group', 'model', 'logs', 'market']) {
+  for (const tab of ['manage', 'platforms', 'group', 'model', 'logs', 'market']) {
     p.state[3] = tab
     assert.doesNotMatch(text(p.render().tree), /正在读取详情/)
   }
