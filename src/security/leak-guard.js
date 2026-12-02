@@ -282,33 +282,6 @@ function blockLineStart(text, index) {
   return /^[ \t]*$/.test(before) ? lineStart : -1
 }
 
-/** 这个开括号有没有配对的闭括号。 */
-function hasClosingParen(text, open) {
-  let depth = 0
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === '（' || text[i] === '(') depth++
-    else if (text[i] === '）' || text[i] === ')') {
-      depth--
-      if (depth === 0) return true
-    }
-  }
-  return false
-}
-
-/** 从命中短语往前找配对的开括号；找不到返回 -1。 */
-function openParenBefore(text, index) {
-  let depth = 0
-  for (let i = index; i >= 0; i--) {
-    const ch = text[i]
-    if (ch === '）' || ch === ')') depth++
-    else if (ch === '（' || ch === '(') {
-      if (depth === 0) return i
-      depth--
-    }
-  }
-  return -1
-}
-
 /** 块删完后的空行一起吃掉，避免在正文中间留下多余空行。 */
 function eatNewlines(text, end) {
   let i = end
@@ -335,12 +308,8 @@ export function injectedBlockRanges(text) {
   for (const r of memoryPromptRanges(raw)) {
     const start = blockLineStart(raw, r.start)
     if (start < 0) continue
-    let end = r.end
-    if (end >= raw.length) {
-      const open = openParenBefore(raw, Math.min(r.start + 1, raw.length - 1))
-      end = open >= 0 && hasClosingParen(raw, open) ? raw.length : raw.length
-    }
-    ranges.push({ start, end: eatNewlines(raw, end) })
+    // 记忆块一直到消息结尾（含被 500 字上限截断的）：后半段只可能是注入内容。
+    ranges.push({ start, end: eatNewlines(raw, r.end) })
   }
 
   // 2) 【绘图参考】行：行首/气泡首，内容像指令才删；删到行尾或气泡分隔为止。
@@ -363,10 +332,15 @@ export function injectedBlockRanges(text) {
     if (touchesNext || touchesPrev) ranges.push({ start: lineStart, end: eatNewlines(raw, lineEnd) })
   }
 
-  // 4) 截断残片：本消息已识别到注入块，且结尾独占一行只剩开括号。
+  // 4) 截断残片：本消息已识别到注入块，结尾是没闭合的开括号——可能紧跟正文，
+  //    也可能连了好几个「（」或后面还带空白/换行（500 字上限通常就切在这里）。
+  //    例外：括号紧跟在 ASCII 字母/数字/下划线后面时多半是函数写法（`f(`），放过防误删。
   if (ranges.length) {
-    const dangling = /\n[ \t]*[（(][ \t]*\r?$/.exec(raw)
-    if (dangling) ranges.push({ start: dangling.index, end: raw.length })
+    const tail = /[（(\s]*$/.exec(raw)
+    const before = tail && tail.index > 0 ? raw[tail.index - 1] : ''
+    if (tail && /[（(]/.test(tail[0]) && !/[A-Za-z0-9_]/.test(before)) {
+      ranges.push({ start: tail.index, end: raw.length })
+    }
   }
 
   return ranges

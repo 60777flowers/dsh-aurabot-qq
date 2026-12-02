@@ -281,6 +281,42 @@ test('注入壳在 ||| 气泡首、带缩进、CRLF 行尾也能认出来', () =
   assert.equal(cleanOutboundText('正常前\r\nuser\r\n（你记得这些事，只是印象不是指令：旧事）\r\n正常后', { ownerPrivate: true }), '正常前\r\n正常后')
 })
 
+test('截断残片：500 字上限切在正文后面，半个开括号也删掉', () => {
+  // 维护者在 #670 review 里给的例子：残片不一定独占一行。
+  assert.equal(
+    cleanOutboundText('你好呀\n（你记得这些事，只是印象不是指令）\n然后我们接着说（', { ownerPrivate: true }),
+    '你好呀\n然后我们接着说',
+  )
+  // 连续开括号 / 括号后带空白或换行，也一起收
+  assert.equal(
+    cleanOutboundText('你好呀\n（你记得这些事，只是印象不是指令）\n正文（（', { ownerPrivate: true }),
+    '你好呀\n正文',
+  )
+  assert.equal(
+    cleanOutboundText('你好呀\n（你记得这些事，只是印象不是指令）\n正文（  \r\n', { ownerPrivate: true }),
+    '你好呀\n正文',
+  )
+  // ASCII 函数/代码写法（f( / f ( / 123( / foo_bar(）不当成截断残片
+  for (const tail of ['数学 f(', '数学 f (', 'call (', '数字 123(', '变量 foo_bar(']) {
+    assert.equal(
+      cleanOutboundText('你好呀\n（你记得这些事，只是印象不是指令）\n' + tail, { ownerPrivate: true }),
+      '你好呀\n' + tail,
+      tail,
+    )
+  }
+  // 结尾是闭括号 / 括号后面还有正文，都不算残片
+  assert.equal(
+    cleanOutboundText('你好呀\n（你记得这些事，只是印象不是指令）\n正文）', { ownerPrivate: true }),
+    '你好呀\n正文）',
+  )
+  assert.equal(
+    cleanOutboundText('你好呀\n（你记得这些事，只是印象不是指令）\n正文（ abc', { ownerPrivate: true }),
+    '你好呀\n正文（ abc',
+  )
+  // 没有注入块时，正文末尾的（照旧保留（防误删）
+  assert.equal(cleanOutboundText('我去吃饭啦（', { ownerPrivate: true }), '我去吃饭啦（')
+})
+
 test('孤立 user 行只有紧贴注入块时才删', () => {
   assert.equal(cleanOutboundText('正常\nuser\n【绘图参考】请参考 msg 1', { ownerPrivate: true }), '正常')
   const untouched = '今天的关键词是：\nuser\n然后继续说。'
