@@ -32,6 +32,13 @@ test('two different failures notify the owner once; success resets the streak', 
   f.emit(end(4, '')); f.emit(end(5)); f.emit(end(6)); await settle(); assert.equal(f.sends.length, 2)
   f.stop()
 })
+test('mixed gateway moderation codes count toward the same notification streak', async () => {
+  const f = fixture()
+  f.emit(end(1, '(HTTP 400, sensitive)')); f.emit(end(2)); await settle()
+  assert.equal(f.sends.length, 1)
+  assert.match(f.sends[0][1], /内容审核拒绝/)
+  f.stop()
+})
 test('unrelated failures break the streak; unmanaged chats and missing owner do not send', async () => {
   const f = fixture(); f.emit(end(1)); f.emit(end(2, 'HTTP 429')); f.emit(end(3)); await settle(); assert.equal(f.sends.length, 0); f.stop()
   for (const opts of [{chat: ''}, {chat: 'system:memory'}, {owner: ''}, {shared: true}]) {
