@@ -63,7 +63,7 @@ test('旧 bili.ffmpegPath 迁移到外置工具，B 站面板不再单独填写'
   assert.equal(preferNew.bili.ffmpegPath, '')
   const client = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8')
   assert.doesNotMatch(client, /bili\.ffmpegPath/)
-  assert.match(client, /ffmpeg 路径统一在「系统 → 外置工具」/)
+  assert.match(client, /ffmpeg 路径统一在「系统 → 更多设置」的「外置工具」/)
 })
 
 test('visionState：开关和 ffmpeg 都就绪才算 ready', () => {

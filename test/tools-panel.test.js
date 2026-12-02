@@ -1,4 +1,4 @@
-// U1：外置工具页必须接上系统页签、组件、宿主路由和工具注册表。
+// 外置工具组件、宿主路由和工具注册表。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -8,11 +8,9 @@ const host = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8')
 const tools = readFileSync(new URL('../src/core/tools.js', import.meta.url), 'utf8')
 const managed = readFileSync(new URL('../src/core/tools-managed.js', import.meta.url), 'utf8')
 
-test('外置工具页接上了 TABS、Pages 和系统分组', () => {
-  assert.ok(client.includes("{ id: 'tools', label: '外置工具' }"), 'TABS 缺外置工具页')
-  assert.ok(client.includes('tools: Tools'), '组件表缺 tools → Tools')
-  assert.ok(client.includes("tabs: ['platforms', 'model', 'access', 'browser', 'tools'"), '系统分组缺 tools')
-  assert.ok(client.includes('function Tools({ toast })'), '缺 Tools 组件')
+test('外置工具移到更多设置并保留搜索关键词', () => {
+  assert.ok(client.includes('h(Tools, { toast })'), '更多设置缺外置工具组件')
+  assert.match(client, /'more-settings': '[^']*外置工具 ffmpeg python/, '搜索索引缺工具关键词')
 })
 
 test('外置工具页：检测、手动路径、测试和托管安装都已接上', () => {
