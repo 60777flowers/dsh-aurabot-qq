@@ -5371,9 +5371,9 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
                       setDraft(setPath(draft, 'memory.passiveGroups', on ? [...new Set([...ids, gid])] : ids.filter(x => x !== gid)))
                     } })) : null),
                 mode !== 'chat' ? h('div', { className: 'ab-note' }, mode === 'modules' ? '群消息只交给模块；是否回应仍看各模块的开关、权限和时段。AI 聊天设置暂不生效。' : '群消息不触发模块或 AI。' + (!draft.enabled ? '总开关已关闭，旁听暂不记录。' : draft.debug ? '调试模式不记录记忆。' : !draft.memory.enabled ? '记忆已关闭，旁听暂不记录。' : '开启旁听只记新文字，不回复；记忆整理可能产生费用。')) : h('p', { className: 'ab-muted ab-small' }, '被 @、引用或叫名字时按规则回复，仍受总开关、暂停和次数限制。'),
-                h(Row, { label: '长期记忆整理', hint: '相关对话包括主人发言、与她的互动和紧邻前文。群聊上下文不变。' }, h(Select, { ariaLabel: '群 ' + gid + ' 长期记忆整理', value: draft.memory.groupExtraction?.[gid] || 'related',
-                  options: [{ value: 'related', label: '只整理相关对话（默认）' }, { value: 'all', label: '整理全部对话' }, { value: 'auto', label: '按群消息量自动切换' }], onChange: value => {
-                    const modes = { ...draft.memory.groupExtraction }; if (value === 'related') delete modes[gid]; else modes[gid] = value
+                h(Row, { label: '长期记忆整理', hint: '相关对话包括主人发言、与她的互动和紧邻前文。群聊上下文不变。' }, h(Select, { ariaLabel: '群 ' + gid + ' 长期记忆整理', value: draft.memory.groupExtraction?.[gid] || '',
+                  options: [{ value: '', label: draft.memory.groupExtractionDefault === 'off' ? '跟随默认：不整理' : '跟随默认：只整理相关对话' }, { value: 'off', label: '不整理' }, { value: 'related', label: '只整理相关对话' }, { value: 'all', label: '整理全部对话' }, { value: 'auto', label: '按群消息量自动切换' }], onChange: value => {
+                    const modes = { ...draft.memory.groupExtraction }; if (value === '') delete modes[gid]; else modes[gid] = value
                     setDraft(setPath(draft, 'memory.groupExtraction', modes))
                   } })),
                 draft.memory.groupExtraction?.[gid] === 'auto' && h('p', { className: 'ab-muted ab-small' }, '当日近一小时超过 80 行，只整理相关对话；降至 40 行及以下恢复全部。'),
@@ -8293,6 +8293,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           h(Row, { label: '梗概过多少天变成印象' }, f.num('memory.gistDays', { min: 0 })),
           h(Row, { label: '印象保留多少天' }, f.num('memory.impressionDays', { min: 0 })),
           h(Row, { label: '每天最多压缩多少批', hint: '压缩同时占用下面的每日整理批次' }, f.num('memory.gistDailyBatches', { min: 0 })),
+          h(Row, { label: '群记忆默认整理范围', hint: '可在群聊设置中为各群单独选择；不影响聊天和已有记忆。' }, f.select('memory.groupExtractionDefault', [{ value: 'related', label: '只整理相关对话' }, { value: 'off', label: '不整理（仅整理单独开启的群）' }])),
           h(Row, { label: '每天整理和压缩共用批次' }, f.num('memory.extractDailyBatches', { min: 0 })),
           // 档位天数：用后端 factTiers 动态生成（beta 侧把档位表改成后端下发，
           // 硬编码 3 个会让新增的档位没法配天数）

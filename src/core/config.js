@@ -395,7 +395,8 @@ export const DEFAULTS = {
   conversationContext: { enabled: false },
   memory: {
     adaptStyle: true, // 允许从旧记忆注入说话方式/相处建议；关闭不删除记忆
-    groupExtraction: {}, // 群长期记忆：未单独设置时只整理相关对话
+    groupExtractionDefault: 'related', // 未单独设置的群：related 整理相关对话，off 不整理
+    groupExtraction: {}, // 单群设置优先于默认模式
     passiveGroups: [], // 非白名单群：仅记录文字供记忆整理，不开放聊天；留空不旁听
     enabled: true, recallCount: 6, recallMinRelevance: 0, recallMode: 'always', recallTriggers: ['上次', '上回', '之前', '以前', '那天', '那次', '还记得', '记不记得', '说过', '提过', '答应', '约好', '那时候'],
     dailyConsolidate: true, consolidateTimes: ['04:00', '16:00'], keepChatlogDays: 7, keepChatlogSet: false, mergeGroups: false, compress: true, compressAfterDays: 14, instantCommands: true, groupMemory: true, searchRrf: true,
@@ -1063,7 +1064,8 @@ export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   if (!isObj(c.memory.tierDays)) c.memory.tierDays = {}
   for (const k of Object.keys(DEFAULT_TIER_DAYS)) c.memory.tierDays[k] = Math.round(num(c.memory.tierDays[k], DEFAULT_TIER_DAYS[k], 0, BIG))
   // 老版本的 0 是当时的默认值，不是谁选的：升级后改成留 7 天，以后面板里再选 0 才算数
-  c.memory.groupExtraction = Object.fromEntries(Object.entries(c.memory.groupExtraction || {}).filter(([id, v]) => /^\d+$/.test(id) && (v === 'all' || v === 'auto')))
+  c.memory.groupExtractionDefault = c.memory.groupExtractionDefault === 'off' ? 'off' : 'related'
+  c.memory.groupExtraction = Object.fromEntries(Object.entries(c.memory.groupExtraction || {}).filter(([id, v]) => /^\d+$/.test(id) && ['related', 'all', 'auto', 'off'].includes(v)))
   c.memory.passiveGroups = qqList(c.memory.passiveGroups)
   const keepUnset = raw?.memory?.keepChatlogDays === 0 && !raw.memory.keepChatlogSet
   c.memory.keepChatlogDays = keepUnset ? 7 : num(c.memory.keepChatlogDays, 7, -1, 3650)

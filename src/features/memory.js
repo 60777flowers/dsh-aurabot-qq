@@ -1149,7 +1149,8 @@ function* scanExtractionMask(rows, cfg, ownerAccountOf) {
     const addr = addrOf(id)
     if (addr?.kind !== 'group') { keep[i] = 1; continue }
     const normId = normalizeChatId(id) || id
-    const mode = cfg.memory?.groupExtraction?.[normId] ?? cfg.memory?.groupExtraction?.[id] ?? cfg.memory?.groupExtraction?.[addr.id]
+    const mode = cfg.memory?.groupExtraction?.[normId] ?? cfg.memory?.groupExtraction?.[id] ?? cfg.memory?.groupExtraction?.[addr.id] ?? cfg.memory?.groupExtractionDefault
+    if (mode === 'off') continue
     if (mode === 'all') { keep[i] = 1; continue }
     if (r.forgottenAt || r.kind === 'seen') continue
     let g = groups.get(normId)
