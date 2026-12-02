@@ -317,6 +317,7 @@ export const DEFAULTS = {
   // 刷小黑盒：用主人的账号逛游戏社区（读多写少）。点赞 / 评论 / 发帖各项权限在 profilePerms.heybox*。
   heybox: {
     enabled: false, // 总开关：默认关，先在面板里填 Cookie 再打开
+    chatEnabled: true, // 允许在聊天会话里使用小黑盒（关掉后仅后台独立会话定时逛/发帖，不向主会话注入工具与提示词）
     cookie: '', // 整串 Cookie（pkey 必须有；要写操作还得有 x_xhh_tokenid）
     autoBrowse: true, // 定时自己去逛（只读）
     intervalHours: 4, // 多久逛一圈
@@ -956,6 +957,7 @@ export function normalize(raw) {  const c = deepMerge(DEFAULTS, raw)
   b.maxDanmakuPerDay = Math.round(num(b.maxDanmakuPerDay, 3, 1, 20))
   b.keywords = (Array.isArray(b.keywords) ? b.keywords : String(b.keywords || '').split(/[\n,，]+/)).map((x) => String(x).trim()).filter(Boolean).slice(0, 30)
   const hb = c.heybox
+  hb.chatEnabled = bool(hb.chatEnabled, true)
   hb.shareToOwner = bool(hb.shareToOwner, true)
   hb.shareBias = ['stingy', 'normal', 'proactive'].includes(hb.shareBias) ? hb.shareBias : 'normal'
   hb.shareDaily = Math.round(num(hb.shareDaily, 3, 0, BIG))
