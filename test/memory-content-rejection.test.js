@@ -7,6 +7,13 @@ import { normalize } from '../src/core/config.js'
 import { createMemoryStore } from '../src/features/memory.js'
 import { readMemoryState, writeMemoryState } from './helpers/memory-state.js'
 
+// 网关/上游对同类内容审核拒绝的几种报错形态（#672 起 image-recovery 与提醒模块都认这两种新码）。
+const REJECTIONS = {
+  network: 'HTTP 503 unavailable',
+  reject: 'HTTP 400 SensitiveContentDetected',
+  sensitive: '系统检测到输入或生成内容可能包含不安全或敏感内容。 (HTTP 400, sensitive)',
+  safety: 'magpie: glm-5.3-flash refused this request (safety filter: sensitive) 来自公司内部AI网关',
+}
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
 const row = (text, chatId='private:10000002') => ({ chatId, uid:chatId.slice(8), who:'群友', text, t:Date.now()-3600000 })
 function setup(t, rows, patch={}, { identity = null } = {}) {
@@ -22,7 +29,7 @@ function setup(t, rows, patch={}, { identity = null } = {}) {
     const text=messages[0].content[0].text
     if(system.includes('整理长期记忆')) {
       calls.push(text);onAsk?.()
-      if(text.includes('blocked') && mode!=='allow') throw new Error(mode==='network'?'HTTP 503 unavailable':'HTTP 400 SensitiveContentDetected')
+      if(text.includes('blocked') && mode!=='allow') throw new Error(REJECTIONS[mode] || REJECTIONS.reject)
     }
     yield {type:'text-delta',text:system.includes('整理长期记忆')?'[]':'{"insights":[],"style":[]}'}
     yield {type:'finish',reason:{kind:'completed'}}
@@ -191,4 +198,13 @@ test('legacy extractionHeld and processed window migrate cleanly under shared mu
   assert.doesNotMatch(s.calls[1], /legacy done/)
   assert.equal((await m.backlog()).held, 0)
   assert.equal((await m.backlog()).pending, 0)
+})
+
+for (const mode of ['sensitive', 'safety']) test(`${mode}: 网关新错误码也算内容拒绝，行同样进 held 而不是被当成普通失败`, async (t) => {
+  const s = setup(t, [row('blocked'), row('healthy', 'private:10000003')])
+  s.setMode(mode)
+  const m = s.make()
+  await m.consolidate({ includeToday: true })
+  assert.equal((await m.backlog()).held, 1, mode)
+  assert.equal((await m.backlog()).pending, 1, mode)
 })
