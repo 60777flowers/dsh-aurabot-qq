@@ -16,7 +16,7 @@ test('面板源码契约：「关于」页签注册在系统组，组件表与�
 })
 
 test('面板源码契约：「关于」页有核心开发者卡，三个人一个不落', () => {
-  assert.ok(src.includes("title: '核心开发者'"), '缺「核心开发者」卡')
+  assert.ok(src.includes("title: '核心开发者 🧑‍💻'"), '缺「核心开发者 🧑‍💻」卡')
   assert.ok(src.includes("className: 'ab-devs'"), '核心开发者要用拱形网格排头像')
   assert.ok(src.includes("const devs = ['accomplish07zrh-eng', 'baihengaead', 'RookieApe-tao']"), '核心开发者名单被改了')
   for (const u of ['accomplish07zrh-eng', 'baihengaead', 'RookieApe-tao']) {
@@ -55,4 +55,21 @@ test('面板源码契约：「关于」页展示多平台插件描述与当前 Q
   assert.ok(src.includes('聊天、语音、表情包、生图、日记、群管等为内置能力'), '群管已内置，应在内置能力中列出')
   assert.ok(src.includes("const qqGroup = '1129642702'"), '交流群号应更新为 1129642702')
   assert.ok(!src.includes('1130575035'), '旧交流群号 1130575035 不应残留')
+})
+
+test('面板源码契约：「关于」页在「联系我们」上方展示「喜欢我们」赞助与点 Star 卡片', () => {
+  const likeIdx = src.indexOf("title: '喜欢我们 ❤️'")
+  const contactIdx = src.indexOf("title: '联系我们 💬'")
+  assert.ok(likeIdx > 0, '缺「喜欢我们 ❤️」卡片')
+  assert.ok(contactIdx > likeIdx, '「喜欢我们 ❤️」卡片需排在「联系我们 💬」卡片上方')
+  assert.ok(src.includes("const afdian = 'https://afdian.com/a/aureth_lab'"), '缺 README 同款爱发电赞助地址')
+  assert.ok(src.includes('href: afdian'), '缺爱发电赞助入口链接')
+  assert.ok(src.includes('Star ⭐'), '缺 GitHub 仓库点 Star 引导')
+  assert.ok(src.includes(" 人）🙌'"), '贡献者标题末尾需带相关图标')
+  assert.ok(src.includes("fold('许可与鸣谢 📄'"), '许可与鸣谢标题末尾需带相关图标')
+  const qqChipIdx = src.indexOf("key: 'qq'")
+  const mailChipIdx = src.indexOf("key: 'mail'")
+  assert.ok(src.includes("const contactEmail = 'help@aureth.org'"), '缺联系电子邮箱 help@aureth.org')
+  assert.ok(src.includes("href: 'mailto:' + contactEmail"), '电子邮箱应支持 mailto 打开')
+  assert.ok(qqChipIdx > 0 && mailChipIdx > qqChipIdx, '电子邮箱应排在 QQ 交流群后面')
 })
