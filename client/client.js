@@ -1943,13 +1943,14 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       )
     }
 
-    /** 「关于」页：三张通栏大卡（这是谁 / 加入我们 / 核心开发者），贡献者与许可默认折叠。
+    /** 「关于」页：四张通栏大卡（这是谁 / 喜欢我们 / 联系我们 / 核心开发者），贡献者与许可默认折叠。
      *  只读展示，没有设置项。「核心开发者」写死三个人；「贡献者」里的头像墙走 contrib.rocks 自动更新，
      *  文字名单取自 GitHub contributors 与版本说明（含没有 commit 的反馈者）。
      *  仓库已从个人账号迁到 aureth-labs 组织：主仓 + 模块仓（模块市场/桌宠素材都在模块仓）。 */
     function About({ st }) {
       const repo = 'https://github.com/aureth-labs/dsh-aurabot-qq'
       const mods = 'https://github.com/aureth-labs/dsh-aurabot-qq-mods'
+      const afdian = 'https://afdian.com/a/aureth_lab'
       const gh = (name) => h('a', { key: 'gh-' + name, href: 'https://github.com/' + name, target: '_blank', rel: 'noreferrer' }, '@' + name)
       // 兜底名单：接口读不到时用这份；平时优先用 /about/contributors 动态拉取（GitHub contributors）
       const fallbackCoders = ['accomplish07zrh-eng', 'baihengaead', 'RookieApe-tao', 'GitNekopedia', 'Chsw-CC', 'chsw', 'Emotionana', 'Nightc-c', 'Fallen-plum-blossom']
@@ -1965,7 +1966,10 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
       const wallSrc = 'https://contrib.rocks/image?repo=aureth-labs/dsh-aurabot-qq&v=' + new Date().toISOString().slice(0, 10)
       const kv = (rows) => h('div', { className: 'ab-kv' }, rows.flatMap(([k, v]) => [h('span', { key: k }, k), h('span', { key: k + '-v' }, v)]))
       const qqGroup = '1129642702'
-      const copyGroup = (e) => { try { navigator.clipboard.writeText(qqGroup); e.target.textContent = '已复制'; setTimeout(() => { e.target.textContent = '复制' }, 1500) } catch (error) {} }
+      const contactEmail = 'help@aureth.org'
+      const copyChip = (text) => (e) => { try { navigator.clipboard.writeText(text); const btn = e.currentTarget; btn.textContent = '已复制'; setTimeout(() => { btn.textContent = '复制' }, 1500) } catch (error) {} }
+      const copyGroup = copyChip(qqGroup)
+      const copyEmail = copyChip(contactEmail)
       // 核心开发者：仓库创建者 + 两位主要贡献者（只展示头像与名字，不标具体模块）
       const devs = ['accomplish07zrh-eng', 'baihengaead', 'RookieApe-tao']
       const dev = (n) => h('div', { key: 'dev-' + n, className: 'ab-dev' },
@@ -1986,21 +1990,32 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
           ),
           h('p', { className: 'ab-muted ab-small', style: { marginTop: 10, marginBottom: 0 } }, '项目分两个仓库：主仓 dsh-aurabot-qq 放插件本体；模块仓 dsh-aurabot-qq-mods 放模块市场的社区模块和桌宠素材包。'),
         ),
-        h(Card, { className: 'ab-about-lead', title: '加入我们', desc: '交流、报 bug、提代码都在这儿。' },
+        h(Card, { className: 'ab-about-lead', title: '喜欢我们 ❤️', desc: 'Aurabot 完全开源免费，感谢每一份陪伴与支持！' },
+          h('p', null, '如果「大肥鱼」陪你聊得开心、帮上了忙，欢迎给 GitHub 仓库点个 Star ⭐ 让更多人看见她；也可以在爱发电赞助支持我们，赞助会用在项目维护与新项目开发、模型调用、测试设备和服务器上。'),
+          h('div', { className: 'ab-flex', style: { marginTop: 14, flexWrap: 'wrap', gap: 10 } },
+            h('a', { key: 'star', className: 'ab-btn primary sm', href: repo, target: '_blank', rel: 'noreferrer' }, '去 GitHub 点个 Star ⭐'),
+            h('a', { key: 'afdian', className: 'ab-btn sm', href: afdian, target: '_blank', rel: 'noreferrer' }, '爱发电赞助支持 💖'),
+          ),
+          h('p', { className: 'ab-muted ab-small', style: { marginTop: 10, marginBottom: 0 } }, '开源完全免费，无论点星、反馈建议还是爱发电赞助，都是项目持续更新的动力。'),
+        ),
+        h(Card, { className: 'ab-about-lead', title: '联系我们 💬', desc: '交流、报 bug、提代码都在这儿。' },
           h('div', { className: 'ab-flex', style: { flexWrap: 'wrap', gap: 12 } },
             h('span', { key: 'qq', className: 'ab-about-chip' }, 'QQ 交流群 ', h('b', null, qqGroup),
               h('button', { key: 'cp', type: 'button', className: 'ab-btn sm', onClick: copyGroup }, '复制')),
+            h('span', { key: 'mail', className: 'ab-about-chip' }, '电子邮箱 ',
+              h('a', { href: 'mailto:' + contactEmail }, h('b', null, contactEmail)),
+              h('button', { key: 'cp-mail', type: 'button', className: 'ab-btn sm', onClick: copyEmail }, '复制')),
             h('a', { key: 'issue', className: 'ab-btn sm', href: repo + '/issues', target: '_blank', rel: 'noreferrer' }, '报 bug / 提需求'),
             h('a', { key: 'pr', className: 'ab-btn sm', href: repo + '/pulls', target: '_blank', rel: 'noreferrer' }, '提代码（PR）'),
             h('a', { key: 'modpr', className: 'ab-btn sm', href: mods + '/pulls', target: '_blank', rel: 'noreferrer' }, '提交模块（模块仓库 PR）'),
           ),
           h('p', { className: 'ab-muted ab-small', style: { marginTop: 12 } }, '提 issue / PR 前先翻一下有没有重复；群里问问题时尽量带上「日志」页的报错和版本号。'),
         ),
-        h(Card, { className: 'ab-about-lead', title: '核心开发者', desc: '从第一行代码到现在，主要靠这三位在写。' },
+        h(Card, { className: 'ab-about-lead', title: '核心开发者 🧑‍💻', desc: '从第一行代码到现在，主要靠这三位在写。' },
           h('div', { className: 'ab-devs' }, devs.map(dev)),
           h('p', { className: 'ab-muted ab-small', style: { marginTop: 12, marginBottom: 0 } }, '仓库现由 aureth-labs 组织维护，由 @accomplish07zrh-eng 创建；点名字进 GitHub 主页，其余帮忙的见下面「贡献者」。'),
         ),
-        fold('贡献者（' + (coders.length + reporters.length) + ' 人）', false,
+        fold('贡献者（' + (coders.length + reporters.length) + ' 人）🙌', false,
           h('div', null,
             // 头像墙由 contrib.rocks 按仓库提交记录自动生成，有新人提交就会自己更新，不用改代码
             h('a', { key: 'wall', className: 'ab-contrib', href: repo + '/graphs/contributors', target: '_blank', rel: 'noreferrer', title: '在 GitHub 上查看贡献者列表' },
@@ -2014,7 +2029,7 @@ body[data-ds-dark-theme] .ab-root,.ab-root.ab-dark{--ab-shadow:0 1px 2px rgba(0,
               reporters.map((n) => h('span', { key: n, className: 'ab-pill' }, gh(n)))),
             h('p', { className: 'ab-muted ab-small', style: { marginTop: 12, marginBottom: 0 } }, '名单来自 GitHub contributors 与版本说明（CHANGELOG.md）；「导航布局」「群头衔回复过滤」两个社区扩展的思路也做进了面板和聊天中枢，一并谢过。'),
           )),
-        fold('许可与鸣谢', false,
+        fold('许可与鸣谢 📄', false,
           h('div', null,
             kv([
               ['插件代码', h('span', { key: 'mit' }, 'MIT License（见仓库 LICENSE）')],
