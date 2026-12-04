@@ -1,3 +1,5 @@
+import { historyMessageTool } from '../../features/qq-history-message.js'
+import { parseChatId } from '../../gateway/address.js'
 // 内置模块：QQ 专属基础工具（发送 QQ 卡片、读取聊天收到的文件）。
 // 通用历史/搜索/发消息/发文件已拆分至跨平台内置模块 chat-tools。
 
@@ -105,6 +107,19 @@ export default {
           },
         }),
       ]
+      const address = parseChatId(chat.chatId)
+      if (!address || address.platform === 'qq') {
+        // Native calls must use this conversation's instance, not the first QQ connection.
+        const gateway = api.core.gateway
+        const instance = address?.instance || 'qq'
+        const native = gateway?.caps?.(chat.chatId) != null && typeof gateway.native === 'function'
+          ? { call: (action, params, opts) => gateway.native(instance, action, params, opts) }
+          : instance === 'qq' ? (onebot?.call ? onebot : !gateway ? qqOnebot : null) : null
+        if (native) tools.push(historyMessageTool({ api, hub, onebot: native,
+          selfId: gateway?.instances?.().find(s => s.instance === instance)?.self?.account,
+          chat: { ...chat, ...(address ? { kind: address.kind, groupId: address.kind === 'group' ? address.id : '', userId: address.kind === 'private' ? address.id : chat.userId } : {}) },
+        }))
+      }
       return tools
     })
     return {}

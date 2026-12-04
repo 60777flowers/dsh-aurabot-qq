@@ -1,3 +1,4 @@
+import { historyReferences, messageImages } from '../../features/qq-history-message.js'
 // 内置模块：通用跨平台聊天工具。
 // 提供历史消息查询（chat_history，按 message.history.read 能力动态挂撤）、
 // 本地聊天流水搜索（search_chatlog）、主动跨聊天发消息（send_message）与发文件（send_file）。
@@ -145,7 +146,7 @@ async function resolveCrossGroup({ hub, gw, onebot, useGw, currentChatId, allowG
 }
 
 /** 格式化网关返回的 FetchedMessage[] 历史消息行。 */
-function formatFetchedMessages(msgs, { selfAcc }) {
+function formatFetchedMessages(msgs, { selfAcc, platform }) {
   return msgs.map((m) => {
     const idType = m.sender?.idType
     const canCompare = !idType || idType === 'open_id'
@@ -154,9 +155,10 @@ function formatFetchedMessages(msgs, { selfAcc }) {
     const who = isBot ? '你' : String(m.sender?.name || acc || '某人')
     const rawAt = Number(m.at) || 0
     const ms = rawAt > 0 ? (rawAt < 1e12 ? rawAt * 1000 : rawAt) : 0
-    const t = ms ? new Date(ms).toTimeString().slice(0, 5) : ''
+    const t = ms ? (platform === 'qq' ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : new Date(ms).toTimeString().slice(0, 5)) : ''
     const text = (renderParts(m.parts || []).text || '（图片/表情）').slice(0, 150)
-    return `${t} ${who}：${text}`
+    const refs = platform === 'qq' ? historyReferences(m.messageId, (m.parts || []).filter(p => p.type === 'image' || p.type === 'sticker').length) : ''
+    return `${t} ${who}：${text}${refs ? `（${refs}）` : ''}`
   })
 }
 
@@ -331,7 +333,7 @@ export default {
               if (!msgs.length) return { ok: true, message: '没翻到聊天记录' }
               const gwSelf = gw?.instances?.().find((x) => x?.instance === targetAddr.instance)?.self?.account
               const selfAcc = gwSelf || (targetAddr.platform === 'qq' ? String(curCfg.botQQ || '') : '')
-              const lines = formatFetchedMessages(msgs, { selfAcc })
+              const lines = formatFetchedMessages(msgs, { selfAcc, platform: targetAddr.platform })
               const cursor = page?.before
                 ? String(page.before)
                 : (targetAddr.platform === 'qq' && page?.hasMore !== false ? String(msgs[0]?.messageId || '') : '')
@@ -377,8 +379,8 @@ export default {
             const lines = msgs.map((m) => {
               const p = parseMessageEvent({ ...m, message_type: m.message_type || (targetAddr.kind === 'group' ? 'group' : 'private') }, self)
               const who = String(m.user_id ?? m.sender?.user_id) === self ? '你' : (m.sender?.card || m.sender?.nickname || String(m.user_id ?? ''))
-              const t = m.time ? new Date(m.time * 1000).toTimeString().slice(0, 5) : ''
-              return `${t} ${who}：${(p.text || '（图片/表情）').slice(0, 150)}`
+              const t = m.time ? new Date(m.time * 1000).toLocaleString('zh-CN', { hour12: false }) : ''
+              return `${t} ${who}：${(p.text || '（图片/表情）').slice(0, 150)}（${historyReferences(m.message_id, messageImages(m).length)}）`
             })
             const oldestId = String(msgs[0]?.message_id ?? '')
             const body = lines.join('\n') + (oldestId ? `\n最早消息 ID：${oldestId}` : '')
