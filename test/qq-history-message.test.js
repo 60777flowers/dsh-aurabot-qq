@@ -21,7 +21,7 @@ function fixture({ message = old, chat = group, history = [], send, visible = tr
     async sendSegments(...args) { sent.push(args); return send ? send(...args) : { message_id: 55 } },
   }
   const api = { config: () => ({ botQQ: '1' }), dsh: {} }
-  const tool = historyMessageTool({ api, hub, onebot, chat,
+  const tool = historyMessageTool({ api, hub, gateway: onebot, chat,
     download: async (...args) => { downloads.push(args); return download ? download(...args) : png },
     preview: preview || (async () => ({ type: 'image', attachment: { attachmentId: 'preview' } })),
   })

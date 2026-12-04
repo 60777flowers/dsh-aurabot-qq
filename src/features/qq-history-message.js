@@ -33,11 +33,11 @@ function messageScope(message, chat, selfId) {
 
 /** get_msg implementations do not always include the conversation ID. In that
  * case require the exact message in this conversation's scoped history. */
-export async function readHistoryMessage({ onebot, chat, selfId, messageId }) {
+export async function readHistoryMessage({ gateway, chat, selfId, messageId }) {
   const id = qqMessageId(messageId)
   if (!id) throw new Error('message_id 要填历史记录里的真实消息 ID，不是本轮的引用编号')
   let message
-  try { message = await onebot.call('get_msg', { message_id: Number(id) }, { timeoutMs: 15000 }) } catch {}
+  try { message = await gateway.call('get_msg', { message_id: Number(id) }, { timeoutMs: 15000 }) } catch {}
   if (message && String(message.message_id ?? message.real_id) === id) {
     const scope = messageScope(message, chat, selfId)
     if (scope === false) throw new Error('这条消息不在当前聊天中')
@@ -45,14 +45,14 @@ export async function readHistoryMessage({ onebot, chat, selfId, messageId }) {
   }
   const params = { message_id: Number(id), count: 5, reverse_order: false }
   const page = chat.kind === 'group'
-    ? await onebot.call('get_group_msg_history', { group_id: Number(chat.groupId), ...params }, { timeoutMs: 15000 })
-    : await onebot.call('get_friend_msg_history', { user_id: Number(chat.userId), ...params }, { timeoutMs: 15000 })
+    ? await gateway.call('get_group_msg_history', { group_id: Number(chat.groupId), ...params }, { timeoutMs: 15000 })
+    : await gateway.call('get_friend_msg_history', { user_id: Number(chat.userId), ...params }, { timeoutMs: 15000 })
   const found = (Array.isArray(page) ? page : page?.messages || []).find(m => String(m.message_id ?? m.real_id) === id)
   if (!found || messageScope(found, chat, selfId) === false) throw new Error('在当前聊天中找不到这条消息，可能已撤回或 QQ 不再保留')
   return found
 }
 
-export function historyMessageTool({ api, hub, onebot, chat, selfId, download = segmentBytes, preview = imageToolBlock }) {
+export function historyMessageTool({ api, hub, gateway, chat, selfId, download = segmentBytes, preview = imageToolBlock }) {
   return defineTool({
     name: 'qq_history_message',
     description: '按真实消息 ID 读取、重发图片或引用当前 QQ 聊天里的旧消息，不受本轮引用编号和近期图片缓存限制。先从聊天历史或已有 msg:消息ID:图片序号 找到目标；read 只读，带 image_index 可看对应图片；resend_image 将指定原图发回当前聊天；reply 引用原消息发一条文字。不能读取或转发别的聊天，也不接受本机缓存路径。',
@@ -73,7 +73,7 @@ export function historyMessageTool({ api, hub, onebot, chat, selfId, download = 
       const id = qqMessageId(message_id)
       const cfg = api.config()
       const bot = selfId ?? cfg.botQQ
-      const message = await readHistoryMessage({ onebot, chat, selfId: bot, messageId: id })
+      const message = await readHistoryMessage({ gateway, chat, selfId: bot, messageId: id })
       if (hub.filterHistory && !hub.filterHistory(chat.chatId, [message]).length) throw new Error('这条消息已从当前聊天的可用历史中移除')
       const images = messageImages(message)
       const parsed = parseMessageEvent({ ...message, message_type: chat.kind }, bot)
@@ -107,7 +107,7 @@ export function historyMessageTool({ api, hub, onebot, chat, selfId, download = 
   async function imageBytes(images, index) {
     const seg = images[index - 1]
     if (!seg) throw new Error(`这条消息只有 ${images.length} 张图片/表情，没有第 ${index} 张`)
-    const buf = await download(seg, onebot, { maxBytes: MAX_BYTES, allowLocal: false })
+    const buf = await download(seg, gateway, { maxBytes: MAX_BYTES, allowLocal: false })
     if (!mimeOf(buf).startsWith('image/')) throw new Error('QQ 返回的不是可用图片，可能已过期')
     return buf
   }

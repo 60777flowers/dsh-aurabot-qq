@@ -115,7 +115,7 @@ export default {
         const native = gateway?.caps?.(chat.chatId) != null && typeof gateway.native === 'function'
           ? { call: (action, params, opts) => gateway.native(instance, action, params, opts) }
           : instance === 'qq' ? (onebot?.call ? onebot : !gateway ? qqOnebot : null) : null
-        if (native) tools.push(historyMessageTool({ api, hub, onebot: native,
+        if (native) tools.push(historyMessageTool({ api, hub, gateway: native,
           selfId: gateway?.instances?.().find(s => s.instance === instance)?.self?.account,
           chat: { ...chat, ...(address ? { kind: address.kind, groupId: address.kind === 'group' ? address.id : '', userId: address.kind === 'private' ? address.id : chat.userId } : {}) },
         }))

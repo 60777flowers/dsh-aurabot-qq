@@ -243,7 +243,8 @@ test('tick：日记失败不吞档，先重试、成功后才记 done', async ()
   assert.equal(calls, 1)
 
   // 模拟 2 分钟到了
-  saved.plan.retry[0].at = Date.now() - 1000
+  // 时间基准是注入的 now()（FIXED_NOW），不能用真实 Date.now()：真实时钟走过固定时刻后这条会永远等不到重试。
+  saved.plan.retry[0].at = FIXED_NOW.getTime() - 1000
   writeJson(dataDir('diary.json'), saved)
   await qzone.tick()
   saved = readJson(dataDir('diary.json'), () => ({}))
