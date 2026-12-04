@@ -5008,6 +5008,39 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
           log.info(`${chatId}：整轮没有正文，从思考里捞回一段（${rescued.length} 字）`)
         }
       }
+      if (!text && completed && !chatId.startsWith('system:') && !st.suppressDelivery && st.thinking && st.thinking.turn === d.turn && st.thinking.text) {
+        if (!st.emptyThinkingRetried) {
+          st.emptyThinkingRetried = true
+          const thinkingLen = st.thinking.text.length
+          st.thinking = null
+          const rec = mounted.get(key)
+          const agent = rec && rec.agent
+          if (agent && typeof agent.followup === 'function') {
+            log.warn(`${chatId}：整轮仅有思考（${thinkingLen} 字）无正文，要求补发一次正文`)
+            try {
+              markRunning(chatId)
+              const msg = {
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text: '（系统提醒，不是对方说的话）你刚才那一轮只输出了思考过程，正式回复内容为空，对方什么也没收到。请不要重复长思考，直接输出你要回复对方的正文；如果确实决定不回，只回复 [沉默]。' }],
+                source: { kind: SOURCE_KIND, speaker: { role: 'system', chat: String(chatId).startsWith('group:') ? 'group' : 'private' } },
+              }
+              agent.followup(msg).catch((error) => {
+                log.warn('空正文补发请求失败：', error.message)
+                release(chatId)
+              })
+            } catch (error) {
+              log.warn('空正文补发请求发不出去：', error.message)
+              release(chatId)
+            }
+          } else {
+            release(chatId)
+          }
+          return
+        } else {
+          log.warn(`${chatId}：补发后仍然仅有思考无正文，这轮放弃发送`)
+        }
+      }
       // 正文标记：代码注入的格式要求。模型必须用 ⟦REPLY⟧ 包住要发的话。
       // 没有标记就要求重写一次；重写后仍然没有，这轮不发（宁可沉默也不发思考）。
       if (text && completed && markerApplies(getConfig(), chatId)) {
@@ -5084,6 +5117,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       st.pendingReplyRefs = null
       st.text = ''
       st.markerRetried = false
+      st.emptyThinkingRetried = false
       // 上一轮还在跑时新消息已经排队给「下一轮」：这一轮 turn/end 不能把下一轮的说话人清掉（#90）
       st.senders = st.pendingSenders || new Set()
       st.pendingSenders = new Set()
