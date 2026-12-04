@@ -31,6 +31,7 @@ export default {
   setup(api) {
     const { hub, local } = api.core
     const memory = api.lazy('memory')
+    const requestCheck = api.lazy('draw-request-check')
     // 外部生图模块（例如社区库的「生图 · DSH 已接入模型」）：装了且自己选了模型就由它先接管。
     // 用 lazy 拿，模块后装 / 重载都能跟上；没装时这里恒为 null，行为与改动前一致。
     const external = api.lazy('dsh-image')
@@ -151,7 +152,7 @@ export default {
       const text = content.filter((block) => block.type === 'text').map((block) => block.text || '').join('\n')
       return /(?:绘图|画图|画画|画一|画个|画张|画幅|画成|画出|画风|画师|画作|改图|重画|再画|照着|参考图|修图|p图|头像|立绘|插画|自画|生成.{0,6}图|图片.{0,6}(?:改|修|参考)|(?:改|修|重做|重新|换成|把).{0,12}(?:这张|那张|图|画|照片|头像)|(?<![动漫画])画)/i.test(text)
     }
-    const drawHint = '新画以请求者指定的人物或作品为准，旁人的图片只是聊天背景，不把其中的人物或外形写进新画。对方要照某张图画或修改它时，优先用目标图旁的 msg 编号；没有编号才用明确指向目标的 quote/last。要改的原图不明确或缺失时，请对方引用它，不能省略参考图生成一张新图来代替。'
+    const drawHint = '新画以请求者指定的人物或作品为准，旁人的图片只是聊天背景，不把其中的人物或外形写进新画。对方要照某张图画或修改它时，优先用目标图旁的 msg 编号；没有编号才用明确指向目标的 quote/last。要改的原图不明确或缺失时，请对方引用它，不能省略参考图生成一张新图来代替。改原图并借用另一张图的人物或外观时，通过 images 同时传入原图和素材图，分别说明用途。'
     // 编号只指向已收到的短期缓存，不另建图库、不抓取模型提供的消息 ID。
     api.on?.('prompt', (content, { chat }) => {
       if (chat.kind === 'system' || !canDraw()) return content
@@ -175,7 +176,7 @@ export default {
         format: { type: 'string', enum: ['static', 'gif'], description: '默认 static 静态图。只有对方明确要求 GIF、动图或让画面动起来时才用 gif（需面板开启），并在 prompt 描述动作和循环。普通画画、动态姿势仍用静态。GIF 默认小尺寸、8 帧约 1.6 秒，不要为普通回复擅自改成动图' },
         notice: str('结合对方的要求和当前对话写一句自然简短的回应，开始画图前会直接发送'),
         image: str('可选参考图：self（自己/人设图）= 当前人格形象；last = 当前聊天最近收到的一张图；quote = 当前聊天引用消息里的图；或图库中的画作文件名。禁止本地路径、网址。优先填目标图旁提供的 msg:消息号:图片序号，以绑定具体图片。quote 用于引用带图的消息，引用机器人的文字回复不等于引用原图；只有确定最近一张就是目标图时才用 last。不确定就请对方引用目标原图。'),
-        images: { type: 'array', items: { type: 'string' }, maxItems: 16, description: '仅填写用户要求使用的参考图，按图 1、图 2 的顺序列出 msg 编号、图库文件名或 last / quote，并在 prompt 说明各图用途。不要附带无关聊天图片。通常与 image 二选一；同时填写时 image 是第一张，images 依次接在后面。不支持多图时会报错，不会少用几张代替' },
+        images: { type: 'array', items: { type: 'string' }, maxItems: 16, description: '仅填写用户要求使用的参考图，按图 1、图 2 的顺序列出 msg 编号、图库文件名或 last / quote，并在 prompt 说明各图用途。改原图并借用另一张图的人物或外观时，原图和素材图都要列入，说明各自用途；不要只传一张再用文字重建另一张。不要附带无关聊天图片。通常与 image 二选一；同时填写时 image 是第一张，images 依次接在后面。不支持多图时会报错，不会少用几张代替' },
         shape: { type: 'string', enum: ['square', 'portrait', 'landscape', 'wide'], description: 'square 方图 1:1；portrait 竖图 2:3；landscape 横图 3:2；wide 宽幅 16:9。可不填' },
         size: { type: 'string', enum: SIZE_OPTIONS, description: '可选尺寸，例如 2048x2048（2K）、4096x4096（4K）；优先于 shape / 面板默认，不填沿用原逻辑' },
         count: int('一次生成几张，1~10，默认 1；目前只有 MiniMax H3 接法支持多张'),
@@ -185,9 +186,11 @@ export default {
       slow: true,
       // 能看图时把原图放进工具结果（image 块），她当轮就能看见自己画了什么
       render: drawResultBlocks,
-      execute: async ({ prompt, format, shape, image, images, count, size, notice }) => {
+      execute: async (args, exec) => {
+        const { prompt, format, shape, image, images, count, size, notice } = args
         const cfg = api.config()
-        const ownerRequest = hub.turnSendersAllOwner(sessionId) || (chat.kind === 'group' && hub.turnDirectFromOwner?.(sessionId))
+        const reviewedOwner = chat.kind === 'group' && requestCheck?.consumeOwnerApproval?.(exec) === true
+        const ownerRequest = reviewedOwner || hub.turnSendersAllOwner(sessionId) || (chat.kind === 'group' && hub.turnDirectFromOwner?.(sessionId))
         if (cfg.imageGen.ownerOnly && !ownerRequest && !privateCapabilityAllowed(cfg, chat, 'image')) return { ok: false, message: '本轮未获绘图授权（当前开启了“只给主人画”），尚未开始生成。群聊也能画：请主人在群里直接 @ 我提出请求，改图时同时引用目标原图；多人同时提出请求时请分开发送。私聊也需要授权，转私聊不会自动放行。后续新请求会重新检查权限。' }
         try { drawFormat(format) } catch (error) { return { ok: false, message: error.message } }
         if (format === 'gif' && !api.config().imageGen.allowGif) return { ok: false, message: 'GIF 动图还没开启，请主人在生图设置中打开「允许按需生成 GIF」' }

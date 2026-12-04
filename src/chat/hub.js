@@ -7528,7 +7528,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     // chat 标私聊还是群聊：群里主人说话也是 owner，但回复全群都看得到，要不要放私事由插件自己判断
     const message = { id: randomUUID(), role: 'user', content: admitted, source: {
       kind: SOURCE_KIND,
-      speaker: { role: requestSource.role, chat: chat.kind },
+      speaker: { role: requestSource.role, chat: chat.kind, userIds: [...new Set([senderId, ...(opts.extraSenders || [])].filter(Boolean).map(String))] },
       contextEntryIds: opts.contextEntryIds || [],
       ...(archiveContextId ? { archiveNamespace, archiveChatId, archiveContextId } : {}),
     } }

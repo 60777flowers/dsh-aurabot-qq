@@ -30,7 +30,7 @@ function event(uid, text, { at = false, reply = false } = {}) {
 }
 event.id = 100
 
-function setup(t, { beforeDraw } = {}) {
+function setup(t, { beforeDraw, review = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'aurabot-image-owner-'))
   process.env.AURABOT_DATA_DIR = dir
   const cfg = normalize({ enabled: true, dryRun: true, setupDone: true, ownerQQ: OWNER, botQQ: BOT,
@@ -58,7 +58,7 @@ function setup(t, { beforeDraw } = {}) {
     hooks: { groupDecide: () => ({ reply: true, mode: 'must' }) },
     buildTools: info => [buildImage(info)],
   })
-  imagegenModule.setup({ config: () => cfg, log, dsh: fake.ctx, lazy: () => ({}), route() {},
+  imagegenModule.setup({ config: () => cfg, log, dsh: fake.ctx, lazy: id => id === 'draw-request-check' ? review : {}, route() {},
     tool: fn => { buildImage = fn },
     core: { hub, identity, routeOwner: identity.routeOwner, local: { active: name => name === 'image', call: async () => { draws++; throw new Error('TEST_AUTHORIZED_NO_IMAGE_API') } } },
   })
@@ -134,4 +134,24 @@ test('群友拒绝后，主人下一轮仅用昵称提出请求仍按当前轮�
   assert.deepEqual(s.snapshots[1], { allOwner: true, directOwner: false })
   await s.batch(event(OTHER, '继续给我画', { at: true }))
   assert.equal(s.draws(), 1, '不把主人的权限延续给群友')
+})
+
+
+test('绘图核对通过的主人请求不被同批群友的 @ 误拦，其他权限不变', async t => {
+ let checked = 0
+ const s = setup(t, { review: { consumeOwnerApproval: () => { checked++; return true } } })
+ const result = await s.batch(event(OWNER, '把驾驶员换成像素车手', { at: true }), event(OTHER, '好家伙', { at: true }))
+ assert.doesNotMatch(result.message, /只给主人/)
+ assert.equal(s.draws(), 1)
+ assert.equal(checked, 1)
+ assert.deepEqual(s.snapshots[0], { allOwner: false, directOwner: false })
+ assert.deepEqual(new Set(s.fake.turns[0].source.speaker.userIds),new Set([OWNER,OTHER]))
+ assert.equal(s.fake.turns[0].source.speaker.role,'guest')
+})
+
+test('核对模块没有给主人本次调用授权时，混合群聊仍不借权', async t => {
+ const s = setup(t, { review: { consumeOwnerApproval: () => false } })
+ const result = await s.batch(event(OWNER, '晚上好', { at: true }), event(OTHER, '给我画图', { at: true }))
+ assert.match(result.message, /只给主人/)
+ assert.equal(s.draws(), 0)
 })

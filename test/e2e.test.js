@@ -1613,9 +1613,9 @@ test('来源章标明说话人：主人 owner，别人 guest，后台任务 none
     await until(() => !api.hub.stats().busy, 20000)
     return hit.source
   }
-  assert.deepEqual((await last('private:' + OWNER, () => mock.push(priv(OWNER, text('来源章私聊测试'))), (t) => String(t.userText || '').includes('来源章私聊测试'))).speaker, { role: 'owner', chat: 'private' })
-  assert.deepEqual((await last('group:557', () => mock.push(grp('557', OWNER, [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章群主测试' } }], '主人')), (t) => String(t.userText || '').includes('来源章群主测试'))).speaker, { role: 'owner', chat: 'group' })
-  assert.deepEqual((await last('group:557', () => mock.push(grp('557', '999', [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章群友测试' } }], '群友')), (t) => String(t.userText || '').includes('来源章群友测试'))).speaker, { role: 'guest', chat: 'group' })
+  assert.deepEqual((await last('private:' + OWNER, () => mock.push(priv(OWNER, text('来源章私聊测试'))), (t) => String(t.userText || '').includes('来源章私聊测试'))).speaker, { role: 'owner', chat: 'private', userIds: [OWNER] })
+  assert.deepEqual((await last('group:557', () => mock.push(grp('557', OWNER, [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章群主测试' } }], '主人')), (t) => String(t.userText || '').includes('来源章群主测试'))).speaker, { role: 'owner', chat: 'group', userIds: [OWNER] })
+  assert.deepEqual((await last('group:557', () => mock.push(grp('557', '999', [{ type: 'at', data: { qq: BOT } }, { type: 'text', data: { text: ' 来源章群友测试' } }], '群友')), (t) => String(t.userText || '').includes('来源章群友测试'))).speaker, { role: 'guest', chat: 'group', userIds: ['999'] })
   const before = fake.turns.length
   await api.hub.runSystemTurn('source-test', '来源章', '来源章后台任务', { timeoutMs: 20000 })
   const systemTurn = fake.turns.slice(before).find((t) => api.hub.chatOfSession(t.sessionId) === 'system:source-test' && String(t.userText || '').includes('来源章后台任务'))
