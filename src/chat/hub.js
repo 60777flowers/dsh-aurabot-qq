@@ -4575,7 +4575,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       .filter((item) => item && allowedRichKinds.has(item.kind))
       .map((item) => (item.replyTo ? (({ replyTo: _drop, ...rest }) => rest)(item) : item))
 
-    const r = parseReply(text, { ...cleaningFor(chatId), voice: opts.voice === true })
+    const r = parseReply(text, { ...cleaningFor(chatId), voice: opts.voice === true, wantVoice: opts.wantVoice === true })
     if (r.silent) return silenceTurn(chatId)
     let items = rich ? filterRichItems(r.items) : r.items
     if (rich && !items.length) return { ...silenceTurn(chatId), emptyRich: true }

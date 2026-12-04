@@ -35,10 +35,13 @@ test('代码里的voice标签不因修复变成语音，代码后真实的语音
   }
 })
 
-test('未闭合、嵌套、非标准标签不猜测修复，普通文字和replace标签不清除', () => {
-  for (const value of ['<voice>甲|||乙', '<VOICE>甲|||乙</VOICE>', '<voice rate="1">甲|||乙</voice>', '<voice>甲<voice>乙|||丙</voice></voice>']) {
+test('未闭合、嵌套、带属性的标签不猜测修复，普通文字和replace标签不清除', () => {
+  // #541 之后标签名大小写不敏感、闭合标签允许多一个空格（见 reply-voice-tail 用例），
+  // 所以 <VOICE>…</VOICE> 不再算非标准写法，从这一组里挪掉。
+  for (const value of ['<voice>甲|||乙', '<voice rate="1">甲|||乙</voice>', '<voice>甲<voice>乙|||丙</voice></voice>']) {
     assert.equal(parseReply(value).items.some(x => x.kind === 'voice'), false, value)
   }
+  assert.deepEqual(parseReply('<VOICE>甲|||乙</VOICE>').items, [{ kind: 'voice', value: '甲\n乙' }])
   assert.deepEqual(parseReply('甲|||乙').items, [{ kind: 'text', value: '甲' }, { kind: 'text', value: '乙' }])
   assert.deepEqual(parseReply('<replace>保留这个例子').items, [{ kind: 'text', value: '<replace>保留这个例子' }])
 })
