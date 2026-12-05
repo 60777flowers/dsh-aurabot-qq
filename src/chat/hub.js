@@ -2365,9 +2365,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     } finally { turn.draining = false }
   }
 
-  function submitSharedSteer(turn, task, { message, memory, senderId, archiveContextAt }) {
+  function submitSharedSteer(turn, task, { message, memory, senderId, archiveContextAt, commitPrompt }) {
     const { agent, injectedMessages, sources } = turn
-    const registered = { message: structuredClone(message), claimed: false, accepted: false }
+    const registered = { message: structuredClone(message), claimed: false, accepted: false, commitPrompt }
     injectedMessages.set(message.id, registered)
     const key = sessionKey(turn.branch.sessionId)
     const state = turnState.get(key)
@@ -2632,7 +2632,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
   function prepareSharedMessage(task, turn, { steer = false } = {}) {
     let prepared = task.prepared
     if (prepared?.agent !== turn.agent) {
-      prepared = { agent: turn.agent, hookRan: false, hookValue: undefined }
+      prepared = { agent: turn.agent, hookRan: false, hookValue: undefined, committers: [] }
       task.prepared = prepared
     }
     if (prepared.result) return prepared.result
@@ -2644,8 +2644,20 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       const speakers = [...new Set([senderId, ...(st?.senders || [])].filter(Boolean).map(String))]
       const archiveChatId = archiveChatIdFor(turn.primaryChat?.chatId || task.chat?.chatId)
       const runHook = async (baseContent, hookInfo) => {
-        if (prepared.hookRan) return prepared.hookValue
-        const out = await hooks.prompt(baseContent, hookInfo)
+        if (prepared.hookRan) {
+          for (const fn of prepared.committers) hookInfo.onCommitted?.(fn)
+          return prepared.hookValue
+        }
+        const captured = []
+        const out = await hooks.prompt(baseContent, {
+          ...hookInfo,
+          onCommitted: (fn) => {
+            if (typeof fn !== 'function') return
+            captured.push(fn)
+            hookInfo.onCommitted?.(fn)
+          },
+        })
+        prepared.committers = captured
         prepared.hookValue = out
         prepared.hookRan = true
         return out
@@ -2684,6 +2696,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         archiveContextAt: res.archiveContextAt,
         archiveChatId: res.archiveChatId,
         senderId,
+        commitPrompt: res.commitPrompt,
       }
     })().catch(error => {
       // 允许排队后的轮次重新准备内容，同时复用已完成的扩展模块改写。
@@ -2780,6 +2793,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       const priorText = sharedPrevText.get(key) || ''
       turn.message = structuredClone(message)
       turn.sources = sources
+      turn.commitPrompt = prepared.commitPrompt
       turn.archiveNamespace = prepared.archiveNamespace
       turn.archiveContextAt = prepared.archiveContextAt
       turn.archiveChatId = prepared.archiveChatId
@@ -2813,6 +2827,7 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         await agent.whenIdle()
       })
       clearTimeout(timer)
+      if (turn.admitted) turn.commitPrompt?.()
       if (!turn.finished) {
         turn.blocked = true
         const pending = agent.inbox.nextTurn.find(item => item.id === message.id)
@@ -7445,9 +7460,13 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       } catch (error) { log.warn('对话记忆检索失败：', error.message) }
     }
     let nextContent = content
+    const committers = []
     if (hooks?.prompt) {
       try {
-        const hookInfo = { ...hookOpts, chat, sessionId, senderId, prevText, queryText: userText, speakers, recentMessages }
+        const hookInfo = {
+          ...hookOpts, chat, sessionId, senderId, prevText, queryText: userText, speakers, recentMessages,
+          onCommitted: (fn) => { if (typeof fn === 'function') committers.push(fn) },
+        }
         const next = await (runHook || hooks.prompt)(nextContent, hookInfo)
         if (next === null) return { filtered: true, aborted: false }
         if (Array.isArray(next)) nextContent = next
@@ -7467,7 +7486,15 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
     for (const block of admitted.filter((c) => c.type === 'text')) {
       for (const r of memoryPromptRanges(block.text, { toEndOfText: true })) memory.push(block.text.slice(r.start, r.end))
     }
-    return { filtered: false, aborted: false, admitted, memory, archiveNamespace, archiveContextAt, archiveChatId: resolvedArchiveChatId, recentMessages }
+    let committed = false
+    const commitPrompt = () => {
+      if (committed) return
+      committed = true
+      for (const fn of committers) {
+        try { fn() } catch (error) { log.debug('提交提示词去重状态失败：', error.message) }
+      }
+    }
+    return { filtered: false, aborted: false, admitted, memory, archiveNamespace, archiveContextAt, archiveChatId: resolvedArchiveChatId, recentMessages, commitPrompt }
   }
 
   async function pushToSession(chat, content, senderId, opts = {}) {
@@ -7645,6 +7672,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         markRunning(chat.chatId, key)
         await withPromptCapture(sources, () => agent.followup(message))
       }
+      // 普通会话下 agent.steer 为同步入队，这里是 best-effort 提交：若后续轮次被 cancel({ keepInbox: false })
+      // 清空 inbox，偶发少带一次近期提示但不会造成泄露（共享私聊路径则严格等 onAccepted 确认 acceptedSteers 后提交）。
+      prepared.commitPrompt?.()
     } catch (error) {
       for (const r of migrationReceipts) {
         try {
@@ -8564,7 +8594,13 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       onAccepted: (turn, info) => {
         const first = !turn.admitted
         turn.admitted = true
-        if (info?.acceptedSteers?.length && shouldFlushOnSteer(turn)) flushSharedInterim(turn)
+        // 主消息一经确认准入立刻提交去重状态（早于 drainSharedLane），避免紧随的 steer 重复注入同一批事件/记忆；
+        // steer 只在 acceptedSteers 真正被 DSH 接纳后提交，未接纳被退回 inbox 的 steer 绝不提前消费状态。
+        if (first) turn.commitPrompt?.()
+        if (info?.acceptedSteers?.length) {
+          for (const entry of info.acceptedSteers) entry?.commitPrompt?.()
+          if (shouldFlushOnSteer(turn)) flushSharedInterim(turn)
+        }
         startTyping(sessionKey(turn.branch.sessionId), turn.task.chat)
         if (first) void drainSharedLane(turn)
       },

@@ -98,14 +98,26 @@ export default {
       return stores.get(personaDataDir(cfg, personaId))?.[NATIVE_MEMORY_VIEW](chatId, page) ?? null
     })
 
-    api.context(({ chat, sessionId }) => (chat.kind === 'system' ? '' : memoryOf(sessionId).contextFor(chat, sessionId)))
-    // #79：随消息变化的相关记忆放在「交给她的内容」里，不放进每轮都会追加的运行时上下文快照
+    // DSH 会话常驻上下文不含易变「最近做过的事」（迁至当轮 prompt 增量带入），防止每小时跳字迫使 DSH 重发整份运行时快照。
+    api.context(({ chat, sessionId }) => (chat.kind === 'system' ? '' : memoryOf(sessionId).contextFor(chat, sessionId, { includeRecent: false })))
+    // 压缩结束后清空该会话的去重状态，下一轮自动补交最近经历与短期/长期记忆。
+    const offSessionEvent = api.dsh?.on?.('session/event', (session, ev) => {
+      if (ev?.type === 'compaction/end' && session?.id) {
+        for (const s of stores.values()) s.resetSessionHints?.(session.id)
+      }
+    })
+    if (typeof offSessionEvent === 'function') api.onDispose?.(() => { try { offSessionEvent() } catch {} })
+    // #79：随消息变化的相关记忆与增量经历放在「交给她的内容」里，不放进每轮都会追加的运行时上下文快照；
+    // 通过 info.onCommitted 延迟提交去重状态，确保被拦截/中止/发送失败的轮次不会白白消费事件与短期印象。
     api.on('prompt', async (content, info) => {
       try {
         if (!info || !info.chat || info.chat.kind === 'system' || !Array.isArray(content)) return content
         const memory = memoryOf(info.sessionId)
         const hits = memory.shouldAutoRecall(info.queryText || '') ? await memory.vectorHits(info.queryText || '', { respectForget: true }) : []
-        const hint = await memory.recallHintAsync(info.chat, info.queryText || '', info.prevText || '', info.sessionId, info.speakers || [], hits)
+        const hint = await memory.recallHintAsync(info.chat, info.queryText || '', info.prevText || '', info.sessionId, info.speakers || [], hits, true, {
+          includeRecent: true,
+          onCommit: info.onCommitted,
+        })
         if (!hint) return content
         return [{ type: 'text', text: hint }, ...content]
       } catch (error) { return content }
