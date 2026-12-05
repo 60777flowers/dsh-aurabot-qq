@@ -47,3 +47,24 @@ test('备忘块：写在 <draft> 里时不能连后面的 <say> 正文一起吃�
   assert.ok(out.includes('话说你平常饭喜欢软一点还是硬一点'), '正文第二行也要在')
   assert.ok(!out.includes('【目的】'), '备忘本身仍要删干净')
 })
+
+test('备忘块：紧邻备忘头的独立「内部备忘」标题行一并清理', () => {
+  const leak = [
+    '昨晚那句「晚上聊」我还记着 睡醒了再说<sticker:卖萌>',
+    '',
+    '内部备忘',
+    '【目的】顺着昨晚约定发一句轻问候',
+    '【情绪】轻松',
+    '【状态】待续',
+  ].join('\n')
+  assert.equal(cleanOutboundText(leak, { ownerPrivate: true }), '昨晚那句「晚上聊」我还记着 睡醒了再说<sticker:卖萌>')
+})
+
+test('备忘块：抗 ReDoS——含大量空格与「内部备忘」的输入在线性毫秒级完成', () => {
+  const nasty = ' '.repeat(2000) + '内部备忘' + ' '.repeat(2000) + 'x\n【目的】a\n【情绪】b'
+  const t0 = performance.now()
+  const out = cleanOutboundText(nasty, { ownerPrivate: true })
+  const elapsed = performance.now() - t0
+  assert.ok(elapsed < 250, `备忘标题匹配耗时过长：${elapsed.toFixed(1)}ms`)
+  assert.equal(out, '内部备忘' + ' '.repeat(2000) + 'x')
+})

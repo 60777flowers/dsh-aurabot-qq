@@ -46,7 +46,7 @@ import { takeInterim, reasoningOf, rescueFromThinking, mergeStepText, similarTex
 import { guardOutgoing, codeFenceInstruction, SILENCE } from './guard.js'
 import { markerInstruction, extractMarkedReply, stripMarkers, markerApplies } from './reply-marker.js'
 import { grantOwner } from '../core/workspace-move.js'
-import { withPromptCapture, currentPromptSources, memoryPromptRanges } from '../security/leak-guard.js'
+import { withPromptCapture, currentPromptSources, memoryPromptRanges, stripTurnBoundary } from '../security/leak-guard.js'
 import { noticeText } from './notices.js'
 import { createConversationArchive, packEvidence } from './conversation-context.js'
 import { matchesMemoryKeyword, parseMemoryCommand } from '../features/memory.js'
@@ -2615,14 +2615,17 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         })
       }
       if (turn.finalText) {
-        const turnId = turn.dshTurn === undefined ? `shared:${turn.archiveContextAt || Date.now()}` : `turn:${turn.dshTurn}`
-        archive.append(turn.archiveChatId, {
-          role: 'assistant',
-          text: turn.finalText,
-          id: `${sessionKey(turn.branch.sessionId)}:${turnId}`,
-          contextAt: turn.archiveContextAt,
-          speakerId: selfAccountFor(turn.primaryChat?.chatId) || getConfig().botQQ || '',
-        })
+        const cleanArchiveText = withPromptCapture(turn.sources, () => cleanOutboundText(turn.finalText, { ownerPrivate: true, userText: turn.sources?.userText || '' }))
+        if (cleanArchiveText) {
+          const turnId = turn.dshTurn === undefined ? `shared:${turn.archiveContextAt || Date.now()}` : `turn:${turn.dshTurn}`
+          archive.append(turn.archiveChatId, {
+            role: 'assistant',
+            text: cleanArchiveText,
+            id: `${sessionKey(turn.branch.sessionId)}:${turnId}`,
+            contextAt: turn.archiveContextAt,
+            speakerId: selfAccountFor(turn.primaryChat?.chatId) || getConfig().botQQ || '',
+          })
+        }
       }
     } catch (error) {
       log.warn('共享会话对话记忆保存失败：', error.message)
@@ -3009,7 +3012,11 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
         } catch (error) { log.debug('共享会话用量记录失败：', error.message) }
         turn.lastTool = null
       }
-      const text = assistantReplyText(data.message)
+      const boundary = stripTurnBoundary(assistantReplyText(data.message))
+      if (boundary.cut) {
+        log.warn(`${turn.task.chat.chatId}：共享会话检测到模型角色越界自续，已截断尾部越界内容（${boundary.rawLength} → ${boundary.text.length} 字）`)
+      }
+      const text = boundary.text
       const st = turnState.get(key)
       if (st) st.text = text
       const everyStep = getConfig().chat?.everyStep
@@ -4932,7 +4939,12 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       const th = reasoningOf(d.message)
       if (th) st.thinking = { turn: d.turn, text: th }
       const hasToolCall = Boolean(d.message?.content?.some((b) => b && (b.type === 'tool-call' || b.type === 'tool_use')))
-      const raw = assistantReplyText(d.message)
+      const boundary = stripTurnBoundary(assistantReplyText(d.message))
+      if (boundary.cut) {
+        st.turnBoundaryCut = true
+        log.warn(`${chatId}：检测到模型角色越界自续，已截断尾部越界内容（${boundary.rawLength} → ${boundary.text.length} 字）`)
+      }
+      const raw = boundary.text
       const toolText = hasToolCall
         ? (d.message?.content || []).filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim()
         : ''
@@ -5008,7 +5020,9 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
           log.info(`${chatId}：整轮没有正文，从思考里捞回一段（${rescued.length} 字）`)
         }
       }
-      if (!text && completed && !chatId.startsWith('system:') && !st.suppressDelivery && st.thinking && st.thinking.turn === d.turn && st.thinking.text) {
+      const hadTurnBoundaryCut = Boolean(st.turnBoundaryCut)
+      st.turnBoundaryCut = false
+      if (!text && completed && !hadTurnBoundaryCut && !chatId.startsWith('system:') && !st.suppressDelivery && st.thinking && st.thinking.turn === d.turn && st.thinking.text) {
         if (!st.emptyThinkingRetried) {
           st.emptyThinkingRetried = true
           const thinkingLen = st.thinking.text.length
@@ -5085,8 +5099,11 @@ export function createHub({ dsh, getConfig, log, onebot, outbox, stickers, tts, 
       st.toolText = ''
       if (completed && text && st.archiveNamespace && !st.suppressDelivery && !chatId.startsWith('system:') && getConfig().conversationContext?.enabled === true) {
         const targetArchiveChatId = st.archiveChatId || archiveChatIdFor(chatId)
-        if (targetArchiveChatId) {
-          try { conversationArchive(st.archiveNamespace).append(targetArchiveChatId, { role: 'assistant', text, id: key + ':turn:' + d.turn, contextAt: st.archiveContextAt, speakerId: selfAccountFor(chatId) || getConfig().botQQ || '' }) }
+        const cleanArchiveText = targetArchiveChatId
+          ? withPromptCapture(sourcesFor(chatId), () => cleanOutboundText(text, { ownerPrivate: isOwnerPrivateChat(ownerRef(), chatId), userText: st.lastText || '' }))
+          : ''
+        if (targetArchiveChatId && cleanArchiveText) {
+          try { conversationArchive(st.archiveNamespace).append(targetArchiveChatId, { role: 'assistant', text: cleanArchiveText, id: key + ':turn:' + d.turn, contextAt: st.archiveContextAt, speakerId: selfAccountFor(chatId) || getConfig().botQQ || '' }) }
           catch (error) { log.warn('对话记忆保存失败：', error.message) }
         }
       }

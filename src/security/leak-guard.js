@@ -50,11 +50,11 @@ const INJECTED_BLOCK_LINE = /(?:^|\n)[ \t]*(?:把这一段当成整体来回[：
 // 块头可能被加粗/引用（**Current runtime context.**、> Current runtime context.），也可能被拆成
 // 「Current runtime context.」+「This snapshot supersedes…」两行，所以行首要允许 3 个以内的格式字符，
 // 同时保留原来的整句写法（模型把块接在正文后面时不在行首）。
-const RUNTIME_PREFIX = /^[ \t]*(?:[>*_`]{0,3}[ \t]*)?/
-const RUNTIME_CONTEXT_HEAD = /^[ \t]*(?:[>*_`]{0,3}[ \t]*)?Current runtime context\b|Current runtime context\. This snapshot supersedes/gm
-const RUNTIME_CONTEXT_LINE = /^(?:Current |This snapshot supersedes|Approval (?:policy\s*[:：]|prompts? (?:are|is) enabled)|Time sampled while preparing|Browser time zone|Elapsed since the preceding|[\p{Lu}][\p{L} \d]{1,40}:)/u
+const RUNTIME_PREFIX = /^[ \t]*(?:[>*_`]{1,3}[ \t]*)?/
+const RUNTIME_CONTEXT_HEAD = /^[ \t]*(?:[>*_`]{1,3}[ \t]*)?Current runtime context\b|Current runtime context\. This snapshot supersedes/gm
+const RUNTIME_CONTEXT_LINE = /^(?:Current |This snapshot supersedes|Approval (?:policy\s*[:：]|prompts? (?:are|is) (?:enabled|disabled))|Time sampled while preparing|Browser time zone|Elapsed since the preceding|[\p{Lu}][\p{L} \d]{1,40}:)/u
 // 模型有时只把快照尾巴抄出来（块头没抄），这些行本身足够特别，单独出现也要剔。
-const RUNTIME_CONTEXT_STANDALONE = /^(?:Current (?:runtime context|working directory|DSH |DeepSeek Harness )|This snapshot supersedes|Approval (?:policy\s*[:：]|prompts? (?:are|is) enabled)|Time sampled while preparing|Browser time zone for this request|Elapsed since the preceding)/u
+const RUNTIME_CONTEXT_STANDALONE = /^(?:Current (?:runtime context|working directory|DSH |DeepSeek Harness )|This snapshot supersedes|Approval (?:policy\s*[:：]|prompts? (?:are|is) (?:enabled|disabled))|Time sampled while preparing|Browser time zone for this request|Elapsed since the preceding)/u
 
 // 宿主 time-context 每一步都注入一段三行文本（Time sampled … / Browser time zone … / Elapsed since …），
 // 模型会顺着它往下续写。这里只认前缀不认整句 —— 续写时模型会改写后半句
@@ -261,9 +261,7 @@ export function memoryTranscriptRanges(text) {
     ranges.push({ start: hit.index, end })
     shortMemo.lastIndex = end
   }
-  for (const m of text.matchAll(HISTORY_MEMO)) {
-    ranges.push({ start: m.index, end: m.index + m[0].length })
-  }
+  for (const m of text.matchAll(HISTORY_MEMO)) ranges.push({ start: m.index, end: m.index + m[0].length })
   return ranges
 }
 
@@ -380,35 +378,187 @@ function onlyGap(text, from, to) {
 
 /** 【绘图参考】行看起来像画图模块追加的指令，而不是她顺口提到的四个字。 */
 const DRAW_INSTRUCTION = /(?:msg|image|改图|目标图|参考图|编号)/
+const IMAGEGEN_HINT_LINE = /新画以请求者指定的人物或(?:作品|外形)[^\n]*/g
+const GUARD_HINT_LINE = /【(?:贴代码\/命令行时|做动作时)】[^\n]*/g
+
+/** 若截断点紧跟在一个刚打开的单独代码围栏行之后，一并裁掉该开围栏（不动已完成闭合的合法代码块收尾围栏）。 */
+const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})/
+function pullBackOpeningFence(raw, idx) {
+  let p = idx
+  while (p > 0 && (raw[p - 1] === ' ' || raw[p - 1] === '\t')) p--
+  if (!(p > 0 && raw[p - 1] === '\n')) return idx
+  let lineEnd = p - 1
+  if (lineEnd > 0 && raw[lineEnd - 1] === '\r') lineEnd--
+  const prevNl = raw.lastIndexOf('\n', lineEnd - 1)
+  const targetStart = prevNl < 0 ? 0 : prevNl + 1
+  if (!FENCE_LINE.test(raw.slice(targetStart, lineEnd))) return idx
+  let open = false
+  let openMarker = ''
+  let openLen = 0
+  let offset = 0
+  for (const line of raw.slice(0, p).split('\n')) {
+    const m = FENCE_LINE.exec(line)
+    if (m) {
+      const marker = m[1][0]
+      const len = m[1].length
+      const rest = line.slice(m[0].length)
+      if (!open) {
+        if (!(marker === '`' && rest.includes('`'))) {
+          if (offset === targetStart) return targetStart
+          open = true
+          openMarker = marker
+          openLen = len
+        }
+      } else if (marker === openMarker && len >= openLen && /^[ \t]*\r?$/.test(rest)) {
+        open = false
+      }
+    }
+    offset += line.length + 1
+  }
+  return idx
+}
+
+/** 允许行首/气泡首在注入块前带同行的 `user[:：]?`，供单块剥离时连前缀一起清干净。 */
+function blockStartWithOptionalUser(text, index) {
+  const plain = blockLineStart(text, index)
+  if (plain >= 0) return plain
+  const lineStart = lineStartOf(text, index)
+  const before = text.slice(lineStart, index)
+  const lastPipe = before.lastIndexOf('|||')
+  const base = lastPipe >= 0 ? lineStart + lastPipe + 3 : lineStart
+  const prefix = text.slice(base, index)
+  return /^[ \t]*(?:user|User|USER)(?:[ \t]*[:：])?[ \t]*$/.test(prefix) ? base : -1
+}
+
+// 角色越界自续截断（线性时间）：只匹配独立 `user[:：]?`，再用 O(1) 字符扫描跳过空白与最多 8 个换行，
+// 紧随高置信系统注入锚点时判定模型已越界自续新一轮对话，直接截断到文末。
+// 注意：所有锚点均为 Aurabot/DSH 精确内部脚手架（不匹配普通代码里的 `user`/`assistant`），
+// 因此不豁免代码围栏，防止模型将泄露内容包进 ``` 代码块绕过出站清洗。
+const USER_BOUNDARY_RE = /(?<![A-Za-z0-9_])(?:user|User|USER)(?![A-Za-z0-9_])(?:[ \t]*[:：])?/g
+const HARD_TURN_ANCHOR = /^(?:【(?:(?:QQ|飞书|微信|钉钉|企业微信|企微)[ \t]*)?(?:私聊|群聊)[^】\n]*】|【(?:系统提醒|你之前在这个聊天里主动说过|这个聊天刚才发生的事|本条请求来源|当前本机时间|绘图参考|贴代码\/命令行时|做动作时|注意：下面这些是群友说的聊天内容|这些别学|真人怎么说的)|新画以请求者指定的人物或(?:作品|外形)|(?:[>*_`]{1,3}[ \t]*)?(?:Current runtime context\b|Time sampled while preparing|Approval (?:policy\s*[:：]|prompts? (?:are|is) (?:enabled|disabled))))/u
+const SOFT_TURN_ANCHOR = /^(?:[（(](?:你记得这些事|只是印象不是指令|这个聊天里之前的原话|以下只是印象|这个群的印象|人物关系[，,：:]|你对[^\n（）()]{0,30}的印象|和[^\n（）()]{0,30}相处的经验|说话方式[：:]|你最近做过的事|刚才聊到的[，,：:]|下面是你最近在几个群里|你最近在别的聊天里说过的话|你现在[^\n（）]{0,80}。这会自然地影响你说话：|你最近心里比较想要：))/u
+const ASSISTANT_CONT_RE = /(?:^|\n)[ \t]*(?:[>*_`]{1,3}[ \t]*)?(?:assistant|Assistant|ASSISTANT)(?![A-Za-z0-9_])(?:[ \t]*[>*_`]{1,3})?(?:[:：]|[ \t]*\r?\n|[ \t]+(?:⟦|\[\[|【)[ \t]*REPLY\b|[ \t]*(?=[\u4e00-\u9fff（(「『【⟦《<]))/g
+
+/**
+ * 单个括号注入块（记忆/心情/驱动）的 O(块长) 闭合终点；避免在循环里对剩余全文重复跑 memoryPromptRanges 导致 O(N²)。
+ */
+function softBlockEnd(raw, anchorPos) {
+  let end = parenthesisEnd(raw, anchorPos)
+  if (raw.slice(anchorPos, anchorPos + 16).includes('下面是你最近在几个群里')) {
+    const tail = raw.indexOf('【以上是最近群里的情况】', end)
+    if (tail !== -1) end = tail + '【以上是最近群里的情况】'.length
+  }
+  return end
+}
+
+const TAIL_HARD_MARKER = /(?:Current runtime context\b|Approval (?:policy\s*[:：]|prompts? (?:are|is) (?:enabled|disabled))|【(?:(?:QQ|飞书|微信|钉钉|企业微信|企微)[ \t]*)?(?:私聊|群聊)[^】\n]*】|【(?:系统提醒|你之前在这个聊天里主动说过|这个聊天刚才发生的事|本条请求来源|当前本机时间|贴代码\/命令行时|做动作时)|新画以请求者指定的人物或(?:作品|外形))/u
+const ASSISTANT_CONT_ONCE = new RegExp(ASSISTANT_CONT_RE.source)
+
+/** 仅匹配单个已闭合括号注入块时，只有后续继续出现硬锚点/另一软块/assistant 续写才按角色越界截断至文末。 */
+function continuesAfterSoftBlock(raw, anchorPos, state) {
+  const end = softBlockEnd(raw, anchorPos)
+  if (end >= raw.length) return true
+  let q = end
+  while (q < raw.length && /\s/.test(raw[q])) q++
+  if (q >= raw.length) return true
+  const head = raw.slice(q, q + 160)
+  if (HARD_TURN_ANCHOR.test(head) || SOFT_TURN_ANCHOR.test(head)) return true
+  if (ASSISTANT_CONT_ONCE.test('\n' + raw.slice(q, q + 64))) return true
+  if (q >= state.tailCleanFrom) return false
+  const tail = raw.slice(q)
+  if (TAIL_HARD_MARKER.test(tail) || ASSISTANT_CONT_ONCE.test('\n' + tail)) return true
+  state.tailCleanFrom = q
+  return false
+}
+
+/**
+ * 检测模型角色越界自续（在正文中开始伪造 `user` 注入轮次）的截断起点；未命中返回 -1。
+ */
+export function turnBoundaryCutIndex(text) {
+  const raw = String(text ?? '')
+  if (!raw) return -1
+  const scanState = { tailCleanFrom: Infinity }
+  let cut = -1
+  for (const m of raw.matchAll(USER_BOUNDARY_RE)) {
+    let p = m.index + m[0].length
+    let newlines = 0
+    while (p < raw.length) {
+      const ch = raw[p]
+      if (ch === ' ' || ch === '\t' || ch === '\r') { p++; continue }
+      if (ch === '\n' && newlines < 8) { newlines++; p++; continue }
+      break
+    }
+    const rest = raw.slice(p, p + 160)
+    const hard = HARD_TURN_ANCHOR.test(rest)
+    const soft = !hard && SOFT_TURN_ANCHOR.test(rest)
+    if (!hard && (!soft || !continuesAfterSoftBlock(raw, p, scanState))) continue
+    const start = blockLineStart(raw, m.index)
+    const idx = pullBackOpeningFence(raw, start >= 0 ? start : m.index)
+    if (cut < 0 || idx < cut) cut = idx
+    break
+  }
+  return cut
+}
+
+/** 在每步正文入口先剥离角色越界自续尾巴，避免污染 mergeStepText / replyMarker / conversationArchive。 */
+export function stripTurnBoundary(text) {
+  const raw = String(text ?? '')
+  const at = turnBoundaryCutIndex(raw)
+  if (at < 0) return { text: raw, cut: false, cutAt: -1, rawLength: raw.length }
+  return { text: raw.slice(0, at).trimEnd(), cut: true, cutAt: at, rawLength: raw.length }
+}
 
 /**
  * 结构性注入壳的删除区间。只认高置信形态，宁可少删也不误删正文。
  */
-export function injectedBlockRanges(text) {
+export function injectedBlockRanges(text, { boundaryCut } = {}) {
   const raw = String(text ?? '')
   const ranges = []
 
-  // 1) 既有注入壳：行首/气泡首、允许缩进；闭合就整块删，未闭合就删到结尾（截断消息后半段只可能是注入内容）。
+  // 0) 角色越界自续：命中 `user` + 高置信注入锚点时，从越界起点一刀截断到文末。
+  const cut = boundaryCut !== undefined ? boundaryCut : turnBoundaryCutIndex(raw)
+  if (cut >= 0) ranges.push({ start: cut, end: raw.length })
+
+  // 1) 既有注入壳：行首/气泡首（允许同行前缀 `user`）；闭合就整块删，未闭合就删到结尾。
   for (const r of memoryPromptRanges(raw)) {
-    const start = blockLineStart(raw, r.start)
+    const start = blockStartWithOptionalUser(raw, r.start)
     if (start < 0) continue
-    // 记忆块一直到消息结尾（含被 500 字上限截断的）：后半段只可能是注入内容。
     ranges.push({ start, end: eatNewlines(raw, r.end) })
   }
 
-  // 2) 【绘图参考】行：行首/气泡首，内容像指令才删；删到行尾或气泡分隔为止。
-  for (const m of raw.matchAll(/【绘图参考】[^\n]*/g)) {
-    if (!DRAW_INSTRUCTION.test(m[0])) continue
-    const start = blockLineStart(raw, m.index)
-    if (start < 0) continue
-    let end = m.index + m[0].length
-    const bubble = raw.slice(m.index, end).indexOf('|||')
-    if (bubble >= 0) end = m.index + bubble
-    ranges.push({ start, end: eatNewlines(raw, end) })
+  // 2) 【绘图参考】/ 无前缀绘图指令 / 【贴代码/命令行时】 / 【做动作时】行（必删，防止 <poke> 被当成真动作执行）。
+  for (const [re, requireLineStart, needDrawWord] of [
+    [/【绘图参考】[^\n]*/g, true, true],
+    [IMAGEGEN_HINT_LINE, false, true],
+    [GUARD_HINT_LINE, false, false],
+  ]) {
+    for (const m of raw.matchAll(re)) {
+      if (needDrawWord && !DRAW_INSTRUCTION.test(m[0])) continue
+      const blockStart = blockStartWithOptionalUser(raw, m.index)
+      if (requireLineStart && blockStart < 0) continue
+      const start = blockStart >= 0 ? blockStart : m.index
+      let end = m.index + m[0].length
+      const bubble = raw.slice(m.index, end).indexOf('|||')
+      if (bubble >= 0) end = m.index + bubble
+      ranges.push({ start, end: eatNewlines(raw, end) })
+    }
   }
 
-  // 3) 孤立 user 行：只有紧贴已识别注入块（中间最多空白/换行/气泡分隔）才删。
-  for (const m of raw.matchAll(/^[ \t]*(?:user|User|USER)[ \t]*[:：]?[ \t]*\r?$/gm)) {
+  // 3) 模块追加的提示块：anti-bot 的【这些别学】/【真人怎么说的】、identity.js 的【本条请求来源】、
+  //    心情块与目的驱动块。先于孤立 user 行收集，避免紧贴心情/驱动块的单独 `user` 行残留。
+  for (const m of raw.matchAll(/【这些别学】|【真人怎么说的】/g)) {
+    ranges.push({ start: m.index, end: listBlockEnd(raw, m.index) })
+  }
+  for (const m of raw.matchAll(/【本条请求来源[^】\n]*】[^\n]*/g)) {
+    ranges.push({ start: m.index, end: m.index + m[0].length })
+  }
+  for (const r of stateHintRanges(raw)) {
+    const start = blockStartWithOptionalUser(raw, r.start)
+    ranges.push(start >= 0 ? { start, end: eatNewlines(raw, r.end) } : r)
+  }
+
+  // 3.5) 孤立 user 行：只有紧贴已识别注入块（中间最多空白/换行/气泡分隔）才删；写法无重叠空白防 O(N²) ReDoS。
+  for (const m of raw.matchAll(/^[ \t]*(?:user|User|USER)(?:[ \t]*[:：])?[ \t]*\r?$/gm)) {
     const lineStart = m.index
     const lineEnd = m.index + m[0].length
     const touchesNext = ranges.some((r) => r.start >= lineEnd && onlyGap(raw, lineEnd, r.start))
@@ -416,15 +566,16 @@ export function injectedBlockRanges(text) {
     if (touchesNext || touchesPrev) ranges.push({ start: lineStart, end: eatNewlines(raw, lineEnd) })
   }
 
-  // 3.5) 模块追加的提示块：anti-bot 的【这些别学】/【真人怎么说的】、identity.js 的【本条请求来源】、
-  //      心情块与目的驱动块。它们不在系统提示词里，不认的话既删不掉也进不了指纹。
-  for (const m of raw.matchAll(/【这些别学】|【真人怎么说的】/g)) {
-    ranges.push({ start: m.index, end: listBlockEnd(raw, m.index) })
+  // 3.8) 兜底无 user 前缀的注入块后 `assistant` 续写：只有本消息已命中注入块时才在注入块之后截断。
+  if (cut < 0 && ranges.length) {
+    const firstInjectedEnd = Math.min(...ranges.map((r) => r.end))
+    for (const m of raw.matchAll(ASSISTANT_CONT_RE)) {
+      const idx = m[0].startsWith('\n') ? m.index + 1 : m.index
+      if (idx < firstInjectedEnd) continue
+      ranges.push({ start: idx, end: raw.length })
+      break
+    }
   }
-  for (const m of raw.matchAll(/【本条请求来源[^】\n]*】[^\n]*/g)) {
-    ranges.push({ start: m.index, end: m.index + m[0].length })
-  }
-  ranges.push(...stateHintRanges(raw))
 
   // 4) 截断残片：本消息已识别到注入块，结尾是没闭合的开括号——可能紧跟正文，
   //    也可能连了好几个「（」或后面还带空白/换行（500 字上限通常就切在这里）。

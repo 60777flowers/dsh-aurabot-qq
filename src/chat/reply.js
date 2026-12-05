@@ -9,7 +9,7 @@
 //   - 整轮只输出 `[沉默]`（或空）= 这次不说话（群聊插话用）
 // 另外顺手把模型偶尔漏出来的 Markdown 洗掉——QQ 不渲染 Markdown。
 
-import { chatRecordRanges, contextInjectionRanges, currentPromptSources, imageHandleRanges, injectedBlockRanges, memoryTranscriptRanges, promptFingerprint, promptTextRanges } from '../security/leak-guard.js'
+import { chatRecordRanges, contextInjectionRanges, currentPromptSources, imageHandleRanges, injectedBlockRanges, memoryTranscriptRanges, promptFingerprint, promptTextRanges, turnBoundaryCutIndex } from '../security/leak-guard.js'
 import { stripMarkers } from './reply-marker.js'
 import { stripHtmlFragments, fenceRanges } from './html-fragments.js'
 
@@ -265,13 +265,27 @@ const MEMO_HEADER = /[【\[]\s*(?:目的|需求|情绪|感受|类型|状态|待�
 // 出站只剩半截 <draft>，再被 anti-ai 之类按「有 draft 没完整 say」拦掉，主动回合直接静默。
 const MEMO_STOP = /<\s*\/\s*draft\s*>|<\s*say\b/gi
 
-/** 收集目的引擎备忘块的删除区间：≥2 个备忘头时，从第一个头删到草稿结束或文末；不足 2 个不动。 */
+// 单行匹配（只在 hits[0] 前紧邻的那一行 trim 后测试），无相邻可选空白，保证严格 O(N) 线性时间。
+const MEMO_TITLE_LINE = /^(?:[>*_`#]{1,4}[ \t]*)?(?:[【\[][ \t]*)?内部备忘(?:[ \t]*[】\]])?(?:[ \t]*[>*_`]{1,3})?(?:[ \t]*[:：])?$/
+
+/** 收集目的引擎备忘块的删除区间：≥2 个备忘头时，从第一个头（含紧邻的「内部备忘」标题行）删到草稿结束或文末；不足 2 个不动。 */
 function memoLeakRanges(raw) {
   const text = String(raw || '')
   const hits = []
   for (const m of text.matchAll(MEMO_HEADER)) hits.push({ start: m.index, end: m.index + m[0].length })
   if (hits.length < 2) return []
-  const from = hits[0].start
+  let from = hits[0].start
+  // 只检查紧邻 hits[0] 之前的那一行（允许该行末尾与 hits[0] 之间仅有空白和 1 个换行）
+  let p = from
+  while (p > 0 && (text[p - 1] === ' ' || text[p - 1] === '\t')) p--
+  if (p > 0 && text[p - 1] === '\n') {
+    let lineEnd = p - 1
+    if (lineEnd > 0 && text[lineEnd - 1] === '\r') lineEnd--
+    const prevNl = text.lastIndexOf('\n', lineEnd - 1)
+    const lineStart = prevNl < 0 ? 0 : prevNl + 1
+    const trimmed = text.slice(lineStart, lineEnd).trim()
+    if (trimmed && MEMO_TITLE_LINE.test(trimmed)) from = lineStart
+  }
   let end = text.length
   for (const m of text.matchAll(new RegExp(MEMO_STOP.source, 'gi'))) {
     if (m.index > from) { end = m.index; break }
@@ -728,7 +742,8 @@ export function cleanOutboundText(text, { warn, promptSources, fingerprint, user
   const acpRanges = acpLeakRanges(raw)
   // 图片句柄与真实附件路径（#518）同样在这一层一次收干净。
   const imageRanges = imageHandleRanges(raw)
-  const injectedRanges = injectedBlockRanges(raw)
+  const boundaryCut = turnBoundaryCutIndex(raw)
+  const injectedRanges = injectedBlockRanges(raw, { boundaryCut })
   const noiseCount = toolRanges.length + contextRanges.length + htmlCuts.length + acpRanges.length + imageRanges.length + injectedRanges.length
   const tools = [...toolRanges, ...contextRanges, ...injectedRanges, ...silence, ...stateRanges, ...recordRanges, ...pokeRanges, ...memoRanges, ...acpRanges, ...imageRanges]
     .sort((a, b) => a.start - b.start || b.end - a.end)
